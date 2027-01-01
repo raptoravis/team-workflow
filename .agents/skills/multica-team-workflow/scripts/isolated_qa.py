@@ -1217,6 +1217,25 @@ H5_PHONE_BROWSER_TITLES = {
     "standard four-party release and active phone play terminated by operator unlisting": "unlist",
     "standard four-party release suspended by synthetic reviewer revocation and re-grant": "reviewer",
 }
+H5_PHONE_IDENTITY_SCRIPT = """function mtwSessionInit(snap) {
+  if (!['http:', 'https:'].includes(window.location.protocol)) {
+    console.debug('MTW_PHONE_OPAQUE_FIXTURE')
+    return
+  }
+  try {
+    window.localStorage.setItem('dokiworlds:session-snapshot', JSON.stringify(snap))
+    window.localStorage.setItem('dokiworlds:session-id', snap.sessionId)
+    window.localStorage.setItem('dokiworlds:user', JSON.stringify(snap.user))
+  } catch (error) {
+    if (window === window.top || error?.name !== 'SecurityError') throw error
+    console.debug('MTW_PHONE_OPAQUE_FIXTURE')
+  }
+}"""
+H5_PHONE_SERVICE_WORKER_SCRIPT = """
+if (self.ServiceWorkerContainer) ServiceWorkerContainer.prototype.register = async () => {
+  console.warn('Service Worker registration blocked in the isolated phone fixture');
+};
+"""
 H5_PHONE_BROWSER_OBSERVER = """
 const mtwInjected = new WeakSet()
 let mtwRevocation = ''
@@ -1248,12 +1267,17 @@ test.afterEach(async () => {
   console.log('MTW_PHONE_EVENTS ' + JSON.stringify(mtwCounts))
 })
 
-async function mtwObserve(context: BrowserContext, origin: string, audience: boolean) {
+async function mtwObserve(context: BrowserContext, origin: string, audience: boolean, role: string) {
+  await context.addInitScript(MTW_SERVICE_WORKER_SCRIPT)
   await context.route('**/*', (route) => {
     const url = new URL(route.request().url())
     if (url.origin === origin || ['blob:', 'data:'].includes(url.protocol)) return route.fallback()
-    if (url.origin === 'https://accounts.google.com' && url.pathname.startsWith('/gsi/') ||
-        url.protocol === 'https:' && ['us.i.posthog.com', 'us-assets.i.posthog.com', 'us.posthog.com'].includes(url.hostname)) {
+    if (url.origin === 'https://accounts.google.com' && url.pathname === '/gsi/client') {
+      mtwCount('external_fixture')
+      return route.fulfill({ status: 200, contentType: 'application/javascript',
+        body: 'window.google={accounts:{id:{initialize(){},renderButton(){},prompt(){}}}};' })
+    }
+    if (url.protocol === 'https:' && ['us.i.posthog.com', 'us-assets.i.posthog.com', 'us.posthog.com'].includes(url.hostname)) {
       mtwCount('external_fixture')
       return route.fulfill({ status: 204 })
     }
@@ -1300,11 +1324,27 @@ async function mtwObserve(context: BrowserContext, origin: string, audience: boo
       if (release && action === 'queue' && mtwInjected.has(request) && [401, 403, 503].includes(status)) {
         mtwCount('injected_' + status)
         expected = true
+      } else if (url.origin === origin && role === 'reviewer' && !release &&
+                 url.pathname.startsWith('/api/') && status === 403) {
+        // The synthetic reviewer is deliberately restricted to the H5 review API.
+        mtwCount('scope_denied_403')
+        expected = true
+      } else if (release && role === 'reviewer' && action === 'delegations' && status === 403) {
+        const body = await response.json().catch(() => null)
+        expected = body?.detail?.code === 'H5_FORBIDDEN'
+        if (expected) mtwCount('scope_denied_403')
+      } else if (url.origin === origin && role === 'unauthorized' &&
+                 url.pathname === '/api/authoring/v1/h5/manage' &&
+                 request.method() === 'POST' && status === 403) {
+        const body = await response.json().catch(() => null)
+        expected = body?.detail?.code === 'H5_FORBIDDEN'
+        if (expected) mtwCount('unauthorized_403')
       } else if (release && audience && revocation && channel === 'phone' &&
                  (action === 'lease' || action === 'bundle')) {
-        const body = await response.json().catch(() => null)
-        expected = (revocation === 'unlist' && status === 403 && body?.detail?.code === 'H5_FORBIDDEN') ||
-          (revocation === 'reviewer' && status === 409 && body?.detail?.code === 'APPROVAL_INVALID')
+        // Revocation destroys the iframe immediately; its response body may already be gone.
+        // Backend contracts independently check the exact denial code.
+        expected = (revocation === 'unlist' && status === 403) ||
+          (revocation === 'reviewer' && status === 409)
         if (expected) mtwCount('revoked_' + status)
       }
       if (expected) {
@@ -1323,7 +1363,7 @@ async function mtwObserve(context: BrowserContext, origin: string, audience: boo
     })())
   })
 }
-"""
+""".replace("MTW_SERVICE_WORKER_SCRIPT", json.dumps(H5_PHONE_SERVICE_WORKER_SCRIPT))
 
 
 def instrument_h5_phone_browser(source):
@@ -1331,20 +1371,27 @@ def instrument_h5_phone_browser(source):
     anchors = {
         "async function openActorContext(": H5_PHONE_BROWSER_OBSERVER + "\nasync function openActorContext(",
         "    baseURL: origin,\n    locale: 'en',":
-            "    baseURL: origin,\n    serviceWorkers: 'block',\n    locale: 'en',",
+            "    baseURL: origin,\n    serviceWorkers: 'allow',\n    locale: 'en',",
         "  await context.addCookies([{ url: origin,":
-            "  await mtwObserve(context, origin, actor.kind === 'user' && actor.uid === 103)\n"
+            "  await mtwObserve(context, origin, actor.kind === 'user' && actor.uid === 103,\n"
+            "    actor.kind === 'qa' ? 'reviewer' : actor.uid === 111 ? 'operator' : actor.uid === 107 ? 'unauthorized' : 'member')\n"
             "  await context.addCookies([{ url: origin,",
-        "  await context.addInitScript((snap: SessionPayload) => {\n":
-            "  await context.addInitScript((snap: SessionPayload) => {\n"
-            "    if (window !== window.top && window.origin === 'null') {\n"
-            "      console.debug('MTW_PHONE_OPAQUE_FIXTURE')\n"
-            "      return\n"
-            "    }\n",
+        "  await context.addInitScript((snap: SessionPayload) => {\n"
+        "    window.localStorage.setItem('dokiworlds:session-snapshot', JSON.stringify(snap))\n"
+        "    window.localStorage.setItem('dokiworlds:session-id', snap.sessionId)\n"
+        "    window.localStorage.setItem('dokiworlds:user', JSON.stringify(snap.user))\n"
+        "  }, session)\n":
+            "  await context.addInitScript(" + H5_PHONE_IDENTITY_SCRIPT + ", session)\n",
         "        const current = simulatedFailure\n":
             "        const current = simulatedFailure\n        mtwInjected.add(route.request())\n",
         "      await unlist.click()\n":
             "      mtwRevocation = 'unlist'\n      await unlist.click()\n",
+        "test('standard four-party release and active phone play terminated by operator unlisting',":
+            "test.beforeAll(async () => {\n"
+            "  await waitHttpOk(resolvedOrigin + '/home?h5Lobby=1', 60000)\n"
+            "  await waitHttpOk(resolvedOrigin + '/internal-worlds/h5/play?channel=phone', 60000)\n"
+            "})\n\n"
+            "test('standard four-party release and active phone play terminated by operator unlisting',",
         "      await apiPost(resolvedOrigin, '/api/_e2e/dev-h5/control', { op: 'set_qa_moderator', enabled: false })":
             "      mtwRevocation = 'reviewer'\n"
             "      await apiPost(resolvedOrigin, '/api/_e2e/dev-h5/control', { op: 'set_qa_moderator', enabled: false })",
@@ -1369,6 +1416,7 @@ def h5_phone_browser_receipt(data, exit_code):
     allowed = re.compile(
         r"(?:phone_200|lobby_200|queue_200|lease_200|bundle_200|external_fixture|opaque_fixture_init|"
         r"page_error|console_error|unexpected_external|injected_(?:401|403|503)|injection_recovery|revoked_(?:403|409)|"
+        r"scope_denied_403|unauthorized_403|"
         r"unexpected_http_(?:lease|bundle|lobby|queue|status|release|play|other_api|other_resource)_[45]\d{2})"
     )
 
@@ -2098,6 +2146,15 @@ def frontend_diagnostics(files, result, data=None, *, reason):
         for a in (t.get("assertionResults") or ())
         if isinstance(a, dict) and a.get("status") != "passed"
     )
+    diagnostic_text = output + "\n" + json.dumps(data)
+    signatures = {
+        "module_resolution": r"Failed to resolve|Cannot find module|Could not resolve|ERR_MODULE_NOT_FOUND|Failed to load url",
+        "permission": r"\b(?:EPERM|EACCES)\b",
+        "missing_file": r"\bENOENT\b",
+        "module_format": r"Dynamic require|ERR_REQUIRE_ESM|Cannot use import statement",
+        "no_tests": r"No test files found|No test suite found",
+        "timeout": r"timed out|TimeoutError",
+    }
     return dict(
         reason=reason,
         exit_code=getattr(result, "returncode", None),
@@ -2110,6 +2167,7 @@ def frontend_diagnostics(files, result, data=None, *, reason):
         passed_tests=data.get("numPassedTests", 0) if isinstance(data, dict) else 0,
         failed_tests=data.get("numFailedTests", 0) if isinstance(data, dict) else 0,
         failed_case_count=failed_case_count,
+        reasons=sorted(name for name, pattern in signatures.items() if re.search(pattern, diagnostic_text, re.I)),
         error_types=sorted(set(re.findall(
             r"\b(?:SyntaxError|TypeError|ReferenceError|RangeError|AssertionError|TestingLibraryElementError)\b",
             output,

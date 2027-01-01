@@ -2,7 +2,8 @@
 from contextlib import nullcontext
 import json
 from pathlib import Path
-from subprocess import CompletedProcess, TimeoutExpired
+import shutil
+from subprocess import CompletedProcess, TimeoutExpired, run
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,6 +14,68 @@ import isolated_qa as runner
 
 
 class PhoneLobbyReceiptTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node is required for injected browser JavaScript")
+    def test_service_worker_guard_blocks_registration_without_reading_opaque_navigator(self):
+        script = r"""
+let navigatorReads = 0;
+let registrations = 0;
+global.self = global;
+global.navigator = {};
+Object.defineProperty(navigator, 'serviceWorker', { get() {
+  navigatorReads++; throw { name: 'SecurityError' };
+} });
+global.ServiceWorkerContainer = function() {};
+ServiceWorkerContainer.prototype.register = async () => { registrations++; return 'registered'; };
+console.warn = () => {};
+""" + runner.H5_PHONE_SERVICE_WORKER_SCRIPT + r"""
+(async () => {
+  const registration = await new ServiceWorkerContainer().register('/synthetic-worker.js');
+  if (navigatorReads !== 0 || registrations !== 0 || registration !== undefined)
+    throw Error('Service worker isolation changed');
+})().catch(() => { process.exitCode = 1; });
+"""
+        result = run(["node", "-e", script], capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf8", errors="replace"))
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for injected browser JavaScript")
+    def test_identity_injection_skips_blank_and_opaque_frames_but_surfaces_real_failures(self):
+        script = "const init = (" + runner.H5_PHONE_IDENTITY_SCRIPT + ");\n" + r"""
+console.debug = () => {};
+let reads = 0;
+global.window = { location: { protocol: 'about:' }, get localStorage() { reads++; throw Error('invalid read'); } };
+window.top = window;
+init({});
+if (reads !== 0) throw Error('Blank page storage was accessed');
+
+const denied = { name: 'SecurityError' };
+global.window = { location: { protocol: 'http:' }, top: {},
+  get localStorage() { throw denied; } };
+init({});
+window.top = window;
+let caught;
+try { init({}); } catch (error) { caught = error; }
+if (caught !== denied) throw Error('Top-level storage failure was hidden');
+
+const broken = new Error('Fixture failure');
+global.window = { location: { protocol: 'http:' }, top: {},
+  get localStorage() { throw broken; } };
+caught = undefined;
+try { init({}); } catch (error) { caught = error; }
+if (caught !== broken) throw Error('Unexpected fixture failure was hidden');
+
+const stored = new Map();
+global.window = { location: { protocol: 'http:' },
+  localStorage: { setItem(key, value) { stored.set(key, value); } } };
+window.top = window;
+const snapshot = { sessionId: 'synthetic-session', user: { id: 'synthetic-user' } };
+init(snapshot);
+if (stored.size !== 3 || stored.get('dokiworlds:session-id') !== snapshot.sessionId ||
+    stored.get('dokiworlds:user') !== JSON.stringify(snapshot.user))
+  throw Error('Valid session initialization changed');
+"""
+        result = run(["node", "-e", script], capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf8", errors="replace"))
+
     def test_whole_file_failure_has_safe_id_and_status_difference(self):
         testcase = ElementTree.Element("testcase", classname="tests.test_h5_release",
                                        name="test_new_case[private-fixture-value]")
@@ -94,6 +157,23 @@ class PhoneLobbyReceiptTests(unittest.TestCase):
         report = self.browser_report()
         report["suites"][0]["suites"][0]["specs"][0]["tests"].pop()
         self.assertFalse(runner.h5_phone_browser_receipt(report, 0)["browser_verified"])
+
+    def test_expected_scope_rejections_do_not_hide_observed_errors(self):
+        report = self.browser_report(extra=dict(page_error=1, scope_denied_403=2,
+                                                unexpected_http_other_api_403=1))
+        receipt = runner.h5_phone_browser_receipt(report, 0)
+        self.assertFalse(receipt["browser_verified"])
+        row = next(row for row in receipt["browser"] if row["project"] == "mobile" and row["case"] == "reviewer")
+        self.assertEqual(row["counts"]["scope_denied_403"], 2)
+        self.assertEqual(row["counts"]["page_error"], 1)
+
+    def test_component_resolution_failure_is_classified_without_raw_output(self):
+        result = CompletedProcess([], 1, b"Failed to load url /private-fixture-value")
+        report = dict(testResults=[dict(name="h5-play.test.ts", status="failed",
+                                        message="Cannot find module private-fixture-value")])
+        receipt = runner.frontend_diagnostics(["h5-play.test.ts"], result, report, reason="vitest_exit_nonzero")
+        self.assertEqual(receipt["reasons"], ["module_resolution"])
+        self.assertNotIn("private-fixture-value", json.dumps(receipt))
 
     def test_launcher_failure_retains_safe_execution_and_missing_scenarios(self):
         result = CompletedProcess([], 1, b"Process from config.webServer exited early. private-fixture-value")
