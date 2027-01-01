@@ -1,15 +1,16 @@
 """Selective finished-ticket reviews that drive verified workflow improvements."""
 from collections import Counter
+from datetime import timedelta
 import subprocess
 
-from native_contract import RUN_TERMINAL
+from native_contract import RUN_TERMINAL, format_utc
 from project_rsi import FIELDS, obj, require, scoped
 from resources import save
 from run_metrics import failure_class, timestamp
 from worker_context import preview
 
 CLOSED = {"done", "cancelled", "canceled"}
-WINDOW = 7 * 86400
+WINDOW = 2 * 86400
 SLOW = 2 * 3600
 PAGE_SIZE = 5
 TIMELINE_LIMIT = 30
@@ -94,6 +95,7 @@ def dispatch(home, state, binding, data, api, now, authorize):
     offset = data.get("retrospective_offset", 0)
     try:
         page = api("issue", "list", "--project", state["project"], "--status", "done,cancelled",
+                   "--updated-since", format_utc(now - timedelta(seconds=WINDOW)),
                    "--fields", FIELDS, "--sort", "updated_at", "--direction", "desc",
                    "--limit", str(PAGE_SIZE), "--offset", str(offset))
         require(isinstance(page, dict) and isinstance(page.get("issues"), list)

@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import project_rsi_cases as cases
 import project_rsi_retrospective as review
 import project_rsi_worker as worker
-from native_contract import scope_digest
+from native_contract import format_utc, scope_digest
 
 
 class RetrospectiveContracts(unittest.TestCase):
@@ -102,7 +102,7 @@ class RetrospectiveContracts(unittest.TestCase):
     def test_open_active_foreign_and_expired_tickets_never_dispatch(self):
         original = copy.deepcopy(self.item)
         for changes in (dict(status="in_progress"), dict(project_id="other"), dict(workspace_id="other"),
-                        dict(updated_at=self.at(-8*24*60)), dict(updated_at=self.at(1))):
+                        dict(updated_at=self.at(-2*24*60-1)), dict(updated_at=self.at(1))):
             with self.subTest(changes=changes):
                 self.item = dict(original, **changes)
                 self.assertIsNone(self.dispatch())
@@ -110,6 +110,16 @@ class RetrospectiveContracts(unittest.TestCase):
         self.runs[0]["status"] = "running"
         self.assertIsNone(self.dispatch())
         self.assertFalse(any(c[:2] == ("autopilot", "trigger") for c in self.calls))
+
+    def test_closed_inventory_query_is_limited_to_two_days(self):
+        self.item["updated_at"] = self.at(-2*24*60-1)
+        self.assertIsNone(self.dispatch())
+        query = next(c for c in self.calls if c[:2] == ("issue", "list"))
+        self.assertEqual(query[query.index("--updated-since") + 1],
+                         format_utc(self.now - timedelta(days=2)))
+        self.assertFalse(any(c[:2] in {("issue", "get"), ("issue", "runs")} for c in self.calls))
+        self.item["updated_at"] = self.at(-2*24*60+1)
+        self.assertIsNotNone(self.dispatch())
 
     def test_unknown_and_unmanaged_history_is_not_failure_evidence(self):
         self.item["created_at"] = self.at(-10)
@@ -155,7 +165,7 @@ class RetrospectiveContracts(unittest.TestCase):
     def test_old_page_resets_cursor_so_new_closures_are_not_starved(self):
         self.data["retrospective_offset"] = 100
         self.more = True
-        self.item["updated_at"] = self.at(-8*24*60)
+        self.item["updated_at"] = self.at(-2*24*60-1)
         self.assertIsNone(self.dispatch())
         self.assertEqual(self.data["retrospective_offset"], 0)
 
