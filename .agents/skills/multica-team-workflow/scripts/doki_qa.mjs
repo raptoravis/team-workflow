@@ -1970,8 +1970,11 @@ export async function testReadService(kind, owner, api) {
     [entry, listing].every(v => v?.packId === id && v.sourcePackId === draft.packId && v.versionId === versionId)
 }
 
-export async function openQA(repo, runId, sha, { creator = false, locale = 'en', resumeSlot, reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue, readProbe } = {}) {
+export async function openQA(repo, runId, sha, { creator = false, locale = 'en', entryPath = '/', resumeSlot, reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue, readProbe } = {}) {
   requireRun(runId)
+  if (!['/', '/create/h5'].includes(entryPath) || (entryPath !== '/' && (creator ||
+      [reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue, readProbe]
+        .some(value => value !== undefined)))) throw Error('Unsupported QA entry path')
   if (readProbe !== undefined && (!['save_read', 'story_load'].includes(readProbe) || creator !== false ||
       process.env.MTW_DOKI_QA_ORIGIN || process.env.MTW_DOKI_LOCAL_SERVER_DIR ||
       [resumeSlot, reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue]
@@ -2383,7 +2386,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       })
     }
     const runtimeEvidence = sandbox && sandboxRuntimeEvidence(page, targetOrigin, sandbox.boundPlayUrl)
-    const home = await page.goto(targetOrigin, { waitUntil: 'domcontentloaded' })
+    const home = await page.goto(targetOrigin + (entryPath === '/' ? '' : entryPath), { waitUntil: 'domcontentloaded' })
     if (!home?.ok() || new URL(page.url()).origin !== targetOrigin || page.url().includes('/gate.html')) {
       throw Error('dev homepage gate failed')
     }

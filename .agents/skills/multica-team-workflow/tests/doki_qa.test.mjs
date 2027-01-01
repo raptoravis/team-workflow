@@ -1477,8 +1477,8 @@ function creatorFixture(t, slot = 1) {
           newPage: async () => ({
             on: (event, handler) => { (fixture.listeners ??= {})[event] = handler },
             getByRole: () => fixture.dialog,
-            url: () => localOrigin + '/',
-            goto: async () => ({ ok: () => true }),
+            url: () => fixture.pageUrl ?? localOrigin + '/',
+            goto: async url => { fixture.pageUrl = url; return { ok: () => !(fixture.gatedRoot && url === localOrigin) } },
           }),
         }),
         close: async () => {},
@@ -1489,6 +1489,18 @@ function creatorFixture(t, slot = 1) {
   fixture.route = request => routeHandler(request)
   return fixture
 }
+
+test('H5 QA entry stays narrow and does not depend on a separately gated homepage', async t => {
+  const f = creatorFixture(t)
+  f.gatedRoot = true
+  await assert.rejects(openQA(f.repo, f.run, f.sha), /dev homepage gate failed/)
+  const qa = await openQA(f.repo, f.run, f.sha, { entryPath: '/create/h5' })
+  try { assert.equal(f.pageUrl, f.localOrigin + '/create/h5') } finally { await qa.browser.close() }
+  for (const entryPath of ['https://evil.example', '//evil.example', '/admin', '/create/h5?x=1']) {
+    await assert.rejects(openQA(f.repo, f.run, f.sha, { entryPath }), /Unsupported QA entry path/)
+  }
+  await assert.rejects(openQA(f.repo, f.run, f.sha, { creator: true, entryPath: '/create/h5' }), /Unsupported QA entry path/)
+})
 
 test('openQA blocks third-party writes without copying identifiers into diagnostics', async t => {
   const f = creatorFixture(t)
