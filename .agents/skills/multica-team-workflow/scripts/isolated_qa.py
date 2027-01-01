@@ -30,7 +30,7 @@ import qa_sources
 import qa_matrix
 import qa_project
 import project_policy as policy
-from qa_paths import MIGRATION_GUIDANCE
+from qa_paths import MIGRATION_GUIDANCE, SUPPLIES_LOCALIZATION
 from setup_workflow import git, repository_id
 from testbot_deploy import DOKI, qa_versions
 from resources import save
@@ -654,6 +654,73 @@ def dependencies(frontend, modules, env):
                 link.rmdir()
             else:
                 link.unlink()
+
+
+def supplies_evidence(data):
+    locales = ("en", "zh-CN", "zh-TW")
+    selected = {"supplies-localization.spec.mjs": [f"supplies-{lang}-{width}" for lang in locales for width in (390, 1440)]}
+    details = check_browser(data, selected, project="chromium")
+    require(not any(row["external_blocked"] or row["injected_403"] for row in details),
+            "unexpected external request during supplies checks")
+    findings = {}
+    for suite in data["suites"]:
+        for spec in suite["specs"]:
+            result = spec["tests"][0]["results"][0]
+            line, = [s["text"] for s in result["stdout"] if s.get("text", "").startswith("MTW_UNTRANSLATED ")]
+            ids = json.loads(line.removeprefix("MTW_UNTRANSLATED "))
+            require(isinstance(ids, list) and len(ids) == len(set(ids)) and set(ids) <= {"bundle_player", "bundle_creator"}
+                    and (not ids or spec["title"].startswith("supplies-en-")), "unexpected localization observation")
+            if ids:
+                findings[spec["title"]] = ids
+    return details, findings
+
+
+def run_supplies_localization(frontend, env, evidence):
+    """Use the revision's disposable Vite harness, real components and synthetic GET responses."""
+    tests = frontend / "tests"
+    fixture = tests / "browser/layout/commerce-accessibility.tsx"
+    source = fixture.read_text(encoding="utf8")
+    require(source.count("<Fixture />") == 1, "commerce fixture entry changed")
+    # Extend only the temp test wrapper so the real Home prompt runs under all three message providers.
+    prompt = ('{mode === "gift" ? <><div style={{position:"fixed",inset:0,zIndex:2147483647}} />'
+              '<DailyGiftPrompt enabled /></> : <Fixture />}')
+    fixture.write_text("import DailyGiftPrompt from '@/components/billing/DailyGiftPrompt'\n"
+                       + source.replace("<Fixture />", prompt), encoding="utf8")
+    filename = "supplies-localization.spec.mjs"
+    with (tests / "browser" / ("mtw-" + filename)).open("xb") as spec:
+        spec.write((HERE / "supplies_localization.mjs").read_bytes())
+    config = tests / "playwright/mtw-supplies.config.ts"
+    with config.open("x", encoding="utf8") as stream:
+        stream.write("""import base from './layout-base'
+export default { ...base, testMatch: 'mtw-supplies-localization.spec.mjs',
+  use: { ...base.use, serviceWorkers: 'block' },
+  webServer: { ...base.webServer, reuseExistingServer: false } }
+""")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    report = frontend.parent / "supplies-browser.json"
+    settings = dict(env, LAYOUT_QA_PORT=str(port), LAYOUT_QA_FROZEN="1",
+                    MTW_SUPPLIES_EVIDENCE=str(evidence), PLAYWRIGHT_JSON_OUTPUT_FILE=str(report))
+    result = run(["node", "node_modules/@playwright/test/cli.js", "test", "--config", config,
+                  "--project=chromium", "--workers=1", "--retries=0", "--max-failures=1", "--reporter=json",
+                  "--output", frontend.parent / "browser-out"], frontend, settings, timeout=300)
+    require(result.returncode == 0 and report.is_file(), "supplies browser checks failed")
+    locales = ("en", "zh-CN", "zh-TW")
+    details, findings = supplies_evidence(json.loads(report.read_text(encoding="utf8")))
+    screenshots = [f"{lang}-{view}.png" for lang in locales for view in ("bundles", "gift")]
+    for name in screenshots:
+        path = evidence / name
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size > 0, "missing supplies evidence")
+    files = ["tests/unit/lib/commerce-catalog-languages.test.ts", "tests/unit/components/BundleShelfAvailability.test.tsx",
+             "tests/unit/components/DailyGiftPrompt.test.tsx", "tests/unit/i18n/config.test.ts",
+             "tests/unit/components/PlazaSkeleton.test.tsx"]
+    count = run_vitest(frontend, env, files, frontend.parent / "supplies-unit.json")
+    return dict(browser=details, screenshots=screenshots, component_cases=count, untranslated_usage=findings,
+                evidence="isolated_storefront_and_daily_gift", locales=list(locales), writes=0,
+                catalog="seed_banners_with_synthetic_sale_flags", gift="synthetic_eligible_unclaimed",
+                english_override_checked=True, passed=not findings,
+                **({"failure": "untranslated_bundle_usage"} if findings else {}))
 
 
 def run_legacy_name_components(frontend, env):
@@ -2284,14 +2351,20 @@ def execute(repo, cases, *, expected_sha=None):
     supplement = len(cases) == 1 and cases[0] in (
         TIME_BINDING, ENCOUNTER, HANDOVER, QUEST_GATES, GUEST_PREVIEW, BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE,
         LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST,
-        H5_RELEASE_SOD, H5_PHONE_LOBBY, MAP_FARE_EN, CREATOR_BOT_SKILLS, MIGRATION_GUIDANCE, *BACKEND_ONLY_MATRICES,
+        H5_RELEASE_SOD, H5_PHONE_LOBBY, MAP_FARE_EN, CREATOR_BOT_SKILLS, MIGRATION_GUIDANCE, SUPPLIES_LOCALIZATION,
+        *BACKEND_ONLY_MATRICES,
     )
     project_cases = bool(cases and not set(cases).intersection({*PYTEST, LOCKED_APP_CLI,
-                                                                 DOKI_315_CASE, MIGRATION_GUIDANCE}))
+                                                                 DOKI_315_CASE, MIGRATION_GUIDANCE, SUPPLIES_LOCALIZATION}))
     require(supplement or (cases and len(set(cases)) == len(cases)
                            and (set(cases) <= SCOPE.keys() or project_cases and expected_sha)), "invalid selection")
     require(not supplement or expected_sha, "supplement requires the tested deployment SHA")
     before = versions(repo)
+    if SUPPLIES_LOCALIZATION in cases:
+        require(cases == [SUPPLIES_LOCALIZATION] and before.get("mode") == "local"
+                and re.fullmatch("[a-f0-9]{40}", expected_sha or "")
+                and before.get("catalog_sha") == expected_sha == before.get("deployed_sha"),
+                "supplies localization requires one matching managed local deployment SHA")
     if H5_PHONE_LOBBY in cases:
         require(before.get("mode") == "local" and re.fullmatch(r"[0-9a-f]{40}", expected_sha or "")
                 and before.get("catalog_sha") == expected_sha == before.get("deployed_sha"),
@@ -2335,7 +2408,7 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
 
 def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
     fixtures = plan["fixtures"] if plan else None
-    needs_python = cases != [LOCKED_APP_CLI]
+    needs_python = cases not in ([LOCKED_APP_CLI], [SUPPLIES_LOCALIZATION])
     private_python = cases in (["interaction-consent"], [MIGRATION_GUIDANCE]) or (len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES)
     require(not needs_python or private_python or python.is_file(), "backend test interpreter missing")
     resources = qa_project.resources(policy.revision(repo, before["deployed_sha"], policy.RESOURCES))
@@ -2349,7 +2422,7 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
     if plan:
         result["case_manifest"] = policy.digest(plan)
     print("evidence", evidence, flush=True)
-    short_windows_run = os.name == "nt" and cases == [H5_PHONE_LOBBY]
+    short_windows_run = os.name == "nt" and cases in ([H5_PHONE_LOBBY], [SUPPLIES_LOCALIZATION])
     run_base = Path(tempfile.gettempdir()).resolve() if short_windows_run else base
     with temporary_run_root(run_base, long_paths=short_windows_run) as root:
         env = clean_env(root)
@@ -2365,6 +2438,12 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                 require(policy.revision(repo, before["deployed_sha"], policy.CLI), "Missing CLI contract")
                 paths.append(policy.CLI)
             extract_paths(repo, src, before["deployed_sha"], [*paths, qa_setup.PATH])
+        elif cases == [SUPPLIES_LOCALIZATION]:
+            cfg, paths = extraction_layout(repo, before["deployed_sha"])
+            paths.extend([cfg["frontend"], cfg["backend"] + "/app/discovery_aliases.json",
+                          cfg["backend"] + "/app/commerce/default_config.json",
+                          cfg["backend"] + "/app/commerce/copy_fields.json"])
+            extract_paths(repo, src, before["deployed_sha"], paths)
         elif cases == [MIGRATION_GUIDANCE]:
             cfg, _ = extraction_layout(repo, before["deployed_sha"])
             extract(repo, src, before["deployed_sha"], False, setup=True,
@@ -2384,6 +2463,11 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
             row = result["cases"][case] = dict(passed=False)
             phase = "locked-app-cli" if case == LOCKED_APP_CLI else "backend"
             try:
+                if case == SUPPLIES_LOCALIZATION:
+                    phase = "supplies-localization"
+                    with dependencies(frontend, modules, env):
+                        row.update(run_supplies_localization(frontend, env, evidence))
+                    continue
                 if case == LOCKED_APP_CLI:
                     row.update(run_locked_app_cli(src, env))
                     row["passed"] = True

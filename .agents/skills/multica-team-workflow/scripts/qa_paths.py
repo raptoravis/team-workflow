@@ -31,6 +31,7 @@ MIGRATION_GUIDANCE_MARKER = "MTW_NATIVE_QA_MIGRATION_GUIDANCE 1"
 DEV_QA_ENV_GATE_MARKER = "MTW_NATIVE_QA_DEV_QA_ENV_GATE 1"
 DEV_QA_PAIRED_GRANTS_MARKER = "MTW_NATIVE_QA_DEV_QA_PAIRED_GRANTS 1"
 H5_PHONE_LOBBY_MARKER = "MTW_NATIVE_QA_H5_PHONE_LOBBY 1"
+SUPPLIES_LOCALIZATION_MARKER = "MTW_NATIVE_QA_SUPPLIES_LOCALIZATION 1"
 H5_RELEASE_SOD_MARKER = "MTW_NATIVE_QA_H5_RELEASE_SOD 1"
 H5_ADVISOR_OFFLINE_PLAYTEST_MARKER = "MTW_NATIVE_QA_H5_ADVISOR_OFFLINE_PLAYTEST 1"
 H5_ADVISOR_SOURCE_REVIEW_MARKER = "MTW_NATIVE_QA_H5_ADVISOR_SOURCE_REVIEW 1"
@@ -492,6 +493,8 @@ _CREATOR_BOT_SKILLS_PATH = ("local-creator-bots-daemon-workbench", "skills-zip-i
 MIGRATION_GUIDANCE = "remote-migration-guidance"
 _MIGRATION_GUIDANCE_PATH = ("backend-startup-migration-guidance", MIGRATION_GUIDANCE)
 H5_PHONE_LOBBY = "h5-phone-lobby"
+SUPPLIES_LOCALIZATION = "supplies-localization"
+_SUPPLIES_LOCALIZATION_PATH = ("supplies-bundle-localization-trade", "localization")
 _H5_PHONE_LOBBY_PATH = ("dev-h5-first-release-phone-lobby", "audience-phone-lobby-and-revocation")
 
 
@@ -501,6 +504,12 @@ OFFLINE_ADVISOR_CASE = "h5-advisor-offline-playtest"
 
 def supplemental_case(fid, path, requirements, binding=None):
     """Select a scoped supplemental local suite without altering isolated_case bindings."""
+    if path and (fid, path["id"]) == _SUPPLIES_LOCALIZATION_PATH:
+        # Only supplement the read-only locale path. Purchase and claim paths keep their own gates.
+        if (binding is not None and path.get("profile") == "gameplay"
+                and path.get("requires") == [] and not requirements):
+            return SUPPLIES_LOCALIZATION
+        return None
     if path and (fid, path["id"]) == _MIGRATION_GUIDANCE_PATH:
         if path.get("profile") == "creator" and not path.get("requires") and not requirements:
             return MIGRATION_GUIDANCE
@@ -731,6 +740,8 @@ def case_bindings(doc):
 
 
 def supplemental_supported(worker, case):
+    if case == SUPPLIES_LOCALIZATION:
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("supplies_localization_qa"))
     if case == MIGRATION_GUIDANCE:
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa")
                     and worker.get("private_backend_qa") and worker.get("migration_guidance_qa"))
