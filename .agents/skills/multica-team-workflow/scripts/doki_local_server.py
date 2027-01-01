@@ -38,6 +38,10 @@ MAX_INSTANCES = 3
 DEFAULT_LEASE_SECONDS = 3600
 STARTUP_TIMEOUT_SECONDS = 180
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+CATALOG_TIMING = re.compile(
+    r"(catalog_http|catalog_total|catalog_query|catalog_load|catalog_objects|"
+    r"catalog_delivery|catalog_reviews|catalog_work_stats|content_wait);dur=([0-9]{1,9}(?:\.[0-9]{1,3})?)"
+)
 SAFE_ENV_KEYS = frozenset({
     "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE",
     "LOCALAPPDATA", "APPDATA", "USERPROFILE", "HOME", "PLAYWRIGHT_BROWSERS_PATH",
@@ -427,6 +431,56 @@ def probe_deploy_info(port, sha=None, *, timeout=4, path="/api/deploy-info"):
 def _health_ok(port, *, timeout=3, path="/api/health"):
     status, _ = _http_get(port, path, timeout=timeout)
     return status is not None and 200 <= status < 300
+
+
+def _discovery_request(port, path):
+    conn = HTTPConnection(HOST, port, timeout=30)
+    started = time.monotonic()
+    try:
+        conn.request("GET", path, headers={"X-Doki-Content-Language": "zh-TW"})
+        response = conn.getresponse()
+        result = {"status": response.status, "headers_ms": round((time.monotonic() - started) * 1000)}
+        language = response.getheader("Content-Language")
+        if language in ("en", "zh-TW", "zh-CN"):
+            result["language"] = language
+        if path == "/api/game/packs":
+            timings = {}
+            for metric in response.getheader("Server-Timing", "").split(","):
+                match = CATALOG_TIMING.fullmatch(metric.strip())
+                if match:
+                    name, duration = match.groups()
+                    timings[name] = float(duration)
+            if timings:
+                result["catalog_ms"] = timings
+        return result
+    except (HTTPException, OSError) as exc:
+        failure = "timeout" if isinstance(exc, TimeoutError) else "transport"
+        return {"failure": failure, "elapsed_ms": round((time.monotonic() - started) * 1000)}
+    finally:
+        conn.close()
+
+
+def diagnose_home_discovery(root, sha):
+    """Sample the existing managed instance without acquiring a QA account or lease."""
+    if not SHA_RE.fullmatch(sha):
+        raise ValueError("Invalid diagnostic SHA")
+    instance = _load_state(root)["instances"].get(sha)
+    if not instance or not _instance_alive(instance, sha):
+        return {"sha": sha, "binding": "unavailable"}
+    frontend = instance["frontend_port"]
+    backend = instance["backend_port"]
+    # Start with the failing browser-side path. A direct backend request can warm its caches.
+    samples = {
+        "proxy_dice": _discovery_request(frontend, "/api/world/public-dice"),
+        "backend_dice": _discovery_request(backend, "/api/world/public-dice"),
+        "backend_catalog": _discovery_request(backend, "/api/game/packs"),
+    }
+    current = _load_state(root)["instances"].get(sha)
+    identity_fields = ("supervisor_pid", "supervisor_birth", "frontend_port", "backend_port")
+    if (not current or any(current.get(key) != instance.get(key) for key in identity_fields)
+            or not _instance_alive(current, sha)):
+        return {"sha": sha, "binding": "changed_or_unavailable"}
+    return {"sha": sha, "binding": "same_instance", "samples": samples}
 
 
 def _home_state():
@@ -1815,6 +1869,8 @@ def main(argv=None):
     p_release.add_argument("--qa-reads")
     p_diag = sub.add_parser("diagnose")
     p_diag.add_argument("--sha", required=True)
+    p_diag.add_argument("--home-discovery", action="store_true",
+                        help="Time public zh-TW requests on the existing local instance")
     p_release.add_argument("--root", type=Path, default=None)
 
     p_stop = sub.add_parser("stop")
@@ -1866,6 +1922,9 @@ def main(argv=None):
             print(json.dumps(settings))
             return 0
         if args.cmd == "diagnose":
+            if args.home_discovery:
+                print(json.dumps(diagnose_home_discovery(server_root(), args.sha)))
+                return 0
             import qa_read_health
             print(json.dumps(qa_read_health.log_counts(server_root(), args.sha)))
             return 0
