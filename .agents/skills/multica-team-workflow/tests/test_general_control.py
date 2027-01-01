@@ -226,6 +226,80 @@ class Control(unittest.TestCase):
         self.assertIn("mtw:review:pending", ops.labels(self.item))
         self.assertNotIn("mtw:need-human", ops.labels(self.item))
 
+    def test_reviewed_qa_diagnostics_preserve_the_original_ticket_and_release_the_pending_flag_last(self):
+        import diagnostic_review
+        ticket = self.ticket
+        at = lambda minutes: (self.now + timedelta(minutes=minutes)).isoformat()
+        origin = dict(id="r", issue_id="bug", workspace_id="ws", agent_id="qa", runtime_id="rt",
+                      status="completed", created_at=at(-8), completed_at=at(-7))
+        run = dict(id="diagnostic", issue_id="bug", workspace_id="ws", agent_id="qa", runtime_id="rt",
+                   status="completed", created_at=at(-5), completed_at=at(-4), wakeup_id="wake",
+                   attribution={"source": "trigger_owner", "precise": True, "initiator": {"id": "owner"},
+                                "originator": {"id": "owner"},
+                                "evidence": {"kind": "issue_wakeup", "ref_id": "wake"}})
+        wakeup = dict(id="wake", workspace_id="ws", issue_id="bug", agent_id="qa", created_by="owner",
+                      kind="at", mode="once", revision=1, enabled=False, fire_count=1,
+                      last_task_id="diagnostic", last_task_status="completed", source_task_id=None,
+                      instruction="Measure one managed endpoint", created_at=at(-6), updated_at=at(-4))
+        messages = [dict(task_id="diagnostic", issue_id="bug", seq=1, type="tool_use", input={"command": "read"}),
+                    dict(task_id="diagnostic", issue_id="bug", seq=2, type="tool_result", output="complete")]
+        claim = dict(ticket=ticket, role="qa", agent="qa", run_id="r", state="assigned", qa_paths=1)
+        pending = dict(id="a" * 32, issue="bug", scope=self.scope, owner="qa", run="r", ticket=ticket,
+                       consume=True, reason="qa_resume_exhausted")
+        self.item.update(status="in_progress", assignee_id=None, assignee_type=None)
+        self.item["labels"] = [dict(name="mtw:type:qa-session")]
+        self.item["metadata"].update(mtw_result=ticket + ":retry", mtw_native_claim=json.dumps(claim),
+            mtw_qa_resume=json.dumps(dict(ticket=ticket, issue="bug", run="r", daemon="daemon", count=3)),
+            mtw_rsi_pending=json.dumps(pending))
+        self.evidence.update(author_id="owner", created_at=at(-1))
+        def api(*args):
+            if args == ("issue", "runs", "bug"):
+                return copy.deepcopy([origin, run])
+            if args == ("issue", "wakeup", "get", "bug", "wake"):
+                return copy.deepcopy(wakeup)
+            if args == ("issue", "run-messages", "diagnostic"):
+                return copy.deepcopy(messages)
+            if args == ("issue", "metadata", "delete", "bug", "--key", "mtw_rsi_pending"):
+                self.writes.append(args)
+                del self.item["metadata"]["mtw_rsi_pending"]
+                self.item["revision"] += 1
+                return None
+            return self.api(*args)
+        _, snapshots = diagnostic_review.snapshot(api, self.item, claim, [origin, run], "owner")
+        s = snapshots[0]
+        self.evidence["content"] = (
+            "Reviewed every diagnostic action and its result.\n"
+            f"MTW_QA_DIAGNOSTIC_REVIEW {ops.digest(ticket)} r\n"
+            f"MTW_QA_DIAGNOSTIC_RUN {s['run']} {s['wakeup']} {s['digest']}"
+        )
+        automatic = ops.unblock_plan(self.state, api, self.item, "dispatch", None, rsi=True)
+        self.assertEqual(automatic["reviewed_diagnostic_runs"], snapshots)
+        self.assertEqual(automatic["diagnostic_review"]["id"], "e")
+        original = self.evidence["content"]
+        self.evidence["content"] = "No diagnostic review"
+        with self.assertRaises(ValueError):
+            ops.unblock_plan(self.state, api, self.item, "dispatch", None, rsi=True)
+        self.evidence["content"] = original
+        self.args.unblock, self.args.evidence = "P-1", "e"
+        with self.assertRaises(ValueError):
+            ops.manage(self.home, self.args, api)
+        self.args.reviewed_qa_diagnostics = True
+        preview = ops.manage(self.home, self.args, api)
+        self.assertEqual(preview["plan"]["run"], "r")
+        self.assertEqual(preview["plan"]["reviewed_diagnostic_runs"], snapshots)
+        self.args.confirm, self.args.apply = preview["confirm"], True
+        messages[-1]["output"] = "changed"
+        with self.assertRaises(ValueError):
+            ops.manage(self.home, self.args, api)
+        self.assertFalse(self.writes)
+        messages[-1]["output"] = "complete"
+        self.assertEqual(ops.manage(self.home, self.args, api)["result"], "awaiting_dispatch")
+        self.assertEqual(self.item["status"], "todo")
+        self.assertEqual(self.item["metadata"]["mtw_ticket"], ticket)
+        self.assertEqual(json.loads(self.item["metadata"]["mtw_qa_resume"])["count"], 3)
+        self.assertNotIn("mtw_rsi_pending", self.item["metadata"])
+        self.assertEqual(self.writes[-1], ("issue", "metadata", "delete", "bug", "--key", "mtw_rsi_pending"))
+
     def test_escalated_verify_reject_requires_reviewed_tree_and_specific_approval(self):
         self.args.unblock, self.args.evidence = "P-1", "e"
         self.state.update(autopilot_id="dev-ap", verify=["verify"])

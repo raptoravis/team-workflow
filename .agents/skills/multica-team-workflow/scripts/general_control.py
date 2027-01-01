@@ -152,7 +152,7 @@ def recovery_plan(state, api, dispatch, lane, now):
                 next_run_at=next_run, trigger=trigger)
 
 
-def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False, rework=None):
+def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False, rework=None, reviewed_qa=False):
     """A completed, consumed handoff stays guarded by need-human until the last write."""
     meta, names = item["metadata"], labels(item)
     scope, tech = scope_digest(state), state["tech_lead"]
@@ -173,7 +173,7 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False, rework=No
             "非当前可解阻工单，或仍有依赖、交接、PR、他人认领")
     flags = [lab["id"] for lab in item["labels"] if lab["name"] == "mtw:need-human"]
     from rsi_queue import PENDING, pending
-    queued = pending(item) if rsi and not evidence else None
+    queued = pending(item) if rsi and (not evidence or reviewed_qa) else None
     if not queued:
         require(len(flags) == 1 and flags[0], "需要唯一的人工介入标签")
     ticket = meta.get("mtw_ticket")
@@ -205,6 +205,13 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False, rework=No
     resume = qa_paths.resume_record(item) if lane == "qa" else None
     continuation_exhausted = (resume and meta.get("mtw_result") == ticket + ":retry" and resume["ticket"] == ticket
                               and resume["run"] == claim["run_id"] and resume["count"] == qa_paths.RESUME_LIMIT)
+    diagnostic_comment = None
+    if reviewed_qa:
+        require(rsi and evidence and queued and queued["reason"] == "qa_resume_exhausted"
+                and continuation_exhausted and not stage and not rework
+                and not any(meta.get(k) for k in ("mtw_qa_repair", "mtw_rsi_project_repair",
+                                                  "mtw_native_handoff", "mtw_pending_human_notice")),
+                "仅限已耗尽的原 QA 续测及经管理员复核的诊断")
     wait = lane == "qa" and meta.get("mtw_result") in {
         ticket + ":" + code for code in ("wait_account", "wait_fixture", "wait_guard", "wait_benefit")}
     # An administrator rework sends a rejected review or verify stage back to the Dev that owns the
@@ -302,10 +309,27 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False, rework=No
     runs = api("issue", "runs", item["id"])
     require(isinstance(runs, list) and runs and all(r["issue_id"] == item["id"] and r["status"] in RUN_TERMINAL for r in runs),
             "原单仍有活动或未知 Run")
-    from engineering_runs import handoff_run
-    last, questions = handoff_run(api, item, claim, runs,
-                                 allow_questions=stage in {"mtw:review:pending", "mtw:verify:stage-1"}
-                                 and meta.get("mtw_result") == ticket + ":human")
+    if reviewed_qa:
+        from diagnostic_review import reviewed
+        comments = api("issue", "comment", "list", item["id"], "--thread", evidence, "--tail", "0")
+        matches = [c for c in comments if c["id"] == evidence and c["issue_id"] == item["id"]]
+        require(len(matches) == 1, "未找到指定的原单处理记录")
+        last, questions = reviewed(api, item, claim, runs, state["owner"], matches[0])
+        diagnostic_comment = matches[0]
+    else:
+        from engineering_runs import handoff_run
+        try:
+            last, questions = handoff_run(api, item, claim, runs,
+                                         allow_questions=stage in {"mtw:review:pending", "mtw:verify:stage-1"}
+                                         and meta.get("mtw_result") == ticket + ":human")
+        except ValueError:
+            if not (rsi and not evidence and queued and queued["reason"] == "qa_resume_exhausted"
+                    and continuation_exhausted and not stage
+                    and not any(meta.get(k) for k in ("mtw_qa_repair", "mtw_rsi_project_repair",
+                                                      "mtw_native_handoff", "mtw_pending_human_notice"))):
+                raise
+            from diagnostic_review import latest_owner_review
+            last, questions, diagnostic_comment = latest_owner_review(api, item, claim, runs, state["owner"])
     require(last["id"] == claim["run_id"] and last["agent_id"] == claim["agent"] and (last["status"] == "completed" or exhausted),
             "最近 Run 与原人工交接不符")
     plan = dict(action="unblock", target=item["id"], identifier=item["identifier"], revision=item["revision"],
@@ -313,7 +337,10 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False, rework=No
                 ticket=digest(ticket), evidence=evidence,
                 resume_status="todo" if rework_on else "in_review" if stage else "todo", stage=stage)
     if questions:
-        plan["readonly_question_runs"] = questions
+        plan["reviewed_diagnostic_runs" if diagnostic_comment else "readonly_question_runs"] = questions
+    if diagnostic_comment:
+        plan["diagnostic_review"] = dict(id=diagnostic_comment["id"],
+                                         revision=digest([diagnostic_comment["revision"], diagnostic_comment["content"]]))
     if rework_on:
         stage_labels = [lab["id"] for lab in item["labels"] if lab["name"] == stage]
         require(len(stage_labels) == 1 and stage_labels[0], "返工需要唯一的阶段标签")
@@ -363,7 +390,9 @@ def plan(state, api, args, now):
             item = api("issue", "get", args.unblock)
             require(args.unblock in (item["id"], item["identifier"]), "工单身份不符")
             rework = dict(grant=getattr(args, "grant_attempts", 0) or 0) if getattr(args, "rework", False) else None
-            change = unblock_plan(state, api, item, dispatch["id"], args.evidence, rework=rework)
+            reviewed_qa = getattr(args, "reviewed_qa_diagnostics", False)
+            change = unblock_plan(state, api, item, dispatch["id"], args.evidence, rework=rework,
+                                  rsi=reviewed_qa, reviewed_qa=reviewed_qa)
     return dict(change, scope=scope_digest(state), dispatcher=dispatch["id"], control=state["control_issue"])
 
 
@@ -428,10 +457,16 @@ def execute(state, api, args, approved, now):
                 and done["metadata"].get("mtw_next") == rework["next_key"]
                 and (not rework["grant"] or done["metadata"].get(ATTEMPT_GRANT_KEY) == str(rework["grant"])),
                 "返工写入回读不符，保留人工介入标签")
-    api("issue", "label", "remove", target, approved["label"])
+    if current.get("rsi_pending"):
+        from rsi_queue import PENDING
+        api("issue", "metadata", "delete", target, "--key", PENDING)
+    else:
+        api("issue", "label", "remove", target, approved["label"])
     final = api("issue", "get", target)
     require(final["id"] == target and "mtw:need-human" not in labels(final)
             and not final.get("assignee_id") and final["status"] == target_status
+            and (not current.get("rsi_pending") or "mtw_rsi_pending" not in final["metadata"])
+            and (not current.get("ticket") or digest(final["metadata"].get("mtw_ticket")) == current["ticket"])
             and (not rework or approved["stage"] not in labels(final)),
             "移除标签后状态变化，请核对原单与新 Run")
     return "awaiting_dispatch"
@@ -479,6 +514,8 @@ def main():
     parser.add_argument("--slots", type=int)
     parser.add_argument("--minutes", type=int, default=60)
     parser.add_argument("--evidence", help="原单管理员或技术负责人处理记录的根评论 UUID")
+    parser.add_argument("--reviewed-qa-diagnostics", action="store_true",
+                        help="原管理员复核全部一次性诊断运行后，恢复已耗尽的原 QA 续测")
     parser.add_argument("--rework", action="store_true",
                         help="把已消费的审查或一阶段验收退回交回原 Dev 返工（处理记录须含 MTW_REWORK 候选树行），而非原样复验")
     parser.add_argument("--grant-attempts", type=int, default=0, choices=range(ATTEMPT_GRANT_MAX + 1),
@@ -490,6 +527,8 @@ def main():
         parser.error("参数与动作不匹配")
     if (args.rework and not (args.unblock and args.evidence)) or (args.grant_attempts and not args.rework):
         parser.error("--rework 需要 --unblock 与 --evidence，--grant-attempts 仅用于 --rework")
+    if args.reviewed_qa_diagnostics and not (args.unblock and args.evidence and not args.rework):
+        parser.error("--reviewed-qa-diagnostics 需要 --unblock 与 --evidence，不能与 --rework 同用")
     try:
         if args.apply:
             from password_gate import require_update_authorization
