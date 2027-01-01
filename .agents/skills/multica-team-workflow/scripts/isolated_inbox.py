@@ -8,7 +8,7 @@ import threading
 import types
 
 
-def install_windows_test_lock_shim(root):
+def install_windows_test_lock_shim(root, monkeypatch=None):
     """Model local file locks for one disposable inbox child on Windows.
 
     This does not verify native POSIX locking; Linux and WSL use real fcntl.
@@ -89,7 +89,10 @@ def install_windows_test_lock_shim(root):
                 pass
 
     mod.flock = flock
-    sys.modules['fcntl'] = mod
+    if monkeypatch is None:
+        sys.modules['fcntl'] = mod
+    else:
+        monkeypatch.setitem(sys.modules, 'fcntl', mod)
     return True
 
 

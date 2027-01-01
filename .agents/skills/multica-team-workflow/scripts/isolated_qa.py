@@ -158,12 +158,13 @@ def test_live_phone_lobby_revocation(flow, qa_review, change):
 """
 H5_PHONE_WINDOWS_LOCK_PLUGIN = """\
 import pytest
+from pathlib import Path
+from isolated_inbox import install_windows_test_lock_shim
 
 
 @pytest.fixture(autouse=True)
 def mtw_h5_windows_lock(monkeypatch):
-    from test_h5_release import install_windows_flock_shim
-    install_windows_flock_shim(monkeypatch)
+    install_windows_test_lock_shim(Path.cwd().parent.parent, monkeypatch)
 """
 H5_ADVISOR_OFFLINE_PLAYTEST = "h5-advisor-offline-playtest"
 H5_ADVISOR_SOURCE_REVIEW = "h5-advisor-source-review"
@@ -2348,7 +2349,9 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
     if plan:
         result["case_manifest"] = policy.digest(plan)
     print("evidence", evidence, flush=True)
-    with temporary_run_root(base, long_paths=cases == [H5_PHONE_LOBBY]) as root:
+    short_windows_run = os.name == "nt" and cases == [H5_PHONE_LOBBY]
+    run_base = Path(tempfile.gettempdir()).resolve() if short_windows_run else base
+    with temporary_run_root(run_base, long_paths=short_windows_run) as root:
         env = clean_env(root)
         src = root / "src"
         print("MTW_ISOLATED_PHASE extract", flush=True)
