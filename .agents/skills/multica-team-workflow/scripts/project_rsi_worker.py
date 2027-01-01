@@ -141,6 +141,8 @@ def finish(home, file):
 
 def model_packet(packet):
     """Reduce the view sent to the model, never the controller's original evidence."""
+    import incident_guidance
+
     facts = dict(packet.get("facts") or {})
     claim = obj(facts.get("mtw_native_claim"))
     if claim:
@@ -155,7 +157,9 @@ def model_packet(packet):
         facts["mtw_native_claim"] = current
     usage = obj(packet.get("usage"))
     measured = {k: usage[k] for k in _USAGE_KEYS if type(usage.get(k)) is int and usage[k] >= 0}
-    return dict(packet, facts=facts, usage=measured or {"unavailable": True})
+    result = dict(packet, facts=facts, usage=measured or {"unavailable": True})
+    result.update(incident_guidance.for_case(packet, claim))
+    return result
 
 
 def project_guidance(state):

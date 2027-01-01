@@ -38,13 +38,25 @@ class HomeDiscoveryDiagnostics(unittest.TestCase):
             report = server.diagnose_home_discovery(self.root, self.sha)
         self.assertEqual(report, {"sha": self.sha, "binding": "same_instance", "samples": {
             "proxy_dice": results[0], "backend_dice": results[1], "backend_catalog": results[2],
-        }})
+        }, "measurement": {"request_order": ["proxy_dice", "backend_dice", "backend_catalog"],
+                           "cache_state": "uncontrolled", "body_validated": False}})
         self.assertEqual(alive.call_args_list, [call(self.instance, self.sha), call(later, self.sha)])
         self.assertEqual(request.call_args_list, [
             call(31000, "/api/world/public-dice"),
             call(31001, "/api/world/public-dice"),
             call(31001, "/api/game/packs"),
         ])
+
+    def test_successful_headers_do_not_claim_body_validation_or_a_cold_cache(self):
+        with (
+            patch.object(server, "_load_state", return_value=self.state(self.instance)),
+            patch.object(server, "_instance_alive", return_value=True),
+            patch.object(server, "_discovery_request", return_value={"status": 200, "headers_ms": 2}),
+        ):
+            report = server.diagnose_home_discovery(self.root, self.sha)
+        self.assertTrue(all(row["status"] == 200 for row in report["samples"].values()))
+        self.assertFalse(report["measurement"]["body_validated"])
+        self.assertEqual(report["measurement"]["cache_state"], "uncontrolled")
 
     def test_discards_samples_when_the_instance_or_deployment_changes(self):
         for later, alive in (({**self.instance, "supervisor_birth": 5678}, [True]),
