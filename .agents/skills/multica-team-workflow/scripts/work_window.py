@@ -559,7 +559,7 @@ def main(argv=None):
     parser.add_argument("--explore-percent", type=int, metavar="N",
                         help="每轮保留的自动探索单百分比（0–100，默认 100），不改变排班、探针补单或 QA 并发")
     parser.add_argument("--mode", choices=WORK_MODES, help="缺省工作模式：explore 自动探索提单；existing-only 仅处理已有及 Issuebot 手工工单。窗口显式 =MODE 优先；临时窗口使用此缺省值")
-    parser.add_argument("--schedule", action="append", help="可重复，整组替换排班：[DAYS@]HH:MM-HH:MM[=explore|existing-only]。default 恢复缺省多窗口（工作日 09:00-18:00 探索，其余时间仅处理工单），off 关闭排班；窗口不得重叠")
+    parser.add_argument("--schedule", action="append", help="可重复，整组替换排班：[DAYS@]HH:MM-HH:MM[=explore|existing-only]。新建窗口省略 =MODE 时默认 explore；已有旧版排班如无窗口模式则继承 CONTROL 的缺省工作模式。default 恢复缺省多窗口（工作日 09:00-18:00 探索，其余时间仅处理工单），off 关闭排班；窗口不得重叠")
     parser.add_argument("--days", help="配合 --schedule 设置生效星期（如 mon-fri、weekdays、daily 或 mon,tue,wed,thu,fri）")
     parser.add_argument("--drain", action="store_true", help="停止探索新问题和新建工单，继续派发并完成已有工单，自动暂停时汇报未完成项")
     parser.add_argument("--run-for", help="临时工作窗口（如 2h、4h），使用缺省 --mode，到期收尾已有工单后暂停（单次覆盖）")

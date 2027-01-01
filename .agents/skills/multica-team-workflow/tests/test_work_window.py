@@ -49,7 +49,8 @@ import test_native_dispatch as tnd
 
 def legacy_work_schedule():
     """Keep coverage for saved weekday 09:00-17:00 single-window schedules."""
-    return build_work_schedule("09:00-17:00")
+    return parse_work_schedule(dict(version=1, enabled=True, start="09:00", end="17:00",
+                                    days=["mon", "tue", "wed", "thu", "fri"], timezone="Asia/Shanghai"))
 
 
 class WorkWindowParsingTests(unittest.TestCase):

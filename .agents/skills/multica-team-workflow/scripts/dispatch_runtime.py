@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -204,6 +205,102 @@ def path_overlap(paths, owners):
     return None
 
 
+_TEXT_HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@")
+_TEXT_INDEX = re.compile(rb"^index [0-9a-f]+\.\.[0-9a-f]+ 100(?:644|755)$")
+
+
+def _text_merge_spans(base, tree, paths, *, cwd=None):
+    """Record bounded base-line edits for regular text files only."""
+    if len(paths) > 32:
+        return {}
+    result = {}
+    deadline = time.monotonic() + 10
+    for path in paths:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if any(char in path for char in "\r\n\0"):
+            continue
+        try:
+            raw = subprocess.check_output(
+                ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+                 "--unified=0", base, tree, "--", path],
+                timeout=min(2, remaining), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=cwd,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        lines = raw.splitlines()
+        if (sum(line.startswith(b"diff --git ") for line in lines) != 1
+                or not any(_TEXT_INDEX.fullmatch(line) for line in lines)
+                or any(line.startswith((b"new file mode ", b"deleted file mode ", b"old mode ",
+                                         b"GIT binary patch", b"Binary files ")) for line in lines)):
+            continue
+        spans = []
+        for line in lines:
+            if not line.startswith(b"@@ "):
+                continue
+            match = _TEXT_HUNK.match(line)
+            if not match:
+                spans = []
+                break
+            spans.append([int(match[1]), int(match[2]) if match[2] is not None else 1])
+            if len(spans) > 64:
+                spans = []
+                break
+        if spans:
+            result[path] = spans
+    return result
+
+
+def _review_text_spans(item, path):
+    if "mtw:review:pending" not in issue_labels(item):
+        return None
+    meta = issue_meta(item)
+    payload = parse_json_str(meta.get("mtw_candidate_files"))
+    candidate = parse_candidate(meta.get("mtw_candidate"))
+    if (not isinstance(payload, dict) or not candidate
+            or payload.get("candidate") != meta.get("mtw_candidate")
+            or not isinstance(payload.get("files"), list) or path not in payload["files"]):
+        return None
+    proof = payload.get("text_merge")
+    if not isinstance(proof, dict) or proof.get("base") != candidate["base"]:
+        return None
+    entries = proof.get("spans")
+    spans = entries.get(path) if isinstance(entries, dict) else None
+    if (not isinstance(spans, list) or not 0 < len(spans) <= 64
+            or any(not isinstance(span, list) or len(span) != 2
+                   or any(type(n) is not int or n < 0 or n > 10**9 for n in span)
+                   for span in spans)):
+        return None
+    return candidate["base"], spans
+
+
+def _review_text_mergeable(item, owner, path):
+    left, right = _review_text_spans(item, path), _review_text_spans(owner, path)
+    if not left or not right or left[0] != right[0]:
+        return False
+    # Leave three untouched base lines on both sides of every edit.
+    for a_start, a_count in left[1]:
+        for b_start, b_count in right[1]:
+            if not (a_start + max(a_count, 1) + 2 < b_start - 3
+                    or b_start + max(b_count, 1) + 2 < a_start - 3):
+                return False
+    return True
+
+
+def candidate_overlap(item, paths, owners):
+    """Release only certified independent review edits; retain later-stage locks."""
+    conflicts = {}
+    for path in paths:
+        for owner in owners.get(path, ()):
+            if not _review_text_mergeable(item, owner, path):
+                conflicts[path] = owner.get("identifier") or owner["id"]
+                break
+    if conflicts:
+        return sorted(set(conflicts.values())), len(conflicts)
+    return None
+
+
 def overlap_map(items, now, *, draining=False):
     """Only earlier/active/higher-priority live candidates can delay a later one. A stale hint cannot lock a queue."""
     owners, blocked = {}, {}
@@ -219,7 +316,7 @@ def overlap_map(items, now, *, draining=False):
         paths = _paths(item)
         if not paths:
             continue
-        prior = path_overlap(paths, owners)
+        prior = candidate_overlap(item, paths, owners)
         if prior:
             blocked[item["id"]] = prior
             continue
@@ -229,7 +326,7 @@ def overlap_map(items, now, *, draining=False):
             continue
         if -300 <= age < 1800:
             for path in paths:
-                owners[path] = item.get("identifier") or item["id"]
+                owners.setdefault(path, []).append(item)
     return blocked
 
 
@@ -1174,11 +1271,18 @@ def record_candidate_files(cli, item, meta, claim, ticket):
     max_bytes = min(2000, max(0, 5200 - other_bytes))
     payload = dict(candidate=candidate, files=paths)
     value = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    if paths and max_bytes - len(value.encode("utf-8")) >= 120:
+        spans = _text_merge_spans(parsed["base"], parsed["tree"], paths)
+        if spans:
+            with_proof = json.dumps(dict(payload, text_merge=dict(base=parsed["base"], spans=spans)),
+                                    separators=(",", ":"), ensure_ascii=False)
+            if len(with_proof.encode("utf-8")) <= max_bytes:
+                value = with_proof
     previous = parse_candidate(claim.get("input"))
     if previous and previous["tree"] and previous["tree"] != parsed["tree"]:
         try:
             delta = git_changed_paths(previous["tree"], parsed["tree"], timeout=15, stderr=subprocess.DEVNULL)
-            extended = json.dumps(dict(payload, rework=delta), separators=(",", ":"), ensure_ascii=False)
+            extended = json.dumps(dict(json.loads(value), rework=delta), separators=(",", ":"), ensure_ascii=False)
             if len(extended.encode()) <= max_bytes:
                 value = extended
         except (OSError, UnicodeError, subprocess.SubprocessError):

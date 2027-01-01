@@ -750,6 +750,68 @@ class DispatchPriorityExecutionTests(unittest.TestCase):
                             for a in report["actions"]))
         self.assertTrue(any("`VERIFY-NEXT`" in row["content"] for row in io.comments["review-conflict"].values()))
 
+    def test_separate_text_edits_dispatch_parallel_reviews_but_keep_later_stage_locked(self):
+        cfg, io, template = nd_fx.NativeDispatchTests()._finished_dev()
+        candidate = template["metadata"]["mtw_candidate"]
+        base = contract.parse_candidate(candidate)["base"]
+        del io.issues["feature"]
+        for iid, spans in (("early", [[10, 1]]), ("late", [[80, 1]])):
+            row = io.add_issue(
+                iid, status="in_review", creator_id="agent-issue",
+                labels=("mtw:type:bug", contract.ISSUE_BUG_SOURCE_LABEL, "mtw:review:pending"),
+                metadata=dict(
+                    mtw_native_scope=cfg["native_scope"], mtw_candidate=candidate,
+                    mtw_candidate_files=json.dumps(dict(
+                        candidate=candidate, files=["shared.py"],
+                        text_merge=dict(base=base, spans={"shared.py": spans}))),
+                ),
+            )
+            row["updated_at"] = io.now().isoformat()
+        report = self._run_dev(io)
+        self.assertEqual(report["dispatched"], 2)
+        self.assertEqual({io.issues[i]["assignee_id"] for i in ("early", "late")}, {"agent-review"})
+
+        # The proof grants review concurrency only. Stage-1 verification still
+        # waits behind the active reviews of the same file.
+        verify = io.add_issue(
+            "verify-conflict", status="in_review", creator_id="agent-issue",
+            labels=("mtw:type:bug", contract.ISSUE_BUG_SOURCE_LABEL, "mtw:verify:stage-1"),
+            metadata=dict(
+                mtw_native_scope=cfg["native_scope"], mtw_candidate=candidate,
+                mtw_reviewed=f"200.n2.review.agent-review:{candidate}",
+                mtw_candidate_files=io.issues["early"]["metadata"]["mtw_candidate_files"],
+            ),
+        )
+        verify["updated_at"] = io.now().isoformat()
+        report = self._run_dev(io)
+        self.assertIsNone(verify["assignee_id"])
+        self.assertTrue(any(a["kind"] == "wait_overlap" and a["issue"] == "verify-conflict"
+                            for a in report["actions"]))
+
+    def test_close_or_unverified_text_edits_still_wait(self):
+        cfg, io, template = nd_fx.NativeDispatchTests()._finished_dev()
+        candidate = template["metadata"]["mtw_candidate"]
+        base = contract.parse_candidate(candidate)["base"]
+        del io.issues["feature"]
+        for iid, spans, proof_base in (("first", [[10, 1]], base),
+                                       ("near", [[12, 1]], base),
+                                       ("other-base", [[80, 1]], "f" * 40)):
+            row = io.add_issue(
+                iid, status="in_review", creator_id="agent-issue",
+                labels=("mtw:type:bug", contract.ISSUE_BUG_SOURCE_LABEL, "mtw:review:pending"),
+                metadata=dict(
+                    mtw_native_scope=cfg["native_scope"], mtw_candidate=candidate,
+                    mtw_candidate_files=json.dumps(dict(
+                        candidate=candidate, files=["shared.py"],
+                        text_merge=dict(base=proof_base, spans={"shared.py": spans}))),
+                ),
+            )
+            row["updated_at"] = io.now().isoformat()
+        report = self._run_dev(io)
+        self.assertEqual(report["dispatched"], 1)
+        self.assertIsNone(io.issues["near"]["assignee_id"])
+        self.assertIsNone(io.issues["other-base"]["assignee_id"])
+
     def test_aged_review_reserves_files_only_when_dispatched(self):
         for age, retry, winner in ((179, False, "fresh"), (180, False, "aged"), (180, True, "fresh")):
             with self.subTest(minutes=age, retry=retry):

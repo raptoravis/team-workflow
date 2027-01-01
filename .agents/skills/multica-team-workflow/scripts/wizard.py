@@ -1983,7 +1983,7 @@ def main(argv=None):
     parser.add_argument("--worktree-root", help="Absolute directory where bootstrap and per-Issue worktrees are created (default: parent of --repo-dir)")
     parser.add_argument("--switch-engine", help="Explicitly change cached bots in place: 'codex=antigravity dev.claude=RUNTIME_UUID'; requires --reuse, preserves IDs and names")
     parser.add_argument("--work-window", metavar="SPEC", action="append",
-                        help="可重复，整组设置循环排班：[DAYS@]HH:MM-HH:MM[=explore|existing-only]；默认工作日 09:00-18:00 探索，其余时间仅处理工单；off 关闭，default 恢复缺省；更新省略则沿用")
+                        help="可重复，整组设置循环排班：[DAYS@]HH:MM-HH:MM[=explore|existing-only]；新建窗口省略 =MODE 时默认 explore；已有旧版排班如无窗口模式则继承 CONTROL 缺省模式；默认工作日 09:00-18:00 探索，其余时间仅处理工单；off 关闭，default 恢复缺省；更新省略则沿用")
     parser.add_argument("--work-days", metavar="DAYS",
                         help="循环工作时间窗口的生效星期（默认 mon-fri，可选 weekdays、daily 或逗号列表如 mon,tue,wed,thu,fri）")
     parser.add_argument("--work-timezone", metavar="TZ",

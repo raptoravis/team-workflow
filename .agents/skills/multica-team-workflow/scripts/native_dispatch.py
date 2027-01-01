@@ -41,7 +41,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import multica_api
-from dispatch_runtime import OVERLAP_STAGES, _paths, path_overlap
+from dispatch_runtime import OVERLAP_STAGES, _paths, candidate_overlap
 from issue_workspace import MARKER as ISSUE_WORKTREE_LINE, same_workspace_path, workspace_names
 from general_capacity import capacity
 import qa_history
@@ -4513,7 +4513,7 @@ class NativeDispatcher:
         if self.runtime_home and stage in OVERLAP_STAGES:
             # A confirmed assignment is fresh even if its pre-dispatch hint had expired.
             for path in _paths(fresh):
-                self._assigned_files[path] = fresh.get("identifier") or fresh["id"]
+                self._assigned_files.setdefault(path, []).append(fresh)
 
         self._note("dispatched", issue=item.get("identifier", item["id"]), role=role, agent=worker["name"], ticket=ticket)
         return True
@@ -6643,7 +6643,7 @@ class NativeDispatcher:
                 if stage in ("mtw:review:pending", "mtw:verify:stage-1"):
                     conflict = overlaps.get(item["id"])
                     if not conflict and self._assigned_files:
-                        conflict = path_overlap(_paths(item), self._assigned_files)
+                        conflict = candidate_overlap(item, _paths(item), self._assigned_files)
                     if conflict:
                         earlier, count = conflict
                         self._note("wait_overlap", issue=item["id"], earlier=earlier, files=count)

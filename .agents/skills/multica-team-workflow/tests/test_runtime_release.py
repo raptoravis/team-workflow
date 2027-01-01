@@ -3,6 +3,7 @@
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -173,15 +174,17 @@ class RuntimeTests(unittest.TestCase):
         meta["mtw_issue_workspace"] = json.dumps(dict(issue="feature", state="ready",
                                                       path=str(work), branch="mtw/bmtx-79-login", scope=cfg["native_scope"]))
         io.runs["feature"][0]["status"] = "running"
-        with patch.object(Path, "cwd", return_value=work), patch(
+        with patch.object(Path, "cwd", return_value=work), patch.object(
+                dispatch, "_text_merge_spans", return_value={}), patch(
                 "dispatch_runtime.subprocess.check_output", return_value=b"shared\0other\0") as git:
             result = dispatch.worker_done(io.cli, "feature", meta["mtw_ticket"])
             self.assertEqual(result["files"], 2)
             self.assertEqual(json.loads(meta["mtw_candidate_files"])["files"], ["other", "shared"])
+            calls_before_rejected_ticket = git.call_count
             meta["mtw_consumed"] = meta["mtw_ticket"]
             with self.assertRaises(ValueError):
                 dispatch.worker_done(io.cli, "feature", meta["mtw_ticket"])
-            self.assertEqual(git.call_count, 1)
+            self.assertEqual(git.call_count, calls_before_rejected_ticket)
 
     def test_dispatch_binds_late_run_once_and_refuses_ambiguous_history(self):
         for mismatch in ("", "prior", "multiple", "agent", "ticket"):
@@ -239,6 +242,55 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(dispatch.overlap_map(io.issues.values(), io.now()))
         io.issues["a"]["status"] = "done"
         self.assertEqual(self.runner(cfg, io).run()["dispatched"], 1)
+
+    def test_candidate_file_hints_use_real_git_text_edits(self):
+        repo = self.root / "text-edits"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=repo, stderr=subprocess.DEVNULL).decode().strip()
+
+        git("init", "-q")
+        original = [f"line {n:03d}\n" for n in range(1, 101)]
+        source = repo / "shared.txt"
+        source.write_text("".join(original), encoding="utf-8")
+        (repo / "asset.bin").write_bytes(b"before\0data")
+        git("add", ".")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+
+        trees = []
+        for line in (10, 80):
+            changed = list(original)
+            changed[line - 1] = f"changed {line}\n"
+            source.write_text("".join(changed), encoding="utf-8")
+            (repo / "asset.bin").write_bytes(f"changed {line}\0data".encode())
+            git("add", ".")
+            trees.append(git("write-tree"))
+
+        first = dispatch._text_merge_spans(base, trees[0], ["shared.txt", "asset.bin"], cwd=repo)
+        second = dispatch._text_merge_spans(base, trees[1], ["shared.txt", "asset.bin"], cwd=repo)
+        self.assertEqual(first, {"shared.txt": [[10, 1]]})
+        self.assertEqual(second, {"shared.txt": [[80, 1]]})
+
+        ticket = "100.n.dev.agent-dev"
+        candidate = f"{ticket}:{base}:{base}:-:-:{trees[1]}"
+        saved = {}
+
+        def cli(*args):
+            saved[args[5]] = args[9]
+
+        cwd = Path.cwd()
+        try:
+            os.chdir(repo)
+            with patch.object(dispatch, "verify_registered_worktree"):
+                count = dispatch.record_candidate_files(cli, {"id": "sample"},
+                                                        {"mtw_candidate": candidate}, {}, ticket)
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(count, 2)
+        payload = json.loads(saved["mtw_candidate_files"])
+        self.assertEqual(payload["text_merge"]["spans"], second)
 
     def test_quota_moves_to_fresh_ticket_only_on_eligible_spare(self):
         cfg, io, issue = df.NativeDispatchTests()._finished_dev()

@@ -30,8 +30,14 @@ def utc(day=22, hour=2, minute=0):
 
 class MultipleScheduleParsingTests(unittest.TestCase):
     def test_roundtrip_legacy_and_multiple_schedules(self):
-        legacy = c.build_work_schedule("09:00-17:00")
-        self.assertEqual(c.build_work_schedule(["09:00-17:00"]), legacy)
+        schedule_one = c.build_work_schedule("09:00-17:00")
+        self.assertEqual(c.build_work_schedule(["09:00-17:00"]), schedule_one)
+        self.assertEqual(schedule_one["version"], 2)
+        self.assertEqual(schedule_one["windows"][0]["mode"], "explore")
+        self.assertEqual(c.effective_work_mode({c.WORK_MODE_KEY: "existing-only",
+                                                 c.WORK_SCHEDULE_KEY: schedule_one}, utc()), "explore")
+        named_day = c.build_work_schedule("weekdays@09:00-17:00")
+        self.assertEqual(named_day["windows"][0]["mode"], "explore")
         schedule = c.build_work_schedule(ALL_HOURS)
         self.assertEqual(schedule["version"], 2)
         self.assertEqual(c.parse_work_schedule(c.encode_work_schedule(schedule)), schedule)
@@ -42,7 +48,8 @@ class MultipleScheduleParsingTests(unittest.TestCase):
         self.assertEqual(c.build_work_schedule("default", previous=schedule), c.default_work_schedule())
         self.assertFalse(c.build_work_schedule("off", previous=schedule)["enabled"])
         replaced = c.build_work_schedule("10:00-18:00", previous=schedule)
-        self.assertEqual(replaced["version"], 1)
+        self.assertEqual(replaced["version"], 2)
+        self.assertEqual(replaced["windows"][0]["mode"], "explore")
 
     def test_default_explores_weekdays_09_to_18_and_handles_issues_at_all_other_times(self):
         schedule = c.default_work_schedule()
@@ -67,7 +74,7 @@ class MultipleScheduleParsingTests(unittest.TestCase):
                     self.assertEqual(c.effective_work_mode(metadata, now), expected)
 
     def test_default_reset_and_custom_days_preserve_off_hours_processing(self):
-        legacy = c.build_work_schedule("09:00-17:00")
+        legacy = window_tests.legacy_work_schedule()
         self.assertEqual(c.build_work_schedule(previous=legacy), legacy)
         self.assertEqual(c.build_work_schedule("default", previous=legacy), c.default_work_schedule())
         custom = c.build_work_schedule("default", days="mon,tue", timezone_name="Asia/Singapore")
@@ -133,7 +140,12 @@ class MultipleScheduleParsingTests(unittest.TestCase):
         metadata[c.WORK_MODE_KEY] = "existing-only"
         self.assertEqual(c.effective_work_mode(metadata, utc(hour=9)), "existing-only")
         del metadata[c.WORK_WINDOW_KEY]
-        metadata[c.WORK_SCHEDULE_KEY] = c.build_work_schedule(["09:00-12:00", "13:00-17:00"])
+        # Saved v2 windows without a mode retain their legacy fallback.
+        metadata[c.WORK_SCHEDULE_KEY] = c.parse_work_schedule(dict(
+            version=2, enabled=True, timezone="Asia/Shanghai", windows=[
+                dict(days=["mon", "tue", "wed", "thu", "fri"], start="09:00", end="12:00"),
+                dict(days=["mon", "tue", "wed", "thu", "fri"], start="13:00", end="17:00"),
+            ]))
         self.assertEqual(c.effective_work_mode(metadata, utc()), "existing-only")
 
 

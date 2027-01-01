@@ -1530,7 +1530,12 @@ def build_work_schedule(spec=None, *, days=None, timezone_name=None, previous=No
             resolved_days = list(prior["days"])
         else:
             resolved_days = list(WORK_SCHEDULE_DEFAULT_DAYS)
-        return dict(version=1, enabled=True, start=start, end=end, days=resolved_days, timezone=tz_name)
+        # New single-window schedules carry their mode explicitly. Legacy v1
+        # schedules remain readable and keep their original fallback behavior.
+        return parse_work_schedule(dict(
+            version=2, enabled=True, timezone=tz_name,
+            windows=[dict(start=start, end=end, days=resolved_days, mode="explore")],
+        ))
     if prior and not prior.get("enabled") and days is None:
         return dict(version=1, enabled=False, timezone=tz_name)
     if not prior or not prior.get("enabled"):
@@ -1561,6 +1566,8 @@ def _build_schedule_windows(specs, days, timezone_name, prior):
             if mode not in WORK_MODES:
                 raise ValueError("工作窗口模式须为 explore 或 existing-only")
             entry["mode"] = mode
+        else:
+            entry["mode"] = "explore"
         day_spec, at, hours = left.partition("@")
         entry["days"] = parse_work_days(day_spec) if at else default_days
         entry["start"], entry["end"] = parse_work_window_range(hours if at else left)
