@@ -818,6 +818,10 @@ def routing(value):
 def restart_reason(item, rules):
     path = read_marker(item)
     features = re.findall(r"^- 功能 ID：\x60([^\x60\r\n]+)\x60", item.get("description") or "", re.M)
+    from qa_history import structured_target
+    target = structured_target(item)
+    if target and (not path or len(features) != 1 or target != (features[0], path["id"])):
+        return None
     for key, row in rules.items():
         if (features == [row["feature"]] and path and path["profile"] == row["profile"]
                 and path["id"] in row["paths"] and path["requires"] == row["requires"]):

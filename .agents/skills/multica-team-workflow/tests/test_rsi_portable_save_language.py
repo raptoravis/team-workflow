@@ -41,7 +41,14 @@ class TestRsiPortableSaveLanguage(unittest.TestCase):
         self.assertFalse(qa_paths.portable_save(_make_item("save-resume")))
         self.assertFalse(qa_paths.portable_save(_make_item("npc-inventory")))
 
-    def test_worker_template_mentions_save_language_for_restart_safe(self):
+    def test_structured_target_must_agree_with_the_pinned_restart(self):
+        item = _make_item()
+        item["metadata"].update(mtw_qa_feature_id="save-resume", mtw_qa_path_id="save-language")
+        self.assertTrue(qa_paths.portable_save(item))
+        item["metadata"]["mtw_qa_path_id"] = "unrelated"
+        self.assertFalse(qa_paths.portable_save(item))
+
+    def test_worker_template_requires_the_pinned_restart_reason(self):
         text = instructions.worker_template("multica-qabot-runner", "qa", doki=True)
         self.assertIn("claim.qa_restart_reason", text)
         self.assertIn("routing.restart", text)
