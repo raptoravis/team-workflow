@@ -1456,7 +1456,8 @@ class NativeInstallation(unittest.TestCase):
         # An explicit option still wins and keeps the saved days.
         explicit = argparse.Namespace(work_window="08:00-18:00", work_days=None, work_timezone=None)
         result = native.work_schedule_setting(dict(work_schedule=saved), meta, explicit)
-        self.assertEqual((result["start"], result["end"], result["days"]), ("08:00", "18:00", ["mon", "tue"]))
+        self.assertEqual(result["version"], 2)
+        self.assertEqual(result["windows"], [dict(start="08:00", end="18:00", days=["mon", "tue"], mode="explore")])
         # Local edit after the last sync (online still equals what this machine wrote): local wins.
         synced_old = native.encode_work_schedule(dict(saved, end="22:00"))
         local_edit = dict(work_schedule=saved, **{native.WORK_SCHEDULE_SYNCED: synced_old})
@@ -1469,7 +1470,7 @@ class NativeInstallation(unittest.TestCase):
         # An explicit option still overrides the adopted online value without printing a fallback notice.
         with redirect_stdout(io.StringIO()) as explicit_out:
             result = native.work_schedule_setting(stale_local, meta, explicit)
-        self.assertEqual((result["start"], result["end"]), ("08:00", "18:00"))
+        self.assertEqual(result["windows"], [dict(start="08:00", end="18:00", days=["mon", "tue"], mode="explore")])
         self.assertEqual(explicit_out.getvalue(), "")
 
     def test_explicit_resume_only_restarts_recorded_quota_paused_rules(self):

@@ -41,8 +41,8 @@
   },
   ".agents/skills/multica-team-workflow/SKILL.md": {
     "selected_sha256": "0b84f765a4cfbf2d7ed113bda07d845add7e47820334a9daa0dce35e050ee8c5",
-    "live_sha256": "9e0dee151982ab22ddc279fe8728967648abf71f37315c8e20aa51f1bc27f92b",
-    "reason": "Keep discovery metadata with an empty instruction body. Add the existing concurrency-audit and update entry points to the description; validate the minimal registration schema while preserving immutable historical selection and replay evidence. Diagnostic and original-issue recovery behavior remain covered by test_creator_routing.py. Discovery now directs stalled-ticket audits to compare both concurrency and instruction-pinned release observations."
+    "live_sha256": "eb8812738b7c1397193cf093b94ec64bbd9d5fbf5906d2a084d64876c6927b5f",
+    "reason": "Keep discovery metadata with an empty instruction body and state that work windows default to exploration. The mode remains explicit in newly built schedules, while saved legacy schedules preserve their fallback. The historical selection and replay evidence remain unchanged; test_work_schedule_windows.py covers the behavior."
   },
   ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl": {
     "selected_sha256": "6c2117b8619e11fbaf9d5e27930041ae58da290c12f057ae896c75045e05aae8",

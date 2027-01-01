@@ -4304,9 +4304,9 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
         self.assertEqual(merged_native["test_git_authorization"]["publish"], "allow")
         self.assertEqual(merged_native["qa_surface"], "cli")
         self.assertTrue(merged_native["issue_public_to_workspace"])
-        self.assertEqual(merged_native["work_schedule"]["start"], "09:30")
-        self.assertEqual(merged_native["work_schedule"]["end"], "19:30")
-        self.assertEqual(merged_native["work_schedule"]["days"], ["mon", "tue", "wed", "thu"])
+        self.assertEqual(merged_native["work_schedule"]["version"], 2)
+        self.assertEqual(merged_native["work_schedule"]["windows"], [dict(
+            start="09:30", end="19:30", days=["mon", "tue", "wed", "thu"], mode="explore")])
         self.assertEqual(self.platform.autopilots[qa_ap_id]["status"], "paused")
 
     def test_reuse_model_tiers_and_partial_node_refresh(self):
