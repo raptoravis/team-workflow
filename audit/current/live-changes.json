@@ -6,8 +6,8 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
-    "live_sha256": "52646f3419f1379d4b6dc6f943ee30e5ffea76f255ad3701b2b736d107449ce1",
-    "reason": "Deliver QA procedures by path, distinguish resumable budget interruptions and hand off drafts registered before drain."
+    "live_sha256": "d52ffa01052cc9225429177d77b9fddb179bfbff817af82b517b1db54edde759",
+    "reason": "Deliver QA procedures by path, distinguish resumable budget interruptions and hand off drafts registered before drain. Use project-specific deployment verification and keep story playback and save deletion out of the shared QA instructions."
   },
   ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl": {
     "selected_sha256": "3dd77d869487ff5a7bb378da7e69abf366c7a8080375510404074260b4740f9f",
