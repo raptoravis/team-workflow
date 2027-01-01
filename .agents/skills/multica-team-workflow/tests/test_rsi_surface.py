@@ -105,7 +105,7 @@ class RsiSurfaceContracts(unittest.TestCase):
             self.repo, self.home, SCRIPTS, self.wt_root, None,
         )
         self.assertNotIn("/api/deploy-info", qa_web)
-        self.assertEqual(qa_web.count("awaiting_deploy 自动写 mtw_native_wait=deploy"), 1)
+        self.assertEqual(qa_web.count("TICKET:awaiting_deploy"), 1)
         self.assertNotIn("qa_snapshot.py", qa_web)
         self.assertNotIn("只读共享", qa_web)
         self.assertIn("ego-browser", qa_web)
@@ -123,7 +123,7 @@ class RsiSurfaceContracts(unittest.TestCase):
         self.assertNotIn("/api/deploy-info", qa_doki)
         self.assertNotIn("无缓存核对 /api/deploy-info", qa_doki)
         self.assertIn("核对项目验证指南指定的部署版本", qa_web)
-        self.assertEqual(qa_doki.count("awaiting_deploy 自动写 mtw_native_wait=deploy"), 1)
+        self.assertEqual(qa_doki.count("交接 awaiting_deploy"), 1)
         self.assertNotIn("qa_snapshot.py", qa_doki)
         self.assertNotIn(contract.QA_SURFACE_CLI_MARKER, qa_doki)
 

@@ -109,7 +109,7 @@ class QaBugSource(unittest.TestCase):
         self.assertNotIn("fetch 目标分支后检出", qa)
         for required in (".mtw/features/index.json", ".mtw/features/__NATIVE_SCOPE__.json",
                          ".mtw/features/__NATIVE_SCOPE__/", "读取失败或校验不通过时不得回退", "git show <测试SHA>", "gh api",
-                         "MTW_NATIVE_QA_FEATURE_DIRS 1", "accounts/part-login", "跨目录全局唯一",
+                         "MTW_NATIVE_QA_FEATURE_DIRS 1",
                          ":(exclude).mtw/features/**", "优先验证", "继续常规关键路径探索"):
             self.assertIn(required, qa)
 
@@ -123,27 +123,39 @@ class QaBugSource(unittest.TestCase):
         self.assertIn("native_dispatch.py", dispatch)
         self.assertIn("MTW_NATIVE_EXPLOREBOT 1", explore)
         self.assertIn("native_dispatch.py", explore)
-        intake=instructions.template("multica-issuebot-intake")
-        for marker in ("mtw:type:bug", "mtw:type:feature", "mtw:type:optimization", "mtw:type:testcase", "mtw:type:catalog", "mtw:attempt:0", "mtw:source:issuebot", "mtw_native_scope"):
-            self.assertIn(marker, intake)
         for marker in ("mtw_native_wait=deploy", "TICKET:awaiting_deploy", "工单描述中的 HEAD SHA 仅为派单时快照"):
             self.assertIn(marker, qa)
 
     def test_qa_session_self_close_contract_is_scoped_ordered_and_fallback_safe(self):
+        from unittest.mock import patch
+        import dispatch_runtime as runtime
+
         qa = instructions.template("multica-qabot-runner")
-        dispatch = instructions.template("multica-dispatchbot-coordinator")
-        for marker in (
-            "不得修改 `CONTROL`、负责人或其他业务单状态",
-            "mtw_result=TICKET:intake",
-            "mtw_result=TICKET:done",
-            "mtw_consumed=TICKET",
-            "不得自关单或写 `mtw_consumed`",
-        ):
-            self.assertIn(marker, qa)
         self.assertNotIn("multica issue status", qa)
-        result_pos = qa.index("回读 `mtw_result=TICKET:done`")
-        status_pos = qa.index("`--no-start` 关单并回读 `status=done`")
-        consumed_pos = qa.index("回读 `mtw_consumed=TICKET`")
-        self.assertLess(result_pos, status_pos)
-        self.assertLess(status_pos, consumed_pos)
-        self.assertIn("MTW_NATIVE_PY_DISPATCH 1", dispatch)
+        self.assertNotIn("issue metadata set", qa)
+        for confirm in (False, True):
+            events = []
+            item = dict(status="in_progress", metadata=dict(mtw_ticket="t", mtw_submit_comment="t:done"))
+
+            def api(*args):
+                self.assertEqual(args, ("issue", "status", "i", "done", "--no-start"))
+                events.append("status")
+                if confirm:
+                    item["status"] = "done"
+
+            def write(cli, iid, key, value):
+                self.assertEqual(iid, "i")
+                events.append((key, value))
+                item["metadata"][key] = value
+                return item
+
+            claim = item, item["metadata"], {"state": "assigned"}, None, "run"
+            with patch.object(runtime, "verify_worker_claim", return_value=claim), \
+                    patch.object(runtime, "_set_and_verify_meta", side_effect=write):
+                if confirm:
+                    self.assertTrue(runtime.worker_submit(api, "i", "t", "qa", "qa1", "done")["closed"])
+                else:
+                    with self.assertRaisesRegex(ValueError, "status read-back"):
+                        runtime.worker_submit(api, "i", "t", "qa", "qa1", "done")
+            self.assertEqual(events, [("mtw_result", "t:done"), "status"] +
+                             ([("mtw_consumed", "t")] if confirm else []))

@@ -355,14 +355,18 @@ def context(cli, args):
     return result
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     for key in ("workspace", "project", "scope", "agent", "issue"):
         parser.add_argument("--" + key, required=True)
     parser.add_argument("--role", choices=("dev", "testcase", "scan", "review", "qa", "issue"), required=True)
     parser.add_argument("--profile")
     parser.add_argument("--doki-repo", help="本机 Doki 网页 QA 的只读引导仓库，仅用于展示本票专项步骤")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    args = parse_args()
     api.workspace_id.set(args.workspace)
     api.profile.set(args.profile or None)
     try:

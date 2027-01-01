@@ -59,6 +59,7 @@ jobs:
       - run: python tools/doc_lint.py
       - run: python evals/context/check.py
       - run: python evals/ablation4/check.py
+      - run: python evals/ablation5/check.py
       - run: python -m unittest discover -s tools
   contracts:
     needs: [checks, docs]

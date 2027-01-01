@@ -11,8 +11,9 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import qa_paths
 import execution_registry
+import qa_paths
+import work_handoff
 from issue_workspace import workspace_names
 from multica_api import is_transient_transport_error, parallel_reads, uncached_reads
 from native_contract import (
@@ -42,15 +43,18 @@ from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_han
 
 _HUMAN_ACTION_CODES = ("access", "decision", "workspace", "environment")
 _QA_ACTION_CODES = ("environment", "model", "art", "identity", "billing", "decision", "access", "scope")
-_DEV_OUTCOMES = ("review", "fail", "retry", "human", "quota", "provider_limit")
-_TESTCASE_OUTCOMES = ("review", "intake", "fail", "retry", "human", "quota", "provider_limit")
-_SCAN_OUTCOMES = ("verify", "fail", "retry", "human", "quota", "provider_limit")
-_REVIEW_OUTCOMES = ("approved", "reject", "outdated", "retry", "human", "quota", "provider_limit")
+_COMMON_OUTCOMES = ("retry", "human", "quota", "provider_limit")
 _QA_OUTCOMES = (
     "done", "intake", "wait_account", "wait_fixture", "wait_guard", "wait_benefit",
-    "awaiting_deploy", "retry", "human", "quota", "provider_limit",
+    "awaiting_deploy", *_COMMON_OUTCOMES,
 )
-_ISSUE_OUTCOMES = ("done", "retry", "human", "quota", "provider_limit")
+SUBMIT_OUTCOMES: dict[str, tuple[str, ...]] = {
+    **{role: (success, "fail", *_COMMON_OUTCOMES) for role, success in work_handoff.PUBLISH_OUTCOMES.items()},
+    "review": ("approved", "reject", "outdated", *_COMMON_OUTCOMES),
+    "qa": _QA_OUTCOMES,
+    "issue": ("done", *_COMMON_OUTCOMES),
+}
+SUBMIT_OUTCOMES["testcase"] += ("intake",)
 SCHEDULE_DUE_SECONDS = 25
 RECHECK_SKEW_SECONDS = 1.0
 
@@ -899,7 +903,6 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
     item, meta, claim, run = _verify_worker_assignment(cli, iid, ticket, role, agent)
     if str(meta.get("mtw_result", "")).startswith(ticket + ":") or ticket_actions(meta, ticket):
         raise ValueError("Ticket already reported or waiting for intervention")
-    import work_handoff
     if acceptance_file is not None:
         if role != "dev" or "mtw:type:feature" not in issue_labels(item):
             raise ValueError("--acceptance-file requires a feature Dev preflight")
@@ -965,7 +968,6 @@ def worker_preflight(cli, iid, ticket, role, agent, *, status="ready", reasons=N
 
 
 def _handoff_file(meta, path):
-    import work_handoff
     body = _read_submit_comment(meta, path)
     if body is None or len(body.encode("utf-8")) > work_handoff.LIMIT:
         raise ValueError("Invalid handoff file size")
@@ -1090,6 +1092,42 @@ def _submit_qa_done(cli, iid, ticket, agent, comment_file):
                 comment_posted=True, closed=True)
 
 
+def validate_submission(role: str, outcome: str, *, base=None, expected_tree=None, human_action=None,
+                        qa_action=None, qa_retry_reason=None, qa_restart_safe=False, comment_file=None,
+                        baseline_report=None, checklist_file=None) -> bool:
+    """Validate action-specific arguments before any I/O. Return whether this publishes a candidate."""
+    allowed = SUBMIT_OUTCOMES.get(role, ())
+    if outcome not in allowed:
+        raise ValueError(f"Invalid {role} outcome: {outcome}")
+    publishing = work_handoff.PUBLISH_OUTCOMES.get(role) == outcome
+    if checklist_file is not None and not publishing and (role, outcome) != ("review", "reject"):
+        raise ValueError("--checklist-file requires candidate submission or Review reject")
+    if baseline_report is not None and (role != "dev" or outcome != "review" or not comment_file):
+        raise ValueError("--baseline-report requires Dev review and --comment-file")
+    if human_action is not None and human_action not in _HUMAN_ACTION_CODES:
+        raise ValueError(f"Invalid human_action code: {human_action}")
+    if qa_action is not None and qa_action not in _QA_ACTION_CODES:
+        raise ValueError(f"Invalid qa_action code: {qa_action}")
+    if human_action is not None and (role == "qa" or outcome != "human"):
+        raise ValueError("--human-action requires a non-QA human outcome")
+    if qa_action is not None and (role != "qa" or outcome != "human"):
+        raise ValueError("--qa-action requires a QA human outcome")
+    if qa_retry_reason is not None and ((role, outcome) != ("qa", "retry") or
+                                        qa_retry_reason not in qa_paths.RETRY_ACTIONS):
+        raise ValueError("Expected a known --qa-retry-reason for QA retry")
+    if qa_restart_safe and (role != "qa" or outcome != "retry" or qa_retry_reason not in {"save_read", "story_load"}):
+        raise ValueError("--qa-restart-safe requires a QA save_read or story_load retry")
+    if publishing and not base:
+        raise ValueError(f"--base is required when submitting {role} outcome={outcome}")
+    if base is not None and role not in work_handoff.PUBLISH_OUTCOMES:
+        raise ValueError("--base requires a candidate-producing role")
+    if expected_tree is not None and not base:
+        raise ValueError("--expected-tree requires --base")
+    if (role, outcome) == ("review", "reject") and not checklist_file:
+        raise ValueError("Review reject requires --checklist-file; use the preflight rework_report schema")
+    return publishing
+
+
 def worker_submit(
     cli,
     iid,
@@ -1111,36 +1149,11 @@ def worker_submit(
     home=None,
 ):
     """Single-command Dev/Review/QA handoff: verify ownership, record state, post comment, set result, wake Dispatch."""
-    outcomes_by_role = {
-        "dev": _DEV_OUTCOMES,
-        "testcase": _TESTCASE_OUTCOMES,
-        "scan": _SCAN_OUTCOMES,
-        "review": _REVIEW_OUTCOMES,
-        "qa": _QA_OUTCOMES,
-        "issue": _ISSUE_OUTCOMES,
-    }
-    allowed = outcomes_by_role.get(role, ())
-    if outcome not in allowed:
-        raise ValueError(f"Invalid {role} outcome: {outcome}")
-    import work_handoff
-    publishing = work_handoff.PUBLISH_OUTCOMES.get(role) == outcome
-    if checklist_file is not None and not publishing and (role, outcome) != ("review", "reject"):
-        raise ValueError("--checklist-file requires candidate submission or Review reject")
-    if baseline_report is not None and (role != "dev" or outcome != "review" or not comment_file):
-        raise ValueError("--baseline-report requires Dev review and --comment-file")
-    if human_action is not None and human_action not in _HUMAN_ACTION_CODES:
-        raise ValueError(f"Invalid human_action code: {human_action}")
-    if qa_action is not None and qa_action not in _QA_ACTION_CODES:
-        raise ValueError(f"Invalid qa_action code: {qa_action}")
-    if human_action is not None and (role == "qa" or outcome != "human"):
-        raise ValueError("--human-action requires a non-QA human outcome")
-    if qa_action is not None and (role != "qa" or outcome != "human"):
-        raise ValueError("--qa-action requires a QA human outcome")
-    if qa_retry_reason is not None and ((role, outcome) != ("qa", "retry") or
-                                        qa_retry_reason not in qa_paths.RETRY_ACTIONS):
-        raise ValueError("Expected a known --qa-retry-reason for QA retry")
-    if qa_restart_safe and (role != "qa" or outcome != "retry" or qa_retry_reason not in {"save_read", "story_load"}):
-        raise ValueError("--qa-restart-safe requires a QA save_read or story_load retry")
+    publishing = validate_submission(
+        role, outcome, base=base, expected_tree=expected_tree, human_action=human_action, qa_action=qa_action,
+        qa_retry_reason=qa_retry_reason, qa_restart_safe=qa_restart_safe, comment_file=comment_file,
+        baseline_report=baseline_report, checklist_file=checklist_file,
+    )
     if role == "qa" and outcome == "done":
         return _submit_qa_done(cli, iid, ticket, agent, comment_file)
 
@@ -1177,8 +1190,6 @@ def worker_submit(
     reviewed_val = None
     attachments = []
     if role in work_handoff.PUBLISH_OUTCOMES:
-        if publishing and not base:
-            raise ValueError(f"--base is required when submitting {role} outcome={outcome}")
         if base:
             candidate_val, recorded = _record_dev_candidate(cli, item, meta, ticket, base, expected_tree,
                                                             baseline_report=baseline_report)
@@ -1342,9 +1353,8 @@ def _wake_reported(cli, item, meta, claim, item_labels, now, home):
     return dict(files=count, wake=wake_dispatch(cli, item, claim, now or datetime.now(timezone.utc), home=home))
 
 
-if __name__ == "__main__":
+def parse_worker_args(argv=None):
     import argparse
-    import multica_api
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--workspace", required=True)
@@ -1352,9 +1362,9 @@ if __name__ == "__main__":
     parser.add_argument("--issue", required=True)
     parser.add_argument("--ticket", required=True)
     parser.add_argument("--action", choices=("wake", "preflight", "submit"), default="wake")
-    parser.add_argument("--role", choices=("dev", "testcase", "scan", "review", "qa", "issue"))
+    parser.add_argument("--role", choices=tuple(SUBMIT_OUTCOMES))
     parser.add_argument("--agent")
-    parser.add_argument("--status", choices=("ready", "blocked"), default="ready")
+    parser.add_argument("--status", choices=("ready", "blocked"))
     parser.add_argument("--reason", action="append", default=[])
     parser.add_argument("--review-input")
     parser.add_argument("--outcome")
@@ -1369,28 +1379,44 @@ if __name__ == "__main__":
     parser.add_argument("--known-handoff", help="Omit unchanged worker_context handoff evidence at preflight")
     parser.add_argument("--checklist-file", help="Shared finding or resolution JSON")
     parser.add_argument("--baseline-report", help="Repeated differential suite results for Dev review")
-    args = parser.parse_args()
-    if args.baseline_report is not None and args.action != "submit":
-        parser.error("--baseline-report requires --action submit")
-    if args.acceptance_file is not None and args.action != "preflight":
-        parser.error("--acceptance-file requires --action preflight")
-    if args.checklist_file is not None and args.action != "submit":
-        parser.error("--checklist-file requires --action submit")
+    args = parser.parse_args(argv)
+    if args.action == "preflight" and not (args.role and args.agent):
+        parser.error("--role and --agent are required for --action preflight")
+    if args.action == "submit" and not (args.role and args.agent and args.outcome):
+        parser.error("--role, --agent and --outcome are required for --action submit")
+    if args.review_input is not None and args.role != "review":
+        parser.error("--review-input requires --role review")
+    if args.acceptance_file is not None and args.role != "dev":
+        parser.error("--acceptance-file requires --role dev")
+    for action, fields in (
+        ("submit", ("outcome", "base", "expected_tree", "human_action", "qa_action", "qa_retry_reason",
+                    "qa_restart_safe", "comment_file", "checklist_file", "baseline_report")),
+        ("preflight", ("acceptance_file", "known_handoff", "review_input", "status", "reason")),
+    ):
+        if action != args.action:
+            for field in fields:
+                if getattr(args, field) != parser.get_default(field):
+                    parser.error(f"--{field.replace('_', '-')} requires --action {action}")
+    if args.action == "preflight":
+        args.status = args.status or "ready"
+    return args
+
+
+if __name__ == "__main__":
+    import multica_api
+
+    args = parse_worker_args()
     multica_api.workspace_id.set(args.workspace)
     multica_api.profile.set(args.profile)
     if args.action == "wake":
         result = worker_done(multica_api.cli, args.issue, args.ticket)
     elif args.action == "preflight":
-        if not args.role or not args.agent:
-            parser.error("--role and --agent are required for --action preflight")
         result = worker_preflight(
             multica_api.cli, args.issue, args.ticket, args.role, args.agent,
             status=args.status, reasons=args.reason, review_input=args.review_input, acceptance_file=args.acceptance_file,
             known_handoff=args.known_handoff,
         )
     else:
-        if not args.role or not args.agent or not args.outcome:
-            parser.error("--role, --agent and --outcome are required for --action submit")
         result = worker_submit(
             multica_api.cli, args.issue, args.ticket, args.role, args.agent, args.outcome,
             base=args.base, expected_tree=args.expected_tree,

@@ -47,15 +47,20 @@ REQUIRED_HUMAN_DOCS = {
     "docs/rsi-guide.md": 1000,
     "docs/yunxing-onboarding.md": 1000,
 }
-PROSE = re.compile(r"(?i)(\.mdx?|\.mdc|\.cursorrules)$|(^|/)\.cursor/rules/")
+PROSE = re.compile(r"(?i)\.(mdx?|mdc|rst|adoc|cursorrules)$|(^|/)\.cursor/rules/")
 MARKDOWN_LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 EVIDENCE = ("evals/", "audit/")  # immutable experiment records, never loaded as instructions
-SKILL_REGISTRATION = re.compile(r"\.agents/skills/[^/]+/SKILL\.md")
 
 
 def human_doc(rel: str) -> bool:
-    return rel == "README.md" or (rel.startswith("docs/") and rel.lower().endswith((".md", ".mdx"))
-                                  and Path(rel).name not in {"AGENTS.md", "CLAUDE.md", "GEMINI.md", "SKILL.md"})
+    if rel == "README.md":
+        return True
+    if not rel.startswith("docs/") or not rel.lower().endswith((".md", ".mdx")):
+        return False
+    path = Path(rel.lower())
+    if set(path.parts) & {".agents", ".cursor", "spec", "specs", "architecture"}:
+        return False
+    return not re.match(r"^(agents|claude|gemini|skill|specs?|architecture)[._-]|.*\.instructions\.", path.name)
 
 CREDENTIAL = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|sk-[A-Za-z0-9_-]{32,}"
@@ -163,8 +168,11 @@ def lint_skill(root: Path, pkg: Path) -> list[str]:
     budget = 0 if pkg.name == "multica-team-workflow" else SKILL_BODY_BUDGET
     if body > budget:
         errors.append(f"{rel}: body is {body} bytes, budget {budget}")
-    if pkg.name == "multica-team-workflow" and len(lines[2].encode()) > 180:
-        errors.append(f"{rel}: description exceeds 180 bytes")
+    if pkg.name == "multica-team-workflow":
+        if len(lines[2].encode()) > 64:
+            errors.append(f"{rel}: description exceeds 64 bytes")
+        if FLAG.search(lines[2]) or SCRIPT.search(lines[2]):
+            errors.append(f"{rel}: command in skill discovery metadata")
     return errors
 
 
@@ -260,8 +268,9 @@ def lint_credentials(root: Path) -> list[str]:
 
 def lint_prose(root: Path, budgets: dict[str, int]) -> list[str]:
     errors: list[str] = []
+    registrations = {(pkg / "SKILL.md").relative_to(root).as_posix() for pkg in packages(root)}
     for rel in prose_files(root):
-        if SKILL_REGISTRATION.fullmatch(rel) or human_doc(rel):
+        if rel in registrations or human_doc(rel):
             continue  # lint_skill
         budget = budgets.get(rel)
         if budget is None:

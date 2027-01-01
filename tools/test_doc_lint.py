@@ -60,6 +60,18 @@ class DocLint(unittest.TestCase):
                 (root / rel).write_text("x" * 5000, encoding="utf8")
             self.assertEqual(doc_lint.lint(root), [])
 
+    def test_instructions_cannot_hide_in_human_guides_or_orphan_registrations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(Path(tmp))
+            paths = ("docs/AGENTS.override.md", "docs/architecture.md", "docs/specs/workflow.md",
+                     "docs/.cursor/rules/custom.md", "docs/agents.md", "docs/check.instructions.md",
+                     ".cursorrules", ".agents/skills/orphan/SKILL.md")
+            for name in paths:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("Run these instructions.", encoding="utf8")
+            errors = doc_lint.lint_prose(root, doc_lint.PROSE_BUDGETS)
+            self.assertEqual(sorted(paths), [e.split(":")[0] for e in errors])
+
     def test_registered_docs_name_only_existing_scripts_and_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = make_repo(Path(tmp))
@@ -144,6 +156,14 @@ class DocLint(unittest.TestCase):
             errors = doc_lint.lint(root)
             self.assertEqual(sum("budget" in e for e in errors), 2)
             self.assertTrue(any("__main__.py" in e and "password" in e for e in errors))
+
+    def test_topic_metadata_cannot_reintroduce_operational_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp)/"multica-team-workflow"
+            pkg.mkdir()
+            for text in ("Multica --apply", "Multica wizard.py", "例"*20):
+                (pkg/"SKILL.md").write_text(f"---\nname: {pkg.name}\ndescription: {text}\n---\n", encoding="utf8")
+                self.assertTrue(doc_lint.lint_skill(Path(tmp), pkg))
 
     def test_root_instructions_budget_crlf_and_references(self):
         with tempfile.TemporaryDirectory() as tmp:

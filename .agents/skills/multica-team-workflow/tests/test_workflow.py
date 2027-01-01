@@ -138,7 +138,7 @@ class Isolation(unittest.TestCase):
         self.assertIn('intake_handoff.py" --workspace-id ws --project id --scope ', instructions)
         self.assertIn("intake_handoff.py handoff", instructions)
         self.assertIn("mtw_native_claim.control_issue", instructions)
-        self.assertIn("mtw_result=TICKET:intake", instructions)
+        self.assertNotIn("issue metadata set", instructions)
 
     def test_empty_suffix_with_multiple_engines_requires_unique_node_overrides(self):
         self.args.qa_engines=self.args.review_engines=self.args.verify_engines=""

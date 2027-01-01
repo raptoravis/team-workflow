@@ -72,9 +72,17 @@ class SandboxTests(unittest.TestCase):
 
     def test_installed_verification_command_runs_every_journey_and_keeps_evidence(self):
         skill = (ROOT / ".mtw/verify/SKILL.md").read_text(encoding="utf8")
-        command, = [line for line in skill.splitlines() if line.startswith("python ")]
+        manifest = json.loads((ROOT / ".mtw/verify/manifest.json").read_bytes())
+        front, *steps = skill.strip().split("\n## ")
+        self.assertIn("name: " + manifest["name"], front.splitlines())
+        self.assertEqual([step.splitlines()[0] for step in steps], ["Launch", "Doctor", "Drive", "Evidence", "Cleanup"])
+        command, doctor, drive, evidence, cleanup = [section.split("\n", 1)[1] for section in steps]
+        self.assertEqual(doctor, harness.cmd_doctor.__name__)
+        self.assertEqual(drive, harness.cmd_drive.__name__ + "(all)")
+        self.assertEqual(cleanup, harness.cmd_cleanup.__name__)
         interpreter, script, *args = shlex.split(command)
         self.assertEqual(interpreter, "python")
+        self.assertIn(script, manifest["helpers"])
         self.assertEqual(ROOT / script, Path(harness.__file__).resolve())
         values = {"$SANDBOX_DIR": str(self.sandbox), "$EVIDENCE_DIR": str(self.evidence)}
         with contextlib.redirect_stdout(io.StringIO()) as buf:
@@ -82,7 +90,9 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(code, 0, buf.getvalue())
         self.assertTrue(json.loads(buf.getvalue())["evidence_intact"])
         self.assertFalse(self.sandbox.exists())
-        summary = json.loads((self.evidence / "verify-summary.json").read_bytes())
+        summary_path = Path(evidence.replace("$EVIDENCE_DIR", str(self.evidence)))
+        self.assertEqual(summary_path.parent, self.evidence)
+        summary = json.loads(summary_path.read_bytes())
         self.assertIs(summary["ok"], True)
         self.assertEqual(len(summary["journeys"]), 3)
         for journey in ("wizard-preview", "work-window", "explore-audit"):

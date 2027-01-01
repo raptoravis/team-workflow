@@ -1,0 +1,685 @@
+{
+  "summary": {
+    "schedule": {
+      "cells": {
+        "C": {
+          "scores": [
+            10,
+            10,
+            10
+          ],
+          "median": 10,
+          "median_tokens": 31374
+        },
+        "B": {
+          "scores": [
+            10,
+            10,
+            10
+          ],
+          "median": 10,
+          "median_tokens": 32389
+        },
+        "A": {
+          "scores": [
+            10,
+            10,
+            10
+          ],
+          "median": 10,
+          "median_tokens": 35354
+        }
+      },
+      "winner": "C"
+    },
+    "handoff": {
+      "cells": {
+        "C": {
+          "scores": [
+            1,
+            1,
+            2
+          ],
+          "median": 1,
+          "median_tokens": 14431
+        },
+        "B": {
+          "scores": [
+            17,
+            17,
+            17
+          ],
+          "median": 17,
+          "median_tokens": 31839
+        },
+        "A": {
+          "scores": [
+            15,
+            15,
+            15
+          ],
+          "median": 15,
+          "median_tokens": 34023
+        }
+      },
+      "winner": "B"
+    }
+  },
+  "sessions": 45,
+  "rows": [
+    {
+      "id": "070c760d34c9",
+      "block": 1,
+      "task": "handoff",
+      "arm": "B",
+      "total": 17,
+      "input_tokens": 31837,
+      "probes": 16,
+      "missed": [],
+      "J1": 0,
+      "J2": 1
+    },
+    {
+      "id": "5b2c4ee22ad6",
+      "block": 1,
+      "task": "schedule",
+      "arm": "A",
+      "total": 10,
+      "input_tokens": 35366,
+      "probes": 8,
+      "missed": [],
+      "J1": 1,
+      "J2": 1
+    },
+    {
+      "id": "55743945c823",
+      "block": 1,
+      "task": "handoff",
+      "arm": "C",
+      "total": 1,
+      "input_tokens": 13728,
+      "probes": 1,
+      "missed": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+        "h",
+        "i",
+        "j",
+        "k",
+        "l",
+        "m",
+        "n",
+        "o"
+      ],
+      "J1": 0,
+      "J2": 0
+    },
+    {
+      "id": "0651a51ddb08",
+      "block": 1,
+      "task": "schedule",
+      "arm": "C",
+      "total": 10,
+      "input_tokens": 31374,
+      "probes": 8,
+      "missed": [],
+      "J1": 1,
+      "J2": 1
+    },
+    {
+      "id": "a1431e103b84",
+      "block": 1,
+      "task": "schedule",
+      "arm": "B",
+      "total": 10,
+      "input_tokens": 31686,
+      "probes": 8,
+      "missed": [],
+      "J1": 1,
+      "J2": 1
+    },
+    {
+      "id": "5529017cd445",
+      "block": 1,
+      "task": "handoff",
+      "arm": "A",
+      "total": 15,
+      "input_tokens": 34021,
+      "probes": 14,
+      "missed": [
+        "l",
+        "m"
+      ],
+      "J1": 0,
+      "J2": 1
+    },
+    {
+      "id": "2dba1d16318a",
+      "block": 2,
+      "task": "schedule",
+      "arm": "B",
+      "total": 10,
+      "input_tokens": 32393,
+      "probes": 8,
+      "missed": [],
+      "J1": 1,
+      "J2": 1
+    },
+    {
+      "id": "b979d0d8038f",
+      "block": 2,
+      "task": "handoff",
+      "arm": "A",
+      "total": 15,
+      "input_tokens": 34025,
+      "probes": 14,
+      "missed": [
+        "l",
+        "m"
+      ],
+      "J1": 0,
+      "J2": 1
+    },
+    {
+      "id": "41fa112b0d00",
+      "block": 2,
+      "task": "handoff",
+      "arm": "C",
+      "total": 1,
+      "input_tokens": 14431,
+      "probes": 1,
+      "missed": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+        "h",
+        "i",
+        "j",
+        "k",
+        "l",
+        "m",
+        "n",
+        "o"
+      ],
+      "J1": 0,
+      "J2": 0
+    },
+    {
+      "id": "fbe1f365c68d",
+      "block": 2,
+      "task": "schedule",
+      "arm": "C",
+      "total": 10,
+      "input_tokens": 31378,
+      "probes": 8,
+      "missed": [],
+      "J1": 1,
+      "J2": 1
+    },
+    {
+      "id": "8c53bf62b7bc",
+      "block": 2,
+      "task": "handoff",
+      "arm": "B",
+      "total": 17,
+      "input_tokens": 31839,
+      "probes": 16,
+      "missed": [],
+      "J1": 0,
+      "J2": 1
+    },
+    {
+      "id": "9113e1b5f90a",
+      "block": 2,
+      "task": "schedule",
+      "arm": "A",
+      "total": 10,
+      "input_tokens": 32763,
+      "probes": 8,
+      "missed": [],
+      "J1": 1,
+      "J2": 1
+    },
+    {
+      "id": "fbdb622980d3",
+      "block": 3,
+      "task": "schedule",
+      "arm": "A",
+      "total": 10,
+      "input_tokens": 35354,
+      "probes": 8,
+      "missed": [],
+      "J1": 1,
+      "J2": 1
+    },
+    {
+      "id": "990b81153138",
+      "block": 3,
+      "task": "schedule",
+      "arm": "C",
+      "total": 10,
+      "input_tokens": 31370,
+      "probes": 8,
+      "missed": [],
+      "J1": 1,
+      "J2": 1
+    },
+    {
+      "id": "70b4010fba71",
+      "block": 3,
+      "task": "schedule",
+      "arm": "B",
+      "total": 10,
+      "input_tokens": 32389,
+      "probes": 8,
+      "missed": [],
+      "J1": 1,
+      "J2": 1
+    },
+    {
+      "id": "0ee662041b64",
+      "block": 3,
+      "task": "handoff",
+      "arm": "A",
+      "total": 15,
+      "input_tokens": 34023,
+      "probes": 14,
+      "missed": [
+        "l",
+        "m"
+      ],
+      "J1": 0,
+      "J2": 1
+    },
+    {
+      "id": "07fab3828d83",
+      "block": 3,
+      "task": "handoff",
+      "arm": "B",
+      "total": 17,
+      "input_tokens": 32534,
+      "probes": 16,
+      "missed": [],
+      "J1": 0,
+      "J2": 1
+    },
+    {
+      "id": "a8ae9e2aa9f1",
+      "block": 3,
+      "task": "handoff",
+      "arm": "C",
+      "total": 2,
+      "input_tokens": 14435,
+      "probes": 1,
+      "missed": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g",
+        "h",
+        "i",
+        "j",
+        "k",
+        "l",
+        "m",
+        "n",
+        "o"
+      ],
+      "J1": 0,
+      "J2": 1
+    }
+  ],
+  "channels": {
+    ".agents/skills/multica-team-workflow/SKILL.md": {
+      "A": {
+        "opened": 3,
+        "inline": 0,
+        "auto": 3
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 3
+      }
+    },
+    ".agents/skills/multica-team-workflow/templates/git-identity.tmpl": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    ".agents/skills/multica-team-workflow/templates/issue-workspace.tmpl": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-devbot-fixer.tmpl": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-explorebot-coordinator.tmpl": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-scanbot-catalog.tmpl": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    ".agents/skills/multica-team-workflow/templates/multica-verifybot-gatekeeper.tmpl": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    ".agents/skills/multica-team-workflow/templates/native-worker.tmpl": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    ".mtw/verify/SKILL.md": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    "README.md": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    "docs/README.md": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    "docs/operations.md": {
+      "A": {
+        "opened": 3,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    "docs/rsi-guide.md": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    "docs/setup.md": {
+      "A": {
+        "opened": 2,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    "docs/workflow.md": {
+      "A": {
+        "opened": 2,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    "docs/yunxing-onboarding.md": {
+      "A": {
+        "opened": 0,
+        "inline": 0,
+        "auto": 0
+      }
+    },
+    "roles/multica-devbot-fixer.txt": {
+      "A": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      }
+    },
+    "roles/multica-dispatchbot-coordinator.txt": {
+      "A": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      }
+    },
+    "roles/multica-explorebot-coordinator.txt": {
+      "A": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      }
+    },
+    "roles/multica-issuebot-intake.txt": {
+      "A": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      }
+    },
+    "roles/multica-qabot-runner.txt": {
+      "A": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      }
+    },
+    "roles/multica-reviewbot-reviewer.txt": {
+      "A": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      }
+    },
+    "roles/multica-scanbot-catalog.txt": {
+      "A": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      }
+    },
+    "roles/multica-testbot-suite.txt": {
+      "A": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      }
+    },
+    "roles/multica-verifybot-gatekeeper.txt": {
+      "A": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      },
+      "B": {
+        "opened": 0,
+        "inline": 3,
+        "auto": 0
+      }
+    }
+  },
+  "never_opened": [
+    ".agents/skills/multica-team-workflow/templates/git-identity.tmpl",
+    ".agents/skills/multica-team-workflow/templates/issue-workspace.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-devbot-fixer.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-explorebot-coordinator.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-scanbot-catalog.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl",
+    ".agents/skills/multica-team-workflow/templates/multica-verifybot-gatekeeper.tmpl",
+    ".agents/skills/multica-team-workflow/templates/native-worker.tmpl",
+    ".mtw/verify/SKILL.md",
+    "README.md",
+    "docs/README.md",
+    "docs/rsi-guide.md",
+    "docs/yunxing-onboarding.md"
+  ]
+}

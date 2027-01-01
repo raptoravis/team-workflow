@@ -1668,12 +1668,13 @@ class NativeVerifier:
     def report_failure(self, ticket, outcome, *, comment_file=None, checklist_file=None):
         """Report a classified acceptance failure, including independent manual checks."""
         ctx = self._load_context()
-        allowed = {"mtw:verify:stage-1": "reject", "mtw:verify:stage-2": "regression"}
+        from work_handoff import VERIFY_FAILURES
+        allowed = VERIFY_FAILURES
         stage, meta = ctx["stage"], ctx["meta"]
         reasons = list(ctx["reasons"])
         comment_body = None
         checklist_value = None
-        if outcome in ("reject", "regression"):
+        if outcome in allowed.values():
             try:
                 from work_handoff import LIMIT, update
                 if not checklist_file:
@@ -2956,8 +2957,14 @@ def main(argv=None):
     if args.allow_upstream_baseline and args.action != "run-checks":
         parser.error("--allow-upstream-baseline is only valid for run-checks")
     if args.action == "report-failure":
+        from work_handoff import VERIFY_FAILURES
         if not args.ticket or not args.outcome:
             parser.error("--ticket and --outcome are required for report-failure")
+        if args.outcome in VERIFY_FAILURES.values():
+            if not args.checklist_file:
+                parser.error(f"{args.outcome} requires --checklist-file")
+        elif args.checklist_file is not None:
+            parser.error("--checklist-file is only valid for reject and regression")
     elif args.ticket is not None or args.outcome is not None:
         parser.error("--ticket and --outcome are only valid for report-failure")
 

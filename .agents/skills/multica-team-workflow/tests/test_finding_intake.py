@@ -498,9 +498,9 @@ class FindingTests(unittest.TestCase):
         self.assertIn("inspect --issue ISSUE_UUID --agent", issue_rendered)
         self.assertIn("顶层 ticket", issue_rendered)
         self.assertIn("MTW_INTAKE", issue_rendered)
-        self.assertIn("mtw:type:testcase", issue_rendered)
-        self.assertIn("mtw:type:catalog", issue_rendered)
-        self.assertIn("mtw:source:issuebot", issue_rendered)
+        from intake_handoff import KIND_TO_LABEL
+        kinds, = [line for line in issue_rendered.splitlines() if line.startswith("kind ∈ ")]
+        self.assertEqual(set(kinds.split()[-1].split("|")), set(KIND_TO_LABEL))
         self.assertNotIn("multica issue create", qa_rendered)
 
     def test_scan_and_submit_hydrate_descriptions_when_issue_list_omits_description(self):

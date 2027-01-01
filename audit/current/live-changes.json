@@ -1,23 +1,23 @@
 {
   ".agents/skills/multica-team-workflow/templates/multica-explorebot-coordinator.tmpl": {
     "selected_sha256": null,
-    "live_sha256": "0d2e28ff0536a6e93b249949a9568749aa061643b7830905b9e8bde13f224d7c",
-    "reason": "Context ablation. Retain executable registration and rendered role contracts. See evals/context. Document the packaged three-issue automatic exploration ceiling, enforced after percentage scaling and covered by test_unified_intake.py."
+    "live_sha256": "a0d6c8c80f105c62bb3f02486819ffdafa9c67c2a7dd94b224dca783fbedf3e7",
+    "reason": "Ablation 5 handoff winner B. Rendered role packets and probes in evals/ablation5."
   },
   ".agents/skills/multica-team-workflow/templates/multica-qabot-runner.tmpl": {
     "selected_sha256": "9d5e0766314df01abd1bde4db5581d54ef0f71eb7085fb76e1e2ca2702ddc23a",
-    "live_sha256": "2860326d89701817b414aff0cd0d8b5608a76aed471149186358ed3f8e337f84",
-    "reason": "Keep per-path QA procedures, version evidence and pre-drain drafts. Route transient deployment reads through bounded troubleshooting before requesting human intervention."
+    "live_sha256": "0ffdd724d23ea42275f98a750498d07c2a369866c68ab6dc93a92b2613ca03c8",
+    "reason": "Ablation 5 handoff winner B. Rendered role packets and probes in evals/ablation5."
   },
   ".agents/skills/multica-team-workflow/templates/multica-testbot-suite.tmpl": {
     "selected_sha256": "3dd77d869487ff5a7bb378da7e69abf366c7a8080375510404074260b4740f9f",
-    "live_sha256": "8b61c9efbd4ae3050aba5dbf642c2428d7af7d529623f48bd06957db56bbc8d5",
-    "reason": "Use deterministic publisher_plan recommendations, continuous feature freshness and catalog archive exclusions. test_exploration_policy.py verifies retired features do not create missing-coverage work and newer features receive more rounds."
+    "live_sha256": "da43da116cccb4e407259d7cdd677d79ae565d12ba3e3e47910642c5a7fa49c1",
+    "reason": "Ablation 5 handoff winner B. Rendered role packets and probes in evals/ablation5."
   },
   ".agents/skills/multica-team-workflow/templates/multica-scanbot-catalog.tmpl": {
     "selected_sha256": "36454ad7726934651cd205d1243707fc15fbc5c013d17a29ca6b48d1c5a9a2b2",
-    "live_sha256": "589440cf42dcdc94e1dcede381954841e36ad9a7429d62bf434a3581d66211cd",
-    "reason": "Keep catalog-owned archive rules and immutable introduced_commit during automated refresh. Publication guards and regression tests in test_feature_catalog.py prevent reactivation and refreshed introduction dates; test_exploration_policy.py verifies continuous freshness weighting."
+    "live_sha256": "622992925c93902eae090a9e34899f4efdbd43b38fdbbb431faa491441295f5e",
+    "reason": "Ablation 5 handoff winner B. Rendered role packets and probes in evals/ablation5."
   },
   ".agents/skills/multica-team-workflow/templates/publisher.tmpl": {
     "selected_sha256": "ccb569c11d30af58cc5cb03b03636099496c7446657179196fb5b21f2db13987",
@@ -26,38 +26,38 @@
   },
   ".agents/skills/multica-team-workflow/templates/multica-issuebot-intake.tmpl": {
     "selected_sha256": "29dd8e956b1f9c4147065bd849648cda188905f8879734f37b8e097955af9b36",
-    "live_sha256": "2a36417040b5be5532ba9ec904e78762be9142b3fb569b10e87429e0e9a594a6",
-    "reason": "Group repeated title and identifier prefixes without dropping closed issues or changing duplicate-review snapshots. Bind each rewrite to its original draft and current intake ticket."
+    "live_sha256": "a71c71caf809013d19833c61933911f5ed162e4c538775f83fdfc91232aadbbb",
+    "reason": "Ablation 5 handoff winner B. Rendered role packets and probes in evals/ablation5."
   },
   ".agents/skills/multica-team-workflow/templates/multica-dispatchbot-coordinator.tmpl": {
     "selected_sha256": "f8824b464ff231a1b017cb6b87b76da5dd83ad93f674350de82bba12322ab4f2",
-    "live_sha256": "f01133531c409fc26d88c248e44c98e76f0ab6eb8d05a6fc8e454db6e53f95f9",
-    "reason": "Context ablation. Retain executable registration and rendered role contracts. See evals/context."
+    "live_sha256": "aaed3c849a65a15337520bcdcd82e3e15f5a65e0213200415466a317099fdeff",
+    "reason": "Ablation 5 handoff winner B. Rendered role packets and probes in evals/ablation5."
   },
   ".agents/skills/multica-team-workflow/templates/issue-workspace.tmpl": {
     "selected_sha256": "7feaf03aa782915685c7802b23747ff852ff4119b6f27f5f4b594d6bb0e3d63d",
-    "live_sha256": "9f417b29e2e719f67cc48c5c355ae6801e772469915edc6acc66cbc6715de0c2",
-    "reason": "Compact precommit-v2 issue-shared workspace and origin/type matrix validation rules while removing duplicate unconditional wake hooks."
+    "live_sha256": "c20d54d1747811e24cb3f1bf3b29a504e75f1172b79a773d0a1e2f95875f9e2e",
+    "reason": "Ablation 5 handoff winner B. Rendered role packets and probes in evals/ablation5."
   },
   ".agents/skills/multica-team-workflow/SKILL.md": {
     "selected_sha256": "0b84f765a4cfbf2d7ed113bda07d845add7e47820334a9daa0dce35e050ee8c5",
-    "live_sha256": "eb8812738b7c1397193cf093b94ec64bbd9d5fbf5906d2a084d64876c6927b5f",
-    "reason": "Keep discovery metadata with an empty instruction body and state that work windows default to exploration. The mode remains explicit in newly built schedules, while saved legacy schedules preserve their fallback. The historical selection and replay evidence remain unchanged; test_work_schedule_windows.py covers the behavior."
+    "live_sha256": "f1a1ce78f4ddf97d328d570a0470e3a2dd7d95845254298202971b7998de8184",
+    "reason": "Ablation 5 schedule winner C. Discovery metadata only."
   },
   ".agents/skills/multica-team-workflow/templates/multica-reviewbot-reviewer.tmpl": {
     "selected_sha256": "6c2117b8619e11fbaf9d5e27930041ae58da290c12f057ae896c75045e05aae8",
-    "live_sha256": "3aef3e4042ed0a2e8c6367b192c171284b3e6cb5253e353b3fbe3857b79ff065",
-    "reason": "Let preflight and submit write review evidence once. Investigate gaps before rejecting, distinguish upstream drift from a candidate defect and keep history rewrite and ownership guards."
+    "live_sha256": "169cccac014115b9931a4e3e2454635218022a7132b40a98e2dcd853211367cd",
+    "reason": "Ablation 5 handoff winner B. Rendered role packets and probes in evals/ablation5."
   },
   ".agents/skills/multica-team-workflow/templates/multica-devbot-fixer.tmpl": {
     "selected_sha256": "398c7c6336d836164cefe5ff9b0200275ad42dbd81cd96f83ea3168f490c5dba",
-    "live_sha256": "838275bb18a2e6e49f66df3af95d4f7a07642e20c5a08ecfc783aff3f0cfcdb4",
-    "reason": "Use the registered worktree and one verified submit for candidate evidence. Retain same-load comparisons and require the whole failure class, variant matrix and negative cases on rework."
+    "live_sha256": "392312be2a5e4700d893ce2b215840f21ae7aad4950cad10568479ab14ce062f",
+    "reason": "Ablation 5 handoff winner B. Rendered role packets and probes in evals/ablation5."
   },
   ".agents/skills/multica-team-workflow/templates/multica-verifybot-gatekeeper.tmpl": {
     "selected_sha256": "89a584cf7a0223e11a394d4f4e6f24f51da47b8dd90978336c3656f049ad3955",
-    "live_sha256": "7d2d40834b73f08ce11b9f9c7a809d0060275c07946703cffa78f62c99227c6e",
-    "reason": "Enable bounded retry reporting for verified transient dependency download failures and stop after the result was reported."
+    "live_sha256": "c9d02b7ea2878242a94762345f8d6d4ea61e70333d1427fe405787edde3a2d5e",
+    "reason": "Ablation 5 handoff winner B. Rendered role packets and probes in evals/ablation5."
   },
   ".mtw/verify/SKILL.md": {
     "selected_sha256": null,
@@ -66,7 +66,7 @@
   },
   ".agents/skills/multica-team-workflow/templates/native-worker.tmpl": {
     "selected_sha256": "7b44d30b947643d0212688b6f4ca07b2087f99c13335b11d722f00cc81ff4bb0",
-    "live_sha256": "c66aea6bc017df2e7fffb503376e0ee3ddf76564aedd7981812215e12338f1b3",
-    "reason": "Share the verified context entry across roles. Retrieve missing evidence before requesting human input and retain ownership checks. Stop before worktree or source changes when execution requirements mismatch; preflight records platform, Python and tool gaps and returns retry to wait for a matching environment without consuming infrastructure retries. Explain lossless metadata_refs so workers reuse evidence already present in the context instead of fetching duplicate fields. Covered by test_autonomy_efficiency.py."
+    "live_sha256": "dade8416ffb46b34f788e4b605c7cf54af67b6b56938b1ff2d8885ce9a14d376",
+    "reason": "Ablation 5 handoff winner B. Rendered role packets and probes in evals/ablation5."
   }
 }

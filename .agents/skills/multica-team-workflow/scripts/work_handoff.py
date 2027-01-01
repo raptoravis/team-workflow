@@ -8,6 +8,7 @@ from native_contract import QA_OPTIMIZATION_LABEL, issue_labels, issue_meta, par
 ACCEPTANCE = "mtw_acceptance"
 CHECKLIST = "mtw_rework_checklist"
 PUBLISH_OUTCOMES = {"dev": "review", "testcase": "review", "scan": "verify"}
+VERIFY_FAILURES = {"mtw:verify:stage-1": "reject", "mtw:verify:stage-2": "regression"}
 LIMIT = 16000
 ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}\Z")
 

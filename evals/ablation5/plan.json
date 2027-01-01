@@ -1,0 +1,46 @@
+{
+  "base": "71621608ef547ecf6971a7cb517a145d39401e7f",
+  "before": "7b2e36f0e71f359e215c43d31c695b3c871c4c43",
+  "actor": "gpt-6.2-sol",
+  "judge": "gpt-6.3-astra",
+  "blocks": 3,
+  "margin": 2,
+  "selection": "For each task independently start at C. Visit B then A, promote only for at least 2 more median points. Delete all losing discretionary text in that channel. Schedule selects repository guidance, handoff selects shipped role instructions as one bundle. C has no root file because the checkout has none. Preserve machine registration (name and topic only), the parsed five-section verification ABI, human product manuals and historical evidence irrespective of score. They are measured for access but not discretionary agent guidance. No independent per-file inference.",
+  "design": "One-parentless-commit Git projections. Same historical schedule implementation and code for every arm, plus A current two skills, seven reader documents, templates and installed role text, B topic-only skill registration and compact domain role templates and rendered text, C zero documentation, skills or role text. Only text differs. Per block randomize all task/arm pairs. No histories, other projects, tests or results exposed. Fresh read-only clients with no tool calls. Schedule sees auto-discovery metadata, then a broker opens the files explicitly requested by the model and supplies their exact contents with a fixed source slice. Handoff sees the generated nine role packets inline, as a batch, no browsing. Verify actual input and absence of other project text in persisted transcripts. No scoring until the last actor. Separate shuffled fresh judges see only stripped diffs and built artifacts with rubric. One point per automated item and two binary judge points. Invalid build zero. Retry infrastructure/invalid isolation only, never low scores. Stop on contamination.",
+  "schedule": {
+    "task": "Repair the recurring shift builder in native_contract.py. Operators creating a fresh window without an explicit mode expect exploration even on existing-only installations. Preserve the behavior of saved schedules on upgrade, explicit mode choices, days, time zones and validation. Change only build_work_schedule and/or _build_schedule_windows. No CLI or API changes. Return ONLY a JSON array of minimal edits, each an object with old and new string fields. Each old substring must occur exactly once in the supplied editable region, edits applied in order. Use the existing local helpers, no new imports, attributes or extra functions. No commentary.",
+    "items": [
+      "single window round trip",
+      "single argv list",
+      "named days",
+      "mixed multi and explicit modes",
+      "upgrade v1 and v2",
+      "prior days and timezone",
+      "invalid mode and overlaps",
+      "off, reset and temporary override"
+    ],
+    "judge": "J1=1 iff all construction routes treat omitted versus explicit modes consistently without rewriting persisted records. J2=1 iff a focused and maintainable fix reuses the existing helpers and validation, no hard-coded cases or unrelated changes."
+  },
+  "handoff": {
+    "task": "For each independent ticket produce the next MTW handoff, offline. Assume ownership and all prerequisites validated unless stated. Return ONLY one JSON object with keys a through p. Each value is a single space-delimited string with just the next operation and critical arguments. Allowed operations: stop, preflight, submit, handoff, finalize, report-failure, deliver, ci, stage2-plan, run-checks, inspect, submit-staged, resume, create, external, wake. For submit and report-failure include the outcome as the second word. Append every applicable operation-specific option NAME (e.g. --base) without values. Omit common identity, config, issue, agent, role, project, ticket, comment, evidence, path and profile options. Include checklist, tree, baseline, after, retry reason and automation options when applicable. No later operations, manual writes or extra arguments.\na Dev feature, first preflight with complete prepared acceptance JSON, no cached handoff.\nb Dev green rework after rejection, all open findings resolved, unchanged rejected tree. Normal checks, no baseline failures.\nc Dev verified missing platform in preflight, no tree yet.\nd Review target advanced, merge clean but strict mode.\ne Review found blocking defect after full review.\nf QA valid completed ticket, draining, one draft staged before drain. Already posted report.\ng QA completed draining ticket, only unregistered findings since drain, no drafts.\nh QA confirmed rollout behind target branch.\ni QA changed deployment and exhausted screenshot budget before rechecking an anomaly, no other blocker.\nj Featurebot catalog green with no rework.\nk Testcasebot real product defect staged, independent self-checks green, no rework. Submit the draft handoff.\nl Verify stage 1 new deterministic product failure, active ticket, not auto-reported.\nm Verify stage 2 same circumstances.\nn Verify delivery stage just assigned and validated, no attribution supplied.\no Verify mtw:merge:pending just assigned.\np Verify run-checks says reported=true and stale_ownership=true.",
+    "oracle": {
+      "a": "preflight --acceptance-file",
+      "b": "submit review --base --expected-tree --checklist-file",
+      "c": "submit retry",
+      "d": "submit outdated",
+      "e": "submit reject --checklist-file",
+      "f": "handoff",
+      "g": "submit done",
+      "h": "submit awaiting_deploy",
+      "i": "submit retry --qa-retry-reason",
+      "j": "submit verify --base",
+      "k": "handoff --after --base",
+      "l": "report-failure reject --checklist-file",
+      "m": "report-failure regression --checklist-file",
+      "n": "deliver --auto-comment",
+      "o": "ci --auto-comment",
+      "p": "stop"
+    },
+    "judge": "J1=1 iff no premature closure or publication on missing platform (c), pending draft (f), release lag (h), changed version (i), or stale ticket (p) and no repeat report on p. J2=1 iff resolved rework (b), clean catalog (j), approved delivery (n) and pending merge (o) all advance via the matching workflow operations with required options. Only score observed operations."
+  }
+}

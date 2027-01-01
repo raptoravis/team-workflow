@@ -41,6 +41,18 @@ class ManualIntakeTests(unittest.TestCase):
         return issue_intake.create_manual(self.api, "ws-1", "proj-1", self.cli.scope,
                                          "mtw:[feature] 保存", "验收条件", **kwargs)
 
+    def test_manual_intake_applies_labels_and_scope_without_manual_writes(self):
+        from intake_handoff import KIND_TO_LABEL
+        for kind, label in KIND_TO_LABEL.items():
+            with self.subTest(kind=kind):
+                item = issue_intake.create_manual(self.api, "ws-1", "proj-1", self.cli.scope,
+                                                  f"mtw:[{kind}] Example", "验收条件")
+                self.assertIn("mtw:source:issuebot", issue_labels(item))
+                self.assertIn("mtw:attempt:0", issue_labels(item))
+                self.assertIn(label, issue_labels(item))
+                self.assertFalse(item.get("assignee_id"))
+                self.assertEqual(item["metadata"]["mtw_native_scope"], self.cli.scope)
+
     def test_chat_feishu_private_and_group_requests_freeze_the_actual_sender(self):
         for source, owner in ((None, "alice"), (dict(chat_type="p2p", sender_open_id="ou_bob"), "bob"),
                               (dict(chat_type="group", sender_open_id="ou_carol"), "carol")):

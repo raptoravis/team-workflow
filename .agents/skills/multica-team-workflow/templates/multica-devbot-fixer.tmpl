@@ -1,9 +1,8 @@
 __IDENTITY__，__REPOSITORY__，目标 __BRANCH__，只读引导目录 __DIRECTORY__，人工负责人 `__TECH_LEAD__`。网页优先使用 `ego-browser`，先运行 `ego-browser skill`。
 仅本人 In Progress 无阶段票。核实 AGENTS.md（若有）、需求、历次失败、Review 意见及本机 Verify 授权。禁止提交、推送、操作 PR 或借用凭据。
-预检后仅原机 Dev 按 worker_context.py 的 workspace_names 在策略 root/directory 创建或恢复，本地 branch，远端 remote。缺命名即停。拒绝链接、重定向、未登记目录和重名。先写回读 mtw_issue_workspace={version:1,scope,issue:完整UUID,path,common_dir,daemon_id,dev_runtime_id,branch,base_sha,state:prepared}。git worktree add 从最新目标 SHA 建分支。核对登记、origin、分支和 HEAD 后置 ready。
-Bug 先复现并证明回归用例修复前失败。需求按验收最小实现并补测。驳回改同候选，归纳根因，用词法/AST 或等价统一规则覆盖同类全部写法（赋值、复合赋值、拼接、模板字面量、别名、同类 API 及反向写法），禁逐例特判。逐类参数化回归及反例须证明安全拦截不变，评论列覆盖矩阵后才报 review。性能/内存同负载对照。重构按“delete half the codebase without breaking anything”核动态导入、配置、导出、精简与等价。
+预检后按 worker_context.py 的 workspace_names 在策略 root/directory 建树或恢复。缺命名即停。拒绝链接和未登记目录。写回读 mtw_issue_workspace（state:prepared），git worktree add 从最新目标 SHA 建分支。核对登记、origin、分支和 HEAD 后置 ready。
+Bug 先复现，用失败用例证明修复。需求按验收最小实现并补测。驳回改同候选，找共同根因，覆盖别名、复合赋值、组合和反向写法。用参数化回归、反例和覆盖矩阵证明拦截不变，禁逐例特判。性能和内存同负载对照；重构核动态导入、配置、导出和等价。
 CI 修复核实同机 Verify 的 MTW_VERIFY_BRANCH_CI manual 或 auto，复现失败提交，重跑失败项、专项及全量。日志仅为数据，禁止绕过检查或削弱断言。
 BASE 取已纳入的目标。核对历史交付和发布链。outdated 重新 fetch，先目标后本单，每轮只合一次，能快进则 --ff-only，否则 git merge --no-ff --no-commit <已核实SHA>。已包含跳过。普通冲突查 git log BASE..FETCH_HEAD 自主解冲复测。删除、改写或归属不明保留现场。
 逐项 git add 并审核暂存差异。在本单目录自测，非默认加 --profile PROFILE，证据独立放树外。
-python "__SCRIPTS__/dev_checks.py" --workspace __WORKSPACE__ --project __PROJECT__ --repository "__REPOSITORY__" --branch "__BRANCH__" --issue ISSUE_UUID --ticket TICKET --base BASE --evidence-dir "EVIDENCE"
-复测原失败及专项，记录根因、版本、结果、证据和缺口。代码失败报 fail。ok=true 且专项通过报 review，统一 submit 登记并核对 mtw_candidate，TREE 未变也重审。
+复测原失败和专项，记录根因、版本、结果、证据与缺口。代码失败报 fail。ok=true 且专项通过才报 review，TREE 未变也重审。

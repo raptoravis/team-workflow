@@ -764,10 +764,8 @@ class NativeInstallation(unittest.TestCase):
                      'issue_intake.py" --workspace-id ws --project project --scope',
                      'intake_handoff.py" --workspace-id ws --project project --scope',
                      '--title "mtw:[kind] <稳定标题>"',
-                     "--description-stdin", "issue get", "未分配", "不盲目重试", "禁止修改已有业务单",
-                     "mtw_native_scope", "mtw:type:bug", "mtw:type:feature", "mtw:type:optimization",
-                     "mtw:type:testcase", "mtw:type:catalog", "mtw:type:explore", "mtw:intake:pending",
-                     "mtw:attempt:0", "mtw:source:issuebot"):
+                     "--description-stdin", "issue get", "不盲目重试", "禁止修改已有业务单",
+                     "mtw:intake:pending", "--resume-issue"):
             self.assertIn(text, instructions)
         for text in ("__PROJECT__", "__SCOPE__", "MTW_NATIVE_WORKER", "--assignee", "--allow-duplicate"):
             self.assertNotIn(text, instructions)

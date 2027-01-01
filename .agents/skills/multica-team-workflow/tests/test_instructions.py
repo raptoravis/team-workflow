@@ -37,7 +37,6 @@ class InstructionContracts(unittest.TestCase):
         self.assertIn("无必测失败", workers[3])
         self.assertIn("再 finalize 一次", workers[3])
         issue = instructions.template("multica-issuebot-intake")
-        self.assertIn("issue list --include-closed", issue)
         self.assertIn("不得推测授权", issue)
         self.assertNotIn("歧义先问", issue)
         self.assertIn("inventory --group-titles", issue)
@@ -220,12 +219,16 @@ class InstructionContracts(unittest.TestCase):
                     nd.main(["--trigger", trigger, "team", "--task-id", "t"])
                     self.assertEqual(dispatch.call_args.kwargs["mode"], mode)
                     self.assertEqual(dispatch.call_args.kwargs["task_id"], "t")
+                    self.assertEqual(dispatch.call_args.kwargs["dry_run"], mode == "audit")
+                    self.assertEqual(nd.FeishuNotifier.from_cache_dir.call_args.kwargs["dry_run"], mode == "audit")
+                nd.main(["--mode", "audit"])
+                self.assertTrue(dispatch.call_args.kwargs["dry_run"])
+                self.assertTrue(nd.FeishuNotifier.from_cache_dir.call_args.kwargs["dry_run"])
 
     def test_publishers_bind_one_trigger_and_one_publication_checker(self):
         scan = instructions.template("multica-scanbot-catalog")
         self.assertIn("MTW_NATIVE_FEATUREBOT 1", scan)
         self.assertIn("mtw:type:catalog", scan)
-        self.assertIn("feature_catalog.py", scan)
         self.assertIn("--role scan --outcome verify", scan)
         self.assertNotIn("push origin", scan)
         testbot = instructions.template("multica-testbot-suite")
@@ -399,7 +402,6 @@ class InstructionContracts(unittest.TestCase):
             self.assertEqual("state:prepared" in content, role == "dev")
             self.assertEqual("needs_english_slug" in content, role == "dev")
             self.assertEqual("issue_workspace.py" in content, role == "dev")
-            self.assertEqual("mtw_consumed=TICKET" in content, role == "qa")
             self.assertNotIn("issue status ISSUE done", content)
             self.assertEqual(content.count("--outcome done"), int(role == "qa"))
             if role == "qa":

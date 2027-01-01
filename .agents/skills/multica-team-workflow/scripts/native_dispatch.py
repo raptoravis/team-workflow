@@ -9807,6 +9807,8 @@ def _run_dispatch(args):
                 raise ValueError("Dispatch task identity changed")
             claimed_run_id = args.task_id
         args.task_id = task or args.task_id
+    if args.mode == "audit":
+        args.dry_run = True
     io = DispatcherIO()
     notifier = None
     notifier_error = None

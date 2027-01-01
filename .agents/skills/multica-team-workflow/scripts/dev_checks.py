@@ -408,12 +408,17 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
                 failed_log=str(log) if rc else None, unchanged=report["unchanged"], summary=str(target))
 
 
-def main():
-    import multica_api
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("workspace", "project", "repository", "branch", "issue", "ticket", "base", "evidence-dir"):
         parser.add_argument("--" + key, required=True)
     parser.add_argument("--profile")
+    return parser
+
+
+def main():
+    import multica_api
+    parser = build_parser()
     args = parser.parse_args()
     home = installed_home(__file__)
     if not home:
