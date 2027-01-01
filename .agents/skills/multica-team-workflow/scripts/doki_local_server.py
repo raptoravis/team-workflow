@@ -480,7 +480,8 @@ def diagnose_home_discovery(root, sha):
     if (not current or any(current.get(key) != instance.get(key) for key in identity_fields)
             or not _instance_alive(current, sha)):
         return {"sha": sha, "binding": "changed_or_unavailable"}
-    return {"sha": sha, "binding": "same_instance", "samples": samples}
+    return {"sha": sha, "binding": "same_instance", "samples": samples,
+            "measurement": {"request_order": list(samples), "cache_state": "uncontrolled", "body_validated": False}}
 
 
 def _home_state():
