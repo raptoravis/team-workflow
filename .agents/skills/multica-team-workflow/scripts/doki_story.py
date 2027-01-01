@@ -200,6 +200,9 @@ def authorize(request):
     require(snapshot.resolve() == snapshot == Path(inst["snapshot_dir"])
             and (snapshot / ".mtw-snapshot-ready").read_text(encoding="ascii") == sha
             and Path(inst["python_exe"]).resolve() == Path(sys.executable).resolve())
+    settings = server.project.accounts(server.project.policy.revision(repo, sha, server.project.policy.ACCOUNTS))
+    if settings is not None:
+        require(request["slot"] in settings["slots"])
     verify_slot(request)
     if request["action"] in ("prepare", "reconcile"):
         if request["action"] == "reconcile":
@@ -209,7 +212,7 @@ def authorize(request):
         require(version.get("mode") == "local" and version["deployed_sha"] == version["catalog_sha"] == sha)
     else:
         submitted_pack(request, request["user"])
-    return snapshot / "backend", started, check_time
+    return snapshot / server.project.layout(snapshot)["backend"], started, check_time, settings
 
 
 def reset_allowed(entitlement, text_charge, charges, busy, started):
@@ -319,7 +322,7 @@ def inspect_story(db, uid, request, started):
 
 
 def execute(request):
-    backend, started, check_time = authorize(request)
+    backend, started, check_time, profile = authorize(request)
     env = backend / ".env"
     require(env.resolve() == env and env.is_file())
     # Never propagate the agent environment to the application.
@@ -342,7 +345,8 @@ def execute(request):
     from app.auth.models import User, UserIdentity
     url = make_url(resolve_database_url())
     require(url.database == "dokiworlds" and url.drivername == "mysql+pymysql" and url.host == cfg["DB_HOST"])
-    email = f"qa-mtw-dev-{machine_id()}-{request['slot']}@e2e.dokiworlds.local"
+    template = profile["email"] if profile else "qa-mtw-dev-{machine}-{slot}@e2e.dokiworlds.local"
+    email = template.format(machine=machine_id(), slot=request["slot"])
     engine = create_engine(url, hide_parameters=True, connect_args={"connect_timeout": 6, "read_timeout": 15})
     try:
         with Session(engine) as db, db.begin():

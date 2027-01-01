@@ -1,0 +1,44 @@
+test('MTW offered quest switches to an active goal and survives refresh', async ({page, baseURL}, info) => {
+  await page.context().addCookies([{name:'NEXT_LOCALE', value:'zh-TW', url:baseURL!}])
+  const user = {id:'journey-player', display_name:'QA', permissions:[]}
+  const avatar = {id:'avatar', displayName:'QA', level:1, xp:0, nextLevelXp:50}
+  const offered = {title:'寻回灯塔机芯', detail:'到修灯站询问'}
+  const active = {title:'查明停灯真相', detail:'在档案馆调查'}
+  let accepted = false
+  await page.route('**/api/**', route => {
+    const path = new URL(route.request().url()).pathname
+    const json = (value: unknown) => route.fulfill({json:value})
+    if (path === '/api/auth/me') return json(user)
+    if (path === '/api/home') return json({avatarCount:1,defaultAvatarId:'avatar',player:avatar,avatars:[avatar],tasks:[],stats:{worldsPlayed:1}})
+    if (path === '/api/home/character-access') return json({avatarCount:1})
+    if (path === '/api/game/slots') return json({quota:null, slots:[{
+      packId:'quota_harbor', packTitle:'Harbor QA', roomName:'Harbor', slot:1, status:'ready',
+      savedAt:'2026-11-20T12:00:00Z', isCurrentJourney:true,
+      currentObjective:accepted ? active.title : null,
+      currentObjectiveDetail:accepted ? active.detail : null,
+      offeredObjective:accepted ? null : offered, activeObjectives:accepted ? {quest_1:active} : {},
+      defaultTrackedQuest:accepted ? 'quest_1' : null
+    }]})
+    if (path === '/api/home/interests') return json({audience:'all',genres:[],tags:[]})
+    if (path === '/api/home/recommendations') return json({surface:'home',matchCount:0,items:[]})
+    if (path === '/api/plaza') return json({market:[],concepts:[]})
+    if (path === '/api/worlds/catalog') return json({worlds:[]})
+    if (path === '/api/game/packs') return json([])
+    return json({})
+  })
+  await mockAccount(page,user)
+  await page.goto('/home')
+  const card = page.getByTestId('home-journey')
+  await expect(card.getByText(zh.hub.homeJourneyOffered, {exact:true})).toBeVisible()
+  await expect(card.getByText(offered.title,{exact:true})).toBeVisible()
+  await expect(card).not.toContainText(zh.hub.homeJourneyGoal)
+  await card.screenshot({path:info.outputPath('offered.png')})
+  accepted = true
+  await page.reload()
+  await expect(card.getByText(zh.hub.homeJourneyGoal,{exact:true})).toBeVisible()
+  await expect(card.getByText(active.title,{exact:true})).toBeVisible()
+  await expect(card).not.toContainText(offered.title)
+  await expect(card).not.toContainText(zh.hub.homeJourneyOffered)
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  await card.screenshot({path:info.outputPath('active.png')})
+})

@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import env_isolation  # noqa: F401
+import qa_samples
 import isolated_qa as runner
 
 
@@ -26,6 +27,7 @@ class QuestGates(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid selection"):
             runner.execute(repo, [case, "chapter-travel"], expected_sha=sha)
 
+    @qa_samples.with_samples
     def test_proof_requires_both_unskipped_node_cases(self):
         case = runner.QUEST_GATES
         current, wrong = runner.FIXED_CASES[case]

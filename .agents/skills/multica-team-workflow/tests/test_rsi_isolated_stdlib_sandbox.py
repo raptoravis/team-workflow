@@ -11,6 +11,7 @@ from unittest.mock import patch
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import qa_samples
 import isolated_qa as runner
 
 
@@ -22,6 +23,7 @@ def _minimal_tzif2_cst8() -> bytes:
 
 
 class IsolatedStdlibSandbox(unittest.TestCase):
+    @qa_samples.with_samples
     def test_guarded_run_backend_loads_stdlib_isolation_plugin_for_fixed_and_publish_cases(self):
         for case in (runner.ROOM_IDENTITY, runner.CAPACITY_MIGRATION, runner.HISTORICAL_REVIEW, "publish-diagnostics"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:

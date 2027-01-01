@@ -7,6 +7,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import qa_samples
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions  # noqa: E402
@@ -105,6 +106,7 @@ class ConditionalWorldbookQATests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 isolated_qa._validate_conditional_worldbook_proof(proof)
 
+    @qa_samples.with_samples
     def test_run_backend_wires_proof_and_isolated_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "run"

@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import qa_samples
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
 import isolated_qa
@@ -172,9 +173,10 @@ class NpcPayoffRefreshIsolation(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "managed local deployment"):
                 isolated_qa.execute(Path.cwd(), [case], expected_sha=sha)
 
+    @qa_samples.with_samples
     def test_backend_runner_uses_isolated_guard_and_enforces_complete_proof(self):
         case = isolated_qa.NPC_PAYOFF_REFRESH
-        compile(isolated_qa.NPC_PAYOFF_REFRESH_BACKEND, "test_mtw_npc_payoff_refresh.py", "exec")
+        compile(qa_samples.sample("npc-payoff-refresh-backend.py"), "test_mtw_npc_payoff_refresh.py", "exec")
         with tempfile.TemporaryDirectory() as tmp:
             backend = Path(tmp) / "src/backend"
             (backend / "tests").mkdir(parents=True)
@@ -235,6 +237,7 @@ class NpcPayoffRefreshIsolation(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         isolated_qa.run_backend(case, backend, Path(sys.executable), {})
 
+    @qa_samples.with_samples
     def test_frontend_helper_writes_isolated_test_and_enforces_count(self):
         with tempfile.TemporaryDirectory() as tmp:
             frontend = Path(tmp) / "src/frontend"

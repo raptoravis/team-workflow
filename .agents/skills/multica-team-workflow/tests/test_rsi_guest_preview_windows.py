@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import env_isolation  # noqa: F401
+import qa_samples
 import isolated_guard
 import isolated_qa as runner
 
@@ -31,6 +32,7 @@ class GuestPreviewWindows(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "stop before application import"):
                     runner.serve_guest_preview(src)
 
+    @qa_samples.with_samples
     def test_browser_resolves_dependencies_without_linking_or_changing_backend_environment(self):
         src = Path.cwd() / "src"
         modules = Path.cwd() / "existing-node-modules"

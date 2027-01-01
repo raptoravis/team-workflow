@@ -10,6 +10,10 @@ from qa_setup import _unique
 
 
 PROJECT = ".mtw/project.json"
+ACCOUNTS = ".mtw/qa/accounts.json"
+RESOURCES = ".mtw/qa/resources.json"
+LAYOUT = ".mtw/qa/layout.json"
+SERVER = ".mtw/qa/server.json"
 RSI_GUIDE = ".mtw/roles/rsi.md"
 CAPABILITIES = frozenset({"qa_cases", "verify_recipes", "rsi_guidance", "checks", "test_gates", "deployment"})
 # The registered live adapter remains a separate host authorization, never a project setting.
@@ -42,7 +46,7 @@ def revision(repo, sha, path, *, remote=None):
     """None denotes a pre-policy tree. A bad file or read error is never a fallback."""
     if not repo or not (Path(repo) / ".git").exists():
         return None
-    if path not in (PROJECT, RSI_GUIDE, CLEANUP, REPORT, DEPLOY, GATES, CASES, RECIPES) or not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha):
+    if path not in (ACCOUNTS, RESOURCES, LAYOUT, SERVER, PROJECT, RSI_GUIDE, CLEANUP, REPORT, DEPLOY, GATES, CASES, RECIPES) or not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha):
         raise ValueError("Invalid project policy reference")
 
     def git(*args):
@@ -110,17 +114,20 @@ def catalog_capabilities(index, read):
 
 def deployment(doc=None):
     if doc is None:
-        return dict(format="mtw-deploy-v1", target="dev", default_mode="local", environments={
+        return dict(format="mtw-deploy-v1", target=LIVE_DOKI[1], default_mode="local", environments={
             k: dict(host=v, path="/api/deploy-info") for k, v in APPROVED_HOSTS.items()})
     if (not isinstance(doc, dict) or doc.get("format") != "mtw-deploy-v1"
-            or doc.get("target") != "dev" or doc.get("default_mode") not in ("local", "remote")
+            or doc.get("target") != LIVE_DOKI[1] or doc.get("default_mode") not in ("local", "remote")
             or not isinstance(doc.get("environments"), dict) or doc["target"] not in doc["environments"]):
         raise ValueError("Invalid " + DEPLOY)
     for branch, row in doc["environments"].items():
         if (branch not in APPROVED_HOSTS or not isinstance(row, dict) or set(row) != {"host", "path"}
                 or row["host"] != APPROVED_HOSTS[branch] or not isinstance(row["path"], str)
-                or not re.fullmatch(r"/api/(?:[a-z0-9_-]+/)*deploy-info", row["path"])):
+                or not re.fullmatch(r"(?:/[a-zA-Z0-9_-]+)+", row["path"])):
             raise ValueError("Unapproved deployment endpoint")
+    origin = "https://" + doc["environments"][doc["target"]]["host"]
+    if doc.get("qa_origin", origin) != origin:
+        raise ValueError("Unapproved QA origin")
     return doc
 
 

@@ -163,17 +163,10 @@ def portable_gates(repo, base):
 
 def gates(repo, base, *, portable=False):
     doc = policy.revision(repo, base, policy.GATES)
-    floors = {"director-transport": 7, "conversation-notice": 17}
-    if portable:
-        if not doc or set(doc) - {"format", "frontend", "smoke", "cli"}:
-            raise ValueError("Portable test gates require a local project plan")
-        floors = {}
-    if doc is None:
-        return dict(frontend="frontend", smoke=[
-            dict(name=n, minimum=m, port=p, config=f"tests/playwright/playwright.{n}.config.ts",
-                 spec=n + ".spec.ts", project=project)
-            for (n, m), p, project in zip(floors.items(), (15191, 15263), (None, "chromium"))],
-            cli=dict(root="packages/doki-cli", tests="tests", minimum=CLI_MINIMUM, required=CLI_CASES))
+    contract = {} if portable else deploy.coverage(doc)
+    floors = contract.get("smoke", {})
+    if portable and (not doc or set(doc) - {"format", "frontend", "smoke", "cli"}):
+        raise ValueError("Portable test gates require a local project plan")
     if (doc.get("format") != "mtw-gates-v1" or not policy.component(doc.get("frontend"))
             or not isinstance(doc.get("smoke"), list) or not (0 if portable else 1) <= len(doc["smoke"]) <= 32):
         raise ValueError("Invalid project test gates")
@@ -181,10 +174,10 @@ def gates(repo, base, *, portable=False):
     for row in doc["smoke"]:
         if (not isinstance(row, dict) or not policy.component(row.get("name")) or row["name"] in seen
                 or not policy.playwright_config(row.get("config")) or not policy.spec_name(row.get("spec"))
-                or row["spec"] != row["name"] + ".spec.ts" or row.get("project") not in (None, "chromium")
-                or (row["name"] == "conversation-notice" and row.get("project") != "chromium")
+                or (row.get("project") is not None and not policy.component(row["project"]))
+                or (row["name"] in floors and row.get("project") != floors[row["name"]]["project"])
                 or type(row.get("port")) is not int or not 1024 <= row["port"] <= 65535
-                or type(row.get("minimum")) is not int or row["minimum"] < floors.get(row["name"], 1)):
+                or type(row.get("minimum")) is not int or row["minimum"] < floors.get(row["name"], {}).get("minimum", 1)):
             raise ValueError("Invalid or weakened smoke suite")
         seen.add(row["name"])
     cli = doc.get("cli")
@@ -193,9 +186,10 @@ def gates(repo, base, *, portable=False):
     if (not floors.keys() <= seen or not isinstance(cli, dict)
             or not isinstance(cli.get("root"), str) or not all(policy.component(p) for p in cli["root"].split("/"))
             or not policy.component(cli.get("tests")) or type(cli.get("minimum")) is not int
-            or cli["minimum"] < (1 if portable else CLI_MINIMUM) or not policy.titles(cli.get("required"))
-            or (not portable and not set(CLI_CASES) <= set(cli["required"]))):
+            or cli["minimum"] < contract.get("cli", 1) or not policy.titles(cli.get("required"))):
         raise ValueError("Invalid or weakened mandatory test gates")
+    if not portable:
+        deploy.check_ids(cli.get("ids"), contract["cli_ids"], len(cli["required"]))
     return doc
 
 
@@ -232,14 +226,6 @@ def smoke(repo, plan=None):
     return total
 
 
-CLI_MINIMUM = 64
-CLI_CASES = (
-    "full CLI workflow:",
-    *("asset transaction preserves the previous tree and can retry after " + fault
-      for fault in ("last digest mismatch", "partial staging write", "project rename")),
-)
-
-
 def cli_regression(repo, plan=None):
     """Keep TAP output private, including test fixtures and failure diagnostics."""
     cli = (plan or gates(repo, git(repo, "rev-parse", "HEAD")))["cli"]
@@ -262,14 +248,15 @@ def cli_regression(repo, plan=None):
 
 def test_argv(command, *, cwd=None, windows=os.name == "nt"):
     """Windows looks up the executable before switching to the subprocess cwd."""
-    if windows and cwd is not None and command[0].replace("\\", "/").removeprefix("./").lower() in (
-        ".venv/scripts/python.exe", ".venv/scripts/python",
-    ):
+    interpreter = re.fullmatch(r"(\.venv(?:-[\w-]+)?)/scripts/python(?:\.exe)?",
+                               command[0].replace("\\", "/").removeprefix("./"), flags=re.I)
+    if windows and cwd is not None and interpreter:
         resolved_cwd = Path(cwd).resolve()
-        scripts_dir = resolved_cwd / ".venv" / "Scripts"
+        venv = resolved_cwd / interpreter[1]
+        scripts_dir = venv / "Scripts"
         python = scripts_dir / "python.exe"
         if (
-            (resolved_cwd / ".venv").is_symlink()
+            venv.is_symlink() or python.is_symlink()
             or scripts_dir.is_symlink()
             or not scripts_dir.resolve().is_relative_to(resolved_cwd)
             or not python.is_file()

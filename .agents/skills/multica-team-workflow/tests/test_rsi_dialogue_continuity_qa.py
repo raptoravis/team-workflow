@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import qa_samples
 import instructions
 import setup_workflow as setup
 import isolated_qa as runner
@@ -73,6 +74,7 @@ class DialogueContinuityIsolation(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     runner.execute(Path.cwd(), [CASE], expected_sha=sha)
 
+    @qa_samples.with_samples
     def test_guard_and_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             backend = Path(tmp) / "src/backend"
@@ -85,7 +87,7 @@ class DialogueContinuityIsolation(unittest.TestCase):
                 self.assertEqual(env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"], "1")
                 self.assertIn("tests/test_mtw_dialogue_continuity.py", args)
                 fixture = backend / "tests/test_mtw_dialogue_continuity.py"
-                self.assertEqual(fixture.read_bytes(), (runner.HERE / "isolated_dialogue.py").read_bytes())
+                self.assertEqual(fixture.read_bytes(), qa_samples.sample("isolated-dialogue.py").encode())
                 compile(fixture.read_bytes(), fixture.name, "exec")
                 xml = "".join(f'<testcase name="{name}"/>' for name in runner.DIALOGUE_CONTINUITY_CASES)
                 Path(args[args.index("--junitxml") + 1]).write_text(f"<testsuite>{xml}</testsuite>", encoding="utf8")
@@ -106,6 +108,7 @@ class DialogueContinuityIsolation(unittest.TestCase):
             self.assertFalse(details["browser_verified"])
             self.assertEqual(details["continuity_proof"], {r["case"]: r for r in proof_rows()})
 
+    @qa_samples.with_samples
     def test_rejects_missing_stale_or_incomplete_test_results(self):
         for mode in ("missing", "stale", "skipped", "duplicate"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:

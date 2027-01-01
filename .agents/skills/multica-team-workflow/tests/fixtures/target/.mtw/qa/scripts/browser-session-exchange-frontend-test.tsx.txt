@@ -1,0 +1,107 @@
+// MTW isolated mobile-native-bridge browser-session exchange and fault recovery verification.
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { installNativeBridgeListeners } from '@/lib/mobile-native-bridge'
+import { clearSession, readSessionId, readUser } from '@/auth/session'
+
+describe('mtw browser-session exchange bridge recovery', () => {
+  afterEach(() => {
+    delete window.ReactNativeWebView
+    delete window.__DOKI_NATIVE_SHELL__
+    delete window.__dokiReceiveNativeMessage
+    clearSession()
+    vi.restoreAllMocks()
+  })
+
+  it('recovers cleanly after an injected 503 failure on /api/auth/browser-session', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const posted: unknown[] = []
+    window.ReactNativeWebView = { postMessage: (data: string) => posted.push(JSON.parse(data)) }
+    const sid = 'b'.repeat(32)
+    const user = { id: '100201', display_name: 'Bridge Tester', permissions: ['user'] }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'Auth service unavailable' }), { status: 503 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ session_id: sid, expires_in: 3600, user }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+
+    const cleanup = installNativeBridgeListeners(() => '/home')
+    try {
+      const payload = { type: 'doki:native-sync' as const, accessToken: 'dws_fault_token', user }
+      window.__dokiReceiveNativeMessage?.(payload)
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1))
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(readSessionId()).toBeNull()
+      expect(posted).toEqual([])
+
+      window.__dokiReceiveNativeMessage?.(payload)
+      await vi.waitFor(() => expect(readSessionId()).toBe(sid))
+      expect(fetchSpy).toHaveBeenCalledTimes(2)
+      expect(readUser()?.id).toBe('100201')
+      expect(posted).toContainEqual({ type: 'doki:web-auth-changed', user })
+      expect(consoleError).not.toHaveBeenCalled()
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('handles injected network error and recovers on subsequent native sync', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    window.ReactNativeWebView = { postMessage: () => {} }
+    const sid = 'c'.repeat(32)
+    const user = { id: '100202', display_name: 'Retry Tester', permissions: ['user'] }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new Error('injected network outage'))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ session_id: sid, expires_in: 3600, user }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+
+    const cleanup = installNativeBridgeListeners(() => '/')
+    try {
+      const payload = { type: 'doki:native-sync' as const, accessToken: 'dws_net_token', user }
+      window.__dokiReceiveNativeMessage?.(payload)
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1))
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(readSessionId()).toBeNull()
+
+      window.__dokiReceiveNativeMessage?.(payload)
+      await vi.waitFor(() => expect(readSessionId()).toBe(sid))
+      expect(fetchSpy).toHaveBeenCalledTimes(2)
+      expect(consoleError).not.toHaveBeenCalled()
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('keeps WebView session cleared on 403/401 rejection and native sign-out without console errors', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const posted: unknown[] = []
+    window.ReactNativeWebView = { postMessage: (data: string) => posted.push(JSON.parse(data)) }
+    const user = { id: '100203', display_name: 'Guard Tester', permissions: ['user'] }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'forbidden' }), { status: 403 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'unauthorized' }), { status: 401 }))
+
+    const cleanup = installNativeBridgeListeners(() => '/home')
+    try {
+      window.__dokiReceiveNativeMessage?.({ type: 'doki:native-sync', accessToken: 'dws_403', user })
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1))
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(readSessionId()).toBeNull()
+
+      window.__dokiReceiveNativeMessage?.({ type: 'doki:native-sync', accessToken: 'dws_401', user })
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2))
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(readSessionId()).toBeNull()
+      expect(posted).toEqual([])
+      expect(consoleError).not.toHaveBeenCalled()
+    } finally {
+      cleanup()
+    }
+  })
+})

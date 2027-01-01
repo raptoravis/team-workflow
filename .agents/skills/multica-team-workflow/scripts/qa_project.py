@@ -1,12 +1,13 @@
 """Read project-owned layout and launch settings without granting shell or environment access."""
 import json
 import re
+import project_policy as policy
 from pathlib import Path
 
 from qa_setup import SetupError, _unique
 
-LAYOUT = ".mtw/qa/layout.json"
-SERVER = ".mtw/qa/server.json"
+LAYOUT = policy.LAYOUT
+SERVER = policy.SERVER
 
 # Old immutable QA snapshots and recovery fixtures predate layout.json.
 LEGACY = dict(backend="backend", frontend="frontend", packages="packages", scripts="scripts",
@@ -81,13 +82,20 @@ def server(snapshot):
             if not re.fullmatch(r"(?:/[a-zA-Z0-9_-]+)+", spec[key]):
                 raise ValueError
         back, front = spec["backend"], spec["frontend"]
-        if (not isinstance(back, list) or len(back) != 9 or back[:2] != ["-m", "uvicorn"]
-                or not re.fullmatch(r"[a-zA-Z_]\w*(?:\.\w+)*:\w+", back[2])
-                or back[3:8] != ["--host", "127.0.0.1", "--port", "{port}", "--timeout-graceful-shutdown"]
-                or not re.fullmatch("[1-9][0-9]?", back[8])
-                or not isinstance(front, list) or len(front) != 7 or front[0] != "node"
-                or not re.fullmatch(r"node_modules/(?:[\w@-]+/)+[\w-]+(?:\.js)?", front[1])
-                or front[2:] != ["dev", "--hostname", "127.0.0.1", "--port", "{port}"]):
+        app = r"[a-zA-Z_]\w*(?:\.\w+)*:\w+"
+        if not all(isinstance(cmd, list) and all(isinstance(a, str) for a in cmd) for cmd in (back, front)):
+            raise ValueError
+        uvicorn = (len(back) == 9 and back[:2] == ["-m", "uvicorn"] and re.fullmatch(app, back[2])
+                   and back[3:8] == ["--host", "127.0.0.1", "--port", "{port}", "--timeout-graceful-shutdown"]
+                   and re.fullmatch("[1-9][0-9]?", back[8]))
+        gunicorn = (len(back) == 5 and back[:2] == ["-m", "gunicorn"] and re.fullmatch(app, back[2])
+                    and back[3:] == ["--bind", "127.0.0.1:{port}"])
+        next_dev = (len(front) == 7 and front[0] == "node"
+                    and re.fullmatch(r"node_modules/(?:[\w@-]+/)+[\w-]+(?:\.js)?", front[1])
+                    and front[2:] == ["dev", "--hostname", "127.0.0.1", "--port", "{port}"])
+        vite = (front == ["node", "node_modules/vite/bin/vite.js", "--host", "127.0.0.1",
+                          "--port", "{port}", "--strictPort"] and not spec["isolated_frontend_flags"])
+        if not (uvicorn or gunicorn) or not (next_dev or vite):
             raise ValueError
         # The managed server can only run against the approved dev environment.
         if (spec["backend_environment"] != dict(APP_ENV="dev", BRANCH="dev", DOKI_DEPLOYED_SERVICE="0",
@@ -108,4 +116,82 @@ def frontend_binary(snapshot):
 
 
 def command(argv, port):
-    return [str(port) if arg == "{port}" else arg for arg in argv]
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise SetupError("Invalid loopback port")
+    return [arg.replace("{port}", str(port)) for arg in argv]
+
+
+def frontend_command(spec, port, *, isolated=False):
+    cmd = command(spec["frontend"], port)
+    if isolated:
+        cmd[3:3] = spec["isolated_frontend_flags"]
+    return cmd
+
+
+def resources(doc=None):
+    if doc is None:
+        return dict(evidence=".yunxing/validation/evaluate-scenario", venv=".venv", frontend_cache=".next-run-all",
+                    cli_manifest="package.json", cli_lock="package-lock.json", cli_entry="doki-app.mjs",
+                    cli_test="entry.test.mjs")
+    patterns = dict(evidence=r"(?:\.yunxing/validation|\.mtw-evidence)/[\w-]+",
+                    venv=r"\.venv(?:-[\w-]+)?", frontend_cache=r"\.next-[a-z0-9_-]+",
+                    cli_manifest=r"package\.json", cli_lock=r"package-lock\.json",
+                    cli_entry=r"[\w-]+\.mjs", cli_test=r"[\w-]+\.test\.mjs")
+    if (not isinstance(doc, dict) or doc.get("format") != "mtw-qa-resources-v1"
+            or set(doc) != {"format", *patterns}
+            or any(not isinstance(doc[k], str) or not re.fullmatch(pattern, doc[k]) for k, pattern in patterns.items())):
+        raise SetupError("Invalid project QA resources")
+    return doc
+
+
+def snapshot_resources(snapshot):
+    path = snapshot / policy.RESOURCES
+    return resources(read(snapshot, policy.RESOURCES) if path.exists() or path.is_symlink() else None)
+
+
+def accounts(doc):
+    # A project may narrow the approved pool, never create new identities or
+    # choose arbitrary secret keys. Only key names travel to the browser runner.
+    if doc is None:
+        return None
+    try:
+        slots = doc["slots"]
+        if (doc["format"] != "mtw-qa-accounts-v1" or not isinstance(slots, list) or not slots
+                or not all(type(v) is int and 1 <= v <= 3 for v in slots) or len(set(slots)) != len(slots)
+                or doc["email"] != "qa-mtw-dev-{machine}-{slot}@e2e.dokiworlds.local"
+                or any(doc[k] not in ("en", "zh-CN", "zh-TW") for k in ("locale", "guest_locale"))
+                or not all(type(doc[k]) is int and 100 <= doc[k] <= limit for k, limit in
+                           (("wait_ms", 180000), ("review_wait_ms", 180000), ("poll_ms", 10000)))):
+            raise ValueError
+        login, values = doc["login"], doc["resources"]
+        if (set(login) != {"code_env", "dotenv_key", "gate_env", "cookie"}
+                or login["code_env"] not in ("E2E_AUTH_CODE", "MTW_QA_AUTH_CODE")
+                or login["dotenv_key"] not in ("AUTH_E2E_FIXED_CODE", None)
+                or login["gate_env"] not in ("E2E_GATE_PASSWORD", "MTW_QA_GATE_PASSWORD")
+                or login["cookie"] != "dokiworlds_pass"
+                or set(values) != {"entry", "guest_entry", "story_locales"}
+                or values["entry"] not in ("/", "/create/h5") or values["guest_entry"] != "/"
+                or not isinstance(values["story_locales"], list) or not values["story_locales"]
+                or not set(values["story_locales"]) <= {"en", "zh-TW"}
+                or set(doc) != {"format", "slots", "email", "locale", "guest_locale", "wait_ms",
+                                "review_wait_ms", "poll_ms", "login", "resources"}):
+            raise ValueError
+        return doc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SetupError("Invalid .mtw/qa/accounts.json") from exc
+
+
+def revision_layout(repo, sha, *, remote=None):
+    tree = policy.revision(repo, sha, LAYOUT, remote=remote)
+    return validate_layout(tree) if tree is not None else LEGACY.copy()
+
+
+def browser_settings(repo, sha, *, remote=None):
+    def load(name):
+        return policy.revision(repo, sha, name, remote=remote)
+    deploy = policy.deployment(load(policy.DEPLOY))
+    endpoint = policy.environment(deploy)
+    layout_spec = revision_layout(repo, sha, remote=remote)
+    return dict(branch=deploy["target"], origin="https://" + endpoint["host"], path=endpoint["path"],
+                accounts=accounts(load(policy.ACCOUNTS)), backend=layout_spec["backend"],
+                frontend=layout_spec["frontend"], manifest=layout_spec["frontend_manifest"])

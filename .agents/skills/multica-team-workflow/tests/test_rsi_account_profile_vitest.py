@@ -10,11 +10,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import qa_samples
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import isolated_qa
 
 
 class AccountProfileVitestRegression(unittest.TestCase):
+    @qa_samples.with_samples
     def test_account_profile_frontend_writes_under_vitest_included_components_glob(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

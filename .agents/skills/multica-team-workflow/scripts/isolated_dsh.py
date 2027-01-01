@@ -10,7 +10,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from contextlib import contextmanager
 
@@ -69,87 +68,10 @@ def mysql(folder):
                 proc.wait(timeout=5)
 
 
-async def batch(app, engine, routes, fail):
-    from sqlalchemy import event
-    import httpx
-
-    routes.invalidate_dsh_read_cache(1)
-    started = threading.Event()
-    release = threading.Event()
-    reads = []
-
-    class Injected(Exception):
-        pass
-
-    def observe(conn, cursor, sql, params, context, many):
-        if sql.lstrip().upper().startswith("SELECT") and "FROM dsh_authoring_sessions" in sql.replace(chr(96), ""):
-            reads.append(1)
-            if len(reads) == 1:
-                started.set()
-                require(release.wait(12), "no concurrent queue")
-                if fail:
-                    raise Injected()
-
-    event.listen(engine, "before_cursor_execute", observe)
-    key = ("sessions", (1, "story", True, True))
-    try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local.test") as client:
-            async def read():
-                resp = await client.get("/api/dsh/authoring/sessions",
-                                        params={"packId": "story", "metadataOnly": "true"},
-                                        headers={"Prefer": "read-only"})
-                require(resp.status_code == 200, "session HTTP status")
-                return resp.json()["sessions"]
-
-            first = asyncio.create_task(read())
-            require(await asyncio.to_thread(started.wait, 8), "session read not observed")
-            waiting = [asyncio.create_task(read()) for _ in range(50 if fail else 49)]
-            for _ in range(300):
-                lock = routes._DSH_INFLIGHT_LOCKS.get(key)
-                waiters = getattr(lock, "_waiters", None) if lock else None
-                if lock and (waiters is not None and len(waiters) == len(waiting)):
-                    break
-                if lock and not hasattr(lock, "_waiters") and lock.locked():
-                    await asyncio.sleep(.05)
-                    break
-                await asyncio.sleep(.01)
-            else:
-                raise ValueError("missing same-key waiters")
-            del lock
-            if fail:
-                cancelled = waiting.pop()
-                cancelled.cancel()
-                try:
-                    await cancelled
-                except asyncio.CancelledError:
-                    pass
-                require(cancelled.cancelled(), "cancelled waiter")
-                waiting.append(asyncio.create_task(read()))
-                await asyncio.sleep(0)
-            release.set()
-            if fail:
-                try:
-                    await first
-                except Injected:
-                    pass
-                else:
-                    raise ValueError("fault injection")
-            else:
-                waiting.append(first)
-            values = await asyncio.gather(*waiting)
-            require(len(values) == 50 and all(v == values[0] for v in values), "inconsistent sessions")
-            require([s["id"] for s in values[0]] == ["visible"], "wrong owner or empty response")
-            require(await read() == values[0] and len(reads) == 1 + int(fail), "cache miss or duplicate SQL")
-    finally:
-        release.set()
-        event.remove(engine, "before_cursor_execute", observe)
-    return dict(successes=50, list_select_attempts=len(reads), injected_failures=int(fail),
-                cancelled_and_replaced=int(fail), cache_hit=True)
-
-
 def main():
     require(not Path(".env").exists() and os.environ.get("ADVANCED_MODE_ENABLED") == "true", "sandbox required")
     sys.path.insert(0, str(Path.cwd()))
+    from mtw_session_check import batch
     from fastapi import FastAPI
     from app.auth.models import User
     from app.dsh import routes
@@ -176,7 +98,7 @@ def main():
             routes.register_dsh_authoring(app, sessions)
             result = {}
             for name, fail in (("normal", False), ("recovery", True)):
-                result[name] = asyncio.run(batch(app, engine, routes, fail))
+                result[name] = asyncio.run(batch(app, engine, routes, fail, require))
                 gc.collect()
                 require(not routes._DSH_INFLIGHT_LOCKS, "inflight lock leaked")
             print(json.dumps(dict(result, locks_after=0, database="mysql-tcp", auth="fixture")))

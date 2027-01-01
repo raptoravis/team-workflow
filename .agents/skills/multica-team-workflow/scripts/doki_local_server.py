@@ -23,6 +23,7 @@ import time
 import uuid
 import zipfile
 
+import project_policy as policy
 import qa_project as project
 import qa_setup
 from installation_lock import lock_root
@@ -413,7 +414,7 @@ def probe_deploy_info(port, sha=None, *, timeout=4, path="/api/deploy-info"):
         data = json.loads(body.decode("utf8", errors="replace"))
     except ValueError:
         return None
-    if not isinstance(data, dict) or data.get("available") is not True or data.get("branch") != "dev":
+    if not isinstance(data, dict) or data.get("available") is not True or data.get("branch") != policy.LIVE_DOKI[1]:
         return None
     commit = data.get("commit")
     if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{12,40}", commit):
@@ -801,7 +802,7 @@ def _ensure_commit_available(repo, sha):
     if not common_path.is_absolute():
         common_path = (Path(repo) / common_path).resolve()
     subprocess.run(
-        ["git", "--git-dir", str(common_path), "fetch", "--no-write-fetch-head", "origin", "refs/heads/dev"],
+        ["git", "--git-dir", str(common_path), "fetch", "--no-write-fetch-head", "origin", "refs/heads/" + policy.LIVE_DOKI[1]],
         check=True,
         timeout=120,
         stdin=subprocess.DEVNULL,
@@ -872,12 +873,13 @@ def _candidate_checkouts(repo):
     return deduped
 
 
-def _locate_backend_env(repo):
+def _locate_backend_env(repo, backend=None):
+    backend = backend or project.LEGACY["backend"]
     for checkout in _candidate_checkouts(repo):
-        path = checkout / "backend" / ".env"
-        if path.is_file() and not path.is_symlink():
+        path = checkout / backend / ".env"
+        if path.is_file() and not path.is_symlink() and path.resolve() == path:
             return path
-    raise ValueError("Missing backend/.env for local DokiWorlds server")
+    raise ValueError("Missing private backend environment for QA")
 
 
 def _sha256_files(paths):
@@ -918,7 +920,7 @@ def _backend_hash(snapshot):
 
 def _ensure_backend_venv(root, snapshot, repo):
     layout = project.layout(snapshot)
-    attempts = qa_setup.commands(snapshot, "server-backend", "uv", limit=2, max_timeout=300)
+    attempts = qa_setup.commands(snapshot, "server-backend", "backend", limit=2, max_timeout=300)
     deps_root = root / "deps"
     deps_root.mkdir(parents=True, exist_ok=True)
     lock_hash = _backend_hash(snapshot)
@@ -927,29 +929,28 @@ def _ensure_backend_venv(root, snapshot, repo):
     python_exe = _venv_python(venv_dir)
     if python_exe.is_file() and stamp.is_file() and stamp.read_text(encoding="ascii").strip() == lock_hash:
         return python_exe
-    first_argv, _ = attempts[0]
-    uv = shutil.which(first_argv[0])
-    if uv:
-        env = _clean_tool_env()
-        env["UV_PROJECT_ENVIRONMENT"] = str(venv_dir)
+    env = dict(_clean_tool_env(), UV_PROJECT_ENVIRONMENT=str(venv_dir))
+    backend = snapshot / layout["backend"]
+
+    def install(cmd, cwd, env, *, timeout):
+        return subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=timeout, creationflags=_no_window_flags())
+
+    first_command, _ = attempts[0]
+    if first_command[0] != "uv" or shutil.which("uv"):
         for argv, timeout in attempts:
-            res = subprocess.run(
-                [uv, *argv[1:]],
-                cwd=snapshot / layout["backend"],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=timeout,
-                creationflags=_no_window_flags(),
-            )
+            res = qa_setup.backend_install(argv, backend, backend / layout["backend_lock"],
+                                           venv_dir, env, install, timeout)
             if res.returncode == 0 and python_exe.is_file():
                 stamp.parent.mkdir(parents=True, exist_ok=True)
                 stamp.write_text(lock_hash, encoding="ascii")
                 return python_exe
+    if first_command[0] != "uv":
+        raise ValueError("Locked QA backend installation failed")
     # Only borrow an environment for the same dependency and setup inputs.
     for checkout in _candidate_checkouts(repo):
-        py = _venv_python(checkout / layout["backend"] / ".venv")
+        py = _venv_python(checkout / layout["backend"] / project.snapshot_resources(snapshot)["venv"])
         if py.is_file() and _backend_hash(checkout) == lock_hash:
             return py
     raise ValueError("Unable to prepare backend Python environment for local server")
@@ -1126,7 +1127,7 @@ def _peer_snapshot_node_modules(root, snapshot, lock_hash, deps_hash, binary):
 
 
 def _ensure_frontend_modules(root, snapshot, repo):
-    (argv, timeout), = qa_setup.commands(snapshot, "server-frontend", "npm", max_timeout=480)
+    (argv, timeout), = qa_setup.commands(snapshot, "server-frontend", "frontend", max_timeout=480)
     layout = project.layout(snapshot)
     fe = snapshot / layout["frontend"]
     nm = fe / "node_modules"
@@ -1193,10 +1194,10 @@ def _ensure_frontend_modules(root, snapshot, repo):
             copied = _try_copy(cand_nm)
             if copied is not None:
                 return copied
-    # Tier 3: fallback to clean npm ci when no matching local node_modules is available.
+    # Tier 3: install from the configured lock when no local modules match.
     env = _clean_tool_env()
     res = subprocess.run(
-        _npm_command(argv[1:]),
+        qa_setup.frontend_install(argv, _npm_command),
         cwd=fe,
         env=env,
         stdin=subprocess.DEVNULL,
@@ -1248,10 +1249,13 @@ def _prepare_snapshot(root, repo, sha):
                     raise ValueError("Unsafe snapshot archive entry")
             zf.extractall(tmp)
         archive.unlink()
-        (tmp / ".deploy-info").write_text(f"branch=dev\ncommit={sha}\n", encoding="ascii")
+        deploy_path = tmp / policy.DEPLOY
+        deployment = policy.deployment(project.read(tmp, policy.DEPLOY) if deploy_path.exists() else None)
+        (tmp / ".deploy-info").write_text(f"branch={deployment['target']}\ncommit={sha}\n", encoding="ascii")
         layout = project.layout(tmp)
         project.server(tmp)
-        env_source = None if fixture else _locate_backend_env(repo)
+        project.snapshot_resources(tmp)
+        env_source = None if fixture else _locate_backend_env(repo, layout["backend"])
         env_dest = tmp / layout["backend"] / ".env"
         if env_source is not None:
             shutil.copyfile(env_source, env_dest)
@@ -1276,8 +1280,10 @@ def _run_frontend_predev(snapshot):
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=_no_window_flags(),
         )
-    stale_cache = frontend / ".next-run-all"
+    stale_cache = frontend / project.snapshot_resources(snapshot)["frontend_cache"]
     if stale_cache.exists():
+        if stale_cache.resolve() != stale_cache or stale_cache.is_symlink():
+            raise ValueError("Unsafe frontend cache")
         shutil.rmtree(stale_cache, ignore_errors=True)
 
 
@@ -1391,7 +1397,7 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
                     backend_port=existing["backend_port"],
                     backend_url=f"http://{HOST}:{existing['backend_port']}",
                     backend_python=existing.get("python_exe"),
-                    frontend_package=existing.get("frontend_package") or str(root / "snapshots" / sha / "frontend/package.json"),
+                    frontend_package=existing.get("frontend_package") or str(root / "snapshots" / sha / project.LEGACY["frontend"] / project.LEGACY["frontend_manifest"]),
                     lease_id=lease_id,
                     reused=True,
                 )
@@ -1660,7 +1666,9 @@ def _supervise(root, sha, snapshot, python_exe, frontend_port, backend_port):
     backend_entry = project.command(spec["backend"], backend_port)
     backend_env = dict(env, **spec["backend_environment"])
     if root.name == MOBILE_FIXTURE_ROOT:
-        env.pop("AUTH_LOCAL_CODE_ECHO")
+        if backend_entry[:2] != ["-m", "uvicorn"]:
+            raise ValueError("Mobile synthetic fixture requires its reviewed ASGI adapter")
+        env.pop("AUTH_LOCAL_CODE_ECHO", None)
         prefix, backend_env = _mobile_fixture_backend(root, snapshot, sha, env)
         backend_entry = prefix + backend_entry[2:]
     backend_log = (logs / f"backend-{sha[:12]}.log").open("ab")
@@ -1833,21 +1841,28 @@ def main(argv=None):
                 raise ValueError("Mobile fixture requires its own managed server root")
             args.root = server_root() / MOBILE_FIXTURE_ROOT
         if args.cmd == "ensure":
-            print(json.dumps(ensure(
+            result = ensure(
                 args.repo, args.sha, holder_pid=args.holder_pid,
                 lease_seconds=args.lease_seconds, root_override=args.root,
                 sandbox_reload_lease=args.sandbox_reload_lease,
-            )))
+            )
+            try:
+                if (args.repo / ".git").exists():
+                    result["settings"] = project.browser_settings(args.repo, args.sha)
+                print(json.dumps(result))
+            except BaseException:
+                if result.get("lease_id"):
+                    release(result["lease_id"], root_override=args.root)
+                raise
             return 0
         if args.cmd == "deployment":
-            from testbot_deploy import DOKI, deploy_spec
+            from testbot_deploy import DOKI
             from general_delivery import github
             from setup_workflow import repository_id
-            import project_policy
             if repository_id(args.repo) != DOKI or not SHA_RE.fullmatch(args.sha):
                 raise ValueError("Incorrect QA deployment target")
-            target = deploy_spec(args.repo, args.sha, lambda path: github({"repository": DOKI}, path))
-            print(json.dumps(project_policy.environment(target)))
+            settings = project.browser_settings(args.repo, args.sha, remote=lambda path: github({"repository": DOKI}, path))
+            print(json.dumps(settings))
             return 0
         if args.cmd == "diagnose":
             import qa_read_health

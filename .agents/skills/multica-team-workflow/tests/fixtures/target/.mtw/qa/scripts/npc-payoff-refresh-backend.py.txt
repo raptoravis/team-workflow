@@ -1,0 +1,329 @@
+# MTW isolated npc-payoff-refresh verification. Disposable SQLite and synthetic English V3 pack only.
+import asyncio
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+import app.main as main
+from app.ai_director.live_npc_actions import generate_live_causal_actions
+from app.rules import Registry, fresh_state, tool_runtime
+from app.content_text_limits import english_card_text
+from app.rules.tool_runtime.npc_actions import merge_dynamic
+from app.storage import SaveOwner, write
+from tests.fixtures_v3 import waterworld_pack
+
+ACTION = (
+    "Inspect the primary harbor records with the station clerk before the night tide rises "
+    "and compare every missing entry against the dock log"
+)
+PAYOFF = "You can then tell the coast guard where the lost boat was last seen and organize a search."
+EXACT_240_HINT = (
+    "You will learn whether the boat turned back after a flare or could still "
+    "have reached the outer harbor before the eastern gates closed for the night. "
+    + PAYOFF
+)
+LONG_HINT = (
+    "You will learn whether the missing boat turned back after the red signal flare or could still "
+    "have reached the outer harbor before the eastern gates closed for the night. "
+    + PAYOFF
+)
+INDIVISIBLE_HINT = (
+    'Read "Wait. Don\'t leave." aloud to the harbor keeper and ask the other witnesses to confirm '
+    "every single entry in the coastal dispatch ledger before anyone moves the spare lantern "
+    "across the lower stone pier while the winter tide is still rising against the outer sea wall"
+)
+AUTHORED_HINT = "She may later open the locked harbor dispatch room for you."
+NPC_ID = "npc_su"
+
+
+def _record_proof(entry):
+    path = Path(os.environ["MTW_NPC_PAYOFF_PROOF"])
+    with path.open("a", encoding="utf8") as stream:
+        stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _record_cards(scenario, before_card, after_card, expected):
+    path = Path(os.environ["MTW_NPC_PAYOFF_CARDS"])
+    payload = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
+    payload[scenario] = {
+        "before": before_card,
+        "after": after_card,
+        "expected": expected,
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf8")
+
+
+def _english_pack():
+    pack = waterworld_pack()
+    pack["manifest"]["language"] = "en"
+    return pack
+
+
+def _find_tool(pack, tool_id):
+    return next(t for t in pack["manifest"]["tools"] if t["id"] == tool_id)
+
+
+def _run_save_and_refresh(tmp_path, monkeypatch, pack, state, registry, *, tool_id, raw_hint, scenario):
+    async def model(instruction, context, schema):
+        return {"actions": [{
+            "toolId": tool_id,
+            "riskTier": "steady",
+            "intentTone": "friendly",
+            "dcOffset": 0,
+            "shortTitle": "Inspect Records",
+            "displayText": ACTION,
+            "futureHint": raw_hint,
+        }]}
+
+    rows = asyncio.run(generate_live_causal_actions(
+        state, registry, NPC_ID, just_executed={}, recent_dialogue=[], call_model=model,
+    ))
+    assert len(rows) == 1
+    merge_dynamic(state, registry, NPC_ID, rows)
+    tool_runtime.refresh_ambient_proposals(state, registry)
+
+    orig_pack_data = main.pack_data
+    monkeypatch.setenv("LLM_QUOTA_BACKEND", "memory")
+    monkeypatch.setattr(
+        main,
+        "pack_data",
+        lambda pid=None, *args, **kwargs: deepcopy(pack) if pid == pack["packId"] else orig_pack_data(pid, *args, **kwargs),
+    )
+    app = main.create_app(f"sqlite:///{(tmp_path / f'{scenario}.db').as_posix()}")
+    guest = str(uuid4())
+    owner = SaveOwner(guest_key=guest)
+    with app.state.sessions.begin() as session:
+        write(session, owner, pack["packId"], {"state": state, "journal": main.empty_journal(), "paused": None})
+
+    with TestClient(app, headers={"X-Guest-Key": guest, "X-Doki-State-Mode": "full"}) as client:
+        before_resp = client.get("/api/game/save", params={"packId": pack["packId"]})
+        assert before_resp.status_code == 200, before_resp.text
+        before_state = before_resp.json()["state"]
+        before_card = next(row for row in before_state["v3NpcActionProposals"][NPC_ID] if row.get("dynamicId"))
+
+        refreshed = deepcopy(before_state)
+        tool_runtime.refresh_ambient_proposals(refreshed, Registry(pack, refreshed))
+        with app.state.sessions.begin() as session:
+            write(session, owner, pack["packId"], {"state": refreshed, "journal": main.empty_journal(), "paused": None})
+
+        after_resp = client.get("/api/game/save", params={"packId": pack["packId"]})
+        assert after_resp.status_code == 200, after_resp.text
+        after_state = after_resp.json()["state"]
+        after_card = next(row for row in after_state["v3NpcActionProposals"][NPC_ID] if row.get("dynamicId"))
+
+    return rows[0], before_card, after_card
+
+
+def test_npc_payoff_exact_240_retained_after_refresh(tmp_path, monkeypatch):
+    assert len(EXACT_240_HINT) == 240
+    pack = _english_pack()
+    state = fresh_state(pack, seed=101)
+    registry = Registry(pack, state)
+    row, before_card, after_card = _run_save_and_refresh(
+        tmp_path, monkeypatch, pack, state, registry,
+        tool_id="improv_social", raw_hint=EXACT_240_HINT, scenario="exact_240",
+    )
+    assert row["futureHint"] == EXACT_240_HINT
+    assert before_card["futureHint"] == before_card["detail"]["futureHint"] == EXACT_240_HINT
+    assert after_card["futureHint"] == after_card["detail"]["futureHint"] == EXACT_240_HINT
+    assert len(after_card["futureHint"]) == 240
+    _record_cards("exact_240", before_card, after_card, EXACT_240_HINT)
+    _record_proof({
+        "case": "exact_240",
+        "raw_len": len(EXACT_240_HINT),
+        "approved_len": len(after_card["futureHint"]),
+        "retained_verbatim": after_card["futureHint"] == EXACT_240_HINT,
+        "face_detail_match_before": before_card["futureHint"] == before_card["detail"]["futureHint"],
+        "face_detail_match_after": after_card["futureHint"] == after_card["detail"]["futureHint"],
+        "preserved_after_refresh": before_card["futureHint"] == after_card["futureHint"],
+        "save_http": 200,
+    })
+
+
+def test_npc_payoff_over_240_extracts_complete_ending_after_refresh(tmp_path, monkeypatch):
+    assert len(LONG_HINT) > 240
+    pack = _english_pack()
+    state = fresh_state(pack, seed=102)
+    registry = Registry(pack, state)
+    row, before_card, after_card = _run_save_and_refresh(
+        tmp_path, monkeypatch, pack, state, registry,
+        tool_id="improv_social", raw_hint=LONG_HINT, scenario="over_240_payoff",
+    )
+    assert row["futureHint"] == PAYOFF
+    assert before_card["futureHint"] == before_card["detail"]["futureHint"] == PAYOFF
+    assert after_card["futureHint"] == after_card["detail"]["futureHint"] == PAYOFF
+    assert 0 < len(after_card["futureHint"]) <= 240
+    _record_cards("over_240_payoff", before_card, after_card, PAYOFF)
+    _record_proof({
+        "case": "over_240_payoff",
+        "raw_len": len(LONG_HINT),
+        "approved_len": len(after_card["futureHint"]),
+        "extracted_payoff": after_card["futureHint"] == PAYOFF,
+        "face_detail_match_before": before_card["futureHint"] == before_card["detail"]["futureHint"],
+        "face_detail_match_after": after_card["futureHint"] == after_card["detail"]["futureHint"],
+        "preserved_after_refresh": before_card["futureHint"] == after_card["futureHint"],
+        "save_http": 200,
+    })
+
+
+def test_npc_payoff_indivisible_falls_back_to_authored_hint(tmp_path, monkeypatch):
+    assert len(INDIVISIBLE_HINT) > 240 and english_card_text(INDIVISIBLE_HINT, "futureHint") == ""
+    import app.rules.tool_runtime.proposal_governor as governor
+
+    orig_eligible = governor.eligible_tools
+
+    def eligible_with_authored(*args, **kwargs):
+        rows = [deepcopy(row) for row in orig_eligible(*args, **kwargs)]
+        for row in rows:
+            if row.get("id") == "improv_social":
+                row["futurePayoffHint"] = AUTHORED_HINT
+        return rows
+
+    monkeypatch.setattr(governor, "eligible_tools", eligible_with_authored)
+
+    pack = _english_pack()
+    state = fresh_state(pack, seed=103)
+    registry = Registry(pack, state)
+    row, before_card, after_card = _run_save_and_refresh(
+        tmp_path, monkeypatch, pack, state, registry,
+        tool_id="improv_social", raw_hint=INDIVISIBLE_HINT, scenario="indivisible_authored",
+    )
+    assert row["futureHint"] == AUTHORED_HINT
+    assert before_card["futureHint"] == before_card["detail"]["futureHint"] == AUTHORED_HINT
+    assert after_card["futureHint"] == after_card["detail"]["futureHint"] == AUTHORED_HINT
+    _record_cards("indivisible_authored", before_card, after_card, AUTHORED_HINT)
+    _record_proof({
+        "case": "indivisible_authored",
+        "raw_len": len(INDIVISIBLE_HINT),
+        "raw_indivisible": True,
+        "used_authored_hint": after_card["futureHint"] == AUTHORED_HINT,
+        "face_detail_match_before": before_card["futureHint"] == before_card["detail"]["futureHint"],
+        "face_detail_match_after": after_card["futureHint"] == after_card["detail"]["futureHint"],
+        "preserved_after_refresh": before_card["futureHint"] == after_card["futureHint"],
+        "save_http": 200,
+    })
+
+
+def test_npc_payoff_indivisible_falls_back_to_rule_grounded_hint(tmp_path, monkeypatch):
+    assert len(INDIVISIBLE_HINT) > 240 and english_card_text(INDIVISIBLE_HINT, "futureHint") == ""
+    pack = _english_pack()
+    state = fresh_state(pack, seed=104)
+    registry = Registry(pack, state)
+    row, before_card, after_card = _run_save_and_refresh(
+        tmp_path, monkeypatch, pack, state, registry,
+        tool_id="improv_social", raw_hint=INDIVISIBLE_HINT, scenario="indivisible_rule_grounded",
+    )
+    grounded = row.get("futureHint")
+    assert isinstance(grounded, str) and bool(grounded.strip()) and len(grounded) <= 240
+    assert grounded != INDIVISIBLE_HINT and grounded != AUTHORED_HINT
+    assert before_card["futureHint"] == before_card["detail"]["futureHint"] == grounded
+    assert after_card["futureHint"] == after_card["detail"]["futureHint"] == grounded
+    _record_cards("indivisible_rule_grounded", before_card, after_card, grounded)
+    _record_proof({
+        "case": "indivisible_rule_grounded",
+        "raw_len": len(INDIVISIBLE_HINT),
+        "raw_indivisible": True,
+        "grounded_non_empty": True,
+        "grounded_len": len(grounded),
+        "face_detail_match_before": before_card["futureHint"] == before_card["detail"]["futureHint"],
+        "face_detail_match_after": after_card["futureHint"] == after_card["detail"]["futureHint"],
+        "preserved_after_refresh": before_card["futureHint"] == after_card["futureHint"],
+        "save_http": 200,
+    })
+
+
+def test_npc_payoff_indivisible_omits_hint_when_unavailable(tmp_path, monkeypatch):
+    assert len(INDIVISIBLE_HINT) > 240 and english_card_text(INDIVISIBLE_HINT, "futureHint") == ""
+    pack = _english_pack()
+    for other in pack["manifest"]["tools"]:
+        mr = other.get("minRelationship")
+        if isinstance(mr, dict) and mr.get("npcId") == NPC_ID:
+            other.pop("minRelationship", None)
+        if other.get("relationshipBonuses"):
+            other["relationshipBonuses"] = [
+                rb for rb in other["relationshipBonuses"] if rb.get("npcId") != NPC_ID
+            ]
+    state = fresh_state(pack, seed=105)
+    registry = Registry(pack, state)
+    row, before_card, after_card = _run_save_and_refresh(
+        tmp_path, monkeypatch, pack, state, registry,
+        tool_id="improv_social", raw_hint=INDIVISIBLE_HINT, scenario="indivisible_omit",
+    )
+    assert not row.get("futureHint")
+    assert not before_card.get("futureHint") and not before_card["detail"].get("futureHint")
+    assert not after_card.get("futureHint") and not after_card["detail"].get("futureHint")
+    _record_cards("indivisible_omit", before_card, after_card, None)
+    _record_proof({
+        "case": "indivisible_omit",
+        "raw_len": len(INDIVISIBLE_HINT),
+        "raw_indivisible": True,
+        "omitted_before": not before_card.get("futureHint") and not before_card["detail"].get("futureHint"),
+        "omitted_after": not after_card.get("futureHint") and not after_card["detail"].get("futureHint"),
+        "save_http": 200,
+    })
+
+
+def test_npc_payoff_fault_injection_preserves_cards_and_recovers(tmp_path, monkeypatch):
+    pack = _english_pack()
+    state = fresh_state(pack, seed=106)
+    registry = Registry(pack, state)
+
+    async def failing_model(instruction, context, schema):
+        raise RuntimeError("injected_live_npc_timeout")
+
+    failed_rows = asyncio.run(generate_live_causal_actions(
+        state, registry, NPC_ID, just_executed={}, recent_dialogue=[], call_model=failing_model,
+    ))
+    assert failed_rows == []
+
+    async def recovered_model(instruction, context, schema):
+        return {"actions": [{
+            "toolId": "improv_social",
+            "riskTier": "steady",
+            "intentTone": "friendly",
+            "dcOffset": 0,
+            "shortTitle": "Inspect Records",
+            "displayText": ACTION,
+            "futureHint": LONG_HINT,
+        }]}
+
+    recovered_rows = asyncio.run(generate_live_causal_actions(
+        state, registry, NPC_ID, just_executed={}, recent_dialogue=[], call_model=recovered_model,
+    ))
+    assert len(recovered_rows) == 1 and recovered_rows[0]["futureHint"] == PAYOFF
+    merge_dynamic(state, registry, NPC_ID, recovered_rows)
+    tool_runtime.refresh_ambient_proposals(state, registry)
+    card = next(row for row in state["v3NpcActionProposals"][NPC_ID] if row.get("dynamicId"))
+    assert card["futureHint"] == card["detail"]["futureHint"] == PAYOFF
+
+    orig_pack_data = main.pack_data
+    monkeypatch.setenv("LLM_QUOTA_BACKEND", "memory")
+    monkeypatch.setattr(
+        main,
+        "pack_data",
+        lambda pid=None, *args, **kwargs: deepcopy(pack) if pid == pack["packId"] else orig_pack_data(pid, *args, **kwargs),
+    )
+    app = main.create_app(f"sqlite:///{(tmp_path / 'fault.db').as_posix()}")
+    guest = str(uuid4())
+    with app.state.sessions.begin() as session:
+        write(session, SaveOwner(guest_key=guest), pack["packId"],
+              {"state": state, "journal": main.empty_journal(), "paused": None})
+    with TestClient(app, headers={"X-Guest-Key": guest, "X-Doki-State-Mode": "full"}) as client:
+        missing = client.get("/api/game/save", params={"packId": "mtw_nonexistent_pack"})
+        assert missing.status_code == 404
+        ok = client.get("/api/game/save", params={"packId": pack["packId"]})
+        assert ok.status_code == 200
+        saved_card = next(row for row in ok.json()["state"]["v3NpcActionProposals"][NPC_ID] if row.get("dynamicId"))
+        assert saved_card["futureHint"] == saved_card["detail"]["futureHint"] == PAYOFF
+
+    _record_proof({
+        "case": "fault_injection_and_recovery",
+        "model_fault_returned_empty": True,
+        "recovered_after_model_fault": True,
+        "invalid_pack_status": missing.status_code,
+        "recovered_save_status": ok.status_code,
+    })

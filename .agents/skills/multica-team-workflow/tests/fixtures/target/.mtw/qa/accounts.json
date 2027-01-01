@@ -1,0 +1,28 @@
+{
+  "format": "mtw-qa-accounts-v1",
+  "slots": [
+    1,
+    2,
+    3
+  ],
+  "email": "qa-mtw-dev-{machine}-{slot}@e2e.dokiworlds.local",
+  "locale": "en",
+  "guest_locale": "zh-TW",
+  "wait_ms": 30000,
+  "review_wait_ms": 180000,
+  "poll_ms": 2000,
+  "login": {
+    "code_env": "E2E_AUTH_CODE",
+    "dotenv_key": "AUTH_E2E_FIXED_CODE",
+    "gate_env": "E2E_GATE_PASSWORD",
+    "cookie": "dokiworlds_pass"
+  },
+  "resources": {
+    "story_locales": [
+      "en",
+      "zh-TW"
+    ],
+    "guest_entry": "/",
+    "entry": "/"
+  }
+}

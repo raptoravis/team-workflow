@@ -16,17 +16,27 @@ import testbot_gate as gate
 import testbot_deploy as deploy
 
 
+GATES = json.loads((Path(__file__).parent / "fixtures/target/.mtw/tests/gates.json").read_text(encoding="utf8"))
+REQUIRED = {(f, t) for f, titles in GATES["online"]["cases"].items() for t in titles}
+SUITE_ID = deploy.policy.digest(GATES)
+
+
+def fixture_revision(repo, sha, path, **kw):
+    return GATES if path == deploy.policy.GATES else None
+
+
 class GateTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.repo = Path(temp.name).resolve()
+        self.enterContext(patch.object(deploy.policy, "revision", side_effect=fixture_revision))
         self.receipt = self.repo / "task.json"
         self.head = "a" * 40
         self.tree = "b" * 40
         self.cmd = [sys.executable, "-c", "pass"]
         self.proof = dict(host=deploy.LOCAL_HOST, base=self.head, version=self.head,
-                          suite=deploy.SUITE_ID, passed=len(deploy.REQUIRED))
+                          suite=SUITE_ID, passed=len(REQUIRED))
         for item in (patch.object(gate, "require_local"), patch.object(gate, "git", return_value=self.head),
                      patch.object(deploy, "online", return_value=self.proof),
                      patch.object(deploy, "require_version", return_value=self.head),
@@ -44,7 +54,7 @@ class GateTests(unittest.TestCase):
         root = self.repo / "packages" / "doki-cli" / "tests"
         root.mkdir(parents=True)
         (root / "cli.test.mjs").touch()
-        titles = list(gate.CLI_CASES) + [str(i) for i in range(60)]
+        titles = list(GATES["cli"]["required"]) + [str(i) for i in range(60)]
         rows = [f"ok {i} - {name}" for i, name in enumerate(titles, 1)]
         rows += ["# tests 64", "# pass 64", "# fail 0", "# cancelled 0", "# skipped 0", "# todo 0"]
         tap = "\n".join(rows)
@@ -197,9 +207,7 @@ class GateTests(unittest.TestCase):
 
 class DeploymentTests(unittest.TestCase):
     def setUp(self):
-        # These synthetic deployment IDs describe pre-manifest revisions, not
-        # objects from the checkout in which the test runner happens to start.
-        self.enterContext(patch.object(deploy.policy, "revision", return_value=None))
+        self.enterContext(patch.object(deploy.policy, "revision", side_effect=fixture_revision))
 
     def test_github_catalog_proof_includes_both_sides_of_renames_and_requires_complete_history(self):
         live, tip = "a" * 40, "b" * 40
@@ -235,7 +243,7 @@ class DeploymentTests(unittest.TestCase):
                     self.assertIn("--no-renames", args)
             return responses[cmd]
 
-        proof = dict(host=deploy.HOST, base=tip, version=live[:12], suite=deploy.SUITE_ID, passed=len(deploy.REQUIRED))
+        proof = dict(host=deploy.HOST, base=tip, version=live[:12], suite=SUITE_ID, passed=len(REQUIRED))
         with patch.dict(os.environ, {"MTW_DOKI_DEPLOY_TARGET": "remote"}), \
                 patch.object(deploy, "deployment", return_value=info):
             deploy.verify_receipt(".", tip, proof, git)
@@ -272,7 +280,7 @@ class DeploymentTests(unittest.TestCase):
 
         with patch.object(deploy, "deployment", side_effect=AssertionError("must not probe remote")):
             self.assertEqual(deploy.require_version(".", tip, git), tip)
-            proof = dict(host=deploy.LOCAL_HOST, base=tip, version=tip, suite=deploy.SUITE_ID, passed=len(deploy.REQUIRED))
+            proof = dict(host=deploy.LOCAL_HOST, base=tip, version=tip, suite=SUITE_ID, passed=len(REQUIRED))
             deploy.verify_receipt(".", tip, proof, git)
 
         server = dict(
@@ -298,7 +306,7 @@ class DeploymentTests(unittest.TestCase):
             result = deploy.online(Path("."), tip, git)
         ensure_mock.assert_called_once()
         self.assertEqual(released, ["lease-1"])
-        self.assertEqual(result, dict(host=deploy.LOCAL_HOST, base=tip, version=tip, suite=deploy.SUITE_ID, passed=len(deploy.REQUIRED)))
+        self.assertEqual(result, dict(host=deploy.LOCAL_HOST, base=tip, version=tip, suite=SUITE_ID, passed=len(REQUIRED)))
 
     def test_requires_unambiguous_version_and_current_branch(self):
         sha = "a" * 40
@@ -319,11 +327,11 @@ class DeploymentTests(unittest.TestCase):
 
     def report(self):
         specs = [dict(file=file, title=title, ok=True, tests=[dict(projectName="chromium", status="expected",
-                 expectedStatus="passed", results=[dict(status="passed", retry=0)])]) for file, title in deploy.REQUIRED]
+                 expectedStatus="passed", results=[dict(status="passed", retry=0)])]) for file, title in REQUIRED]
         return dict(stats=dict(expected=len(specs), unexpected=0, skipped=0, flaky=0), errors=[], suites=[dict(specs=specs)])
 
     def test_online_report_requires_all_named_cases_exactly_once(self):
-        deploy.validate_results(self.report())
+        deploy.validate_results(self.report(), REQUIRED, "chromium")
         for change in ("duplicate", "missing", "skipped", "flaky", "unexpected", "retry", "expected_failure", "failed"):
             report = self.report()
             specs = report["suites"][0]["specs"]
@@ -341,7 +349,7 @@ class DeploymentTests(unittest.TestCase):
             else:
                 report["stats"][change] = 1
             with self.subTest(change=change), self.assertRaises(ValueError):
-                deploy.validate_results(report)
+                deploy.validate_results(report, REQUIRED, "chromium")
 
     def test_change_while_testing_invalidates_pass(self):
         def run(cmd, **kwargs):
@@ -380,7 +388,7 @@ class DeploymentTests(unittest.TestCase):
                 patch.object(deploy.time, "sleep"):
             proof = deploy.online(Path("."), "a" * 40, None)
         self.assertEqual(calls["n"], 2)
-        self.assertEqual(proof["passed"], len(deploy.REQUIRED))
+        self.assertEqual(proof["passed"], len(REQUIRED))
 
         # Persistent failure emits sanitized location + kind without leaking secret tokens
         def run_always_fail(cmd, **kwargs):

@@ -7,10 +7,12 @@ import unittest
 from unittest.mock import patch
 
 import env_isolation  # noqa: F401
+import qa_samples
 import isolated_qa as runner
 
 
 class QuestGateBrowser(unittest.TestCase):
+    @qa_samples.with_samples
     def test_browser_requires_backend_projections_and_both_screenshots(self):
         proof = dict(current="enabled", wrong_node="hidden", lock_reason_parity=True,
                      console_errors=[], unexpected_http=[])
