@@ -467,6 +467,18 @@ _QA_PRIORITY_RE = re.compile(
 )
 
 
+def _module_keywords(dispatcher, sha):
+    """Offline module-only discovery does not require a feature catalog."""
+    catalog = getattr(dispatcher, "_exploration_catalog", None)
+    if catalog is None:
+        return None
+    try:
+        catalog(sha)
+    except (ValueError, RuntimeError, GitHubReadUnavailable, subprocess.TimeoutExpired):
+        return None
+    return getattr(dispatcher, "_priority_keywords", None)
+
+
 def _qa_issue_priority_rank(item, *, keywords=None):
     """Extract explicit native priority or core-module priority rank (-1=urgent, 0=high/P0, 1=medium/P1, 2=low/P2)."""
     native_prio = str(item.get("priority") or "").strip().lower()
@@ -7170,18 +7182,9 @@ class NativeDispatcher:
         anchor = max(stamps) if sweeps else min(stamps)
         return self.io.now() - anchor >= QA_SWEEP_INTERVAL
 
-    def _module_keywords(self, sha):
-        # Sweep and refactor can run before the first regular QA selection.
-        # Share the same pinned catalog already needed by the archive note.
-        try:
-            self._exploration_catalog(sha)
-        except (ValueError, RuntimeError, GitHubReadUnavailable, subprocess.TimeoutExpired):
-            return None
-        return getattr(self, "_priority_keywords", None)
-
     def _select_next_sweep_target(self, sha, all_qa_sessions):
         modules = self._gh_list_code_modules(sha)
-        keywords = self._module_keywords(sha)
+        keywords = _module_keywords(self, sha)
         if not modules:
             return None
         last_swept = {}
@@ -7211,7 +7214,7 @@ class NativeDispatcher:
     def _build_sweep_session_description(self, nonce, sha, target):
         mod = target["module_path"]
         prio = target.get("priority") or PRIORITY_LABELS.get(
-            module_priority_rank(mod, keywords=self._module_keywords(sha)), "P1")
+            module_priority_rank(mod, keywords=_module_keywords(self, sha)), "P1")
         prio_desc = {"P0": "核心重要模块", "P1": "重要业务模块", "P2": "次要辅助模块"}.get(prio, "重要业务模块")
         hours = int(QA_SWEEP_INTERVAL.total_seconds() // 3600)
         items = "".join(
@@ -7237,7 +7240,7 @@ class NativeDispatcher:
 
     def _select_next_refactor_target(self, sha, all_qa_sessions):
         modules = self._gh_list_code_modules(sha)
-        keywords = self._module_keywords(sha)
+        keywords = _module_keywords(self, sha)
         active_lenses = (
             REFACTOR_LENSES + CLI_WORKFLOW_REFACTOR_LENSES
             if self.config.get("qa_surface") == "cli"
@@ -7315,7 +7318,7 @@ class NativeDispatcher:
         lname = target["lens_name"]
         lfocus = target["lens_focus"]
         prio = target.get("priority") or PRIORITY_LABELS.get(
-            module_priority_rank(mod, keywords=self._module_keywords(sha)), "P1")
+            module_priority_rank(mod, keywords=_module_keywords(self, sha)), "P1")
         prio_desc = {"P0": "核心重要模块", "P1": "重要业务模块", "P2": "次要辅助模块"}.get(prio, "重要业务模块")
         siblings = ", ".join(f"`{m}`" for m in target.get("sibling_modules") or []) or "（无其他同级目录）"
         return (
