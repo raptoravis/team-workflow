@@ -117,11 +117,17 @@ class RecipeContracts(unittest.TestCase):
             io = vf.FakeVerifyIO(tmp)
             fixture._seed_issue(io, stage="mtw:verify:stage-1", ticket="500.n5.verify." + vf.VER_ID)
             worker = fixture._make_verifier(io)
-            self.assertEqual(worker.preflight()["task_recipes"], [])
+            ready = worker.preflight()
+            self.assertEqual(ready["task_recipes"], [])
+            guidance = ready["pytest_supplement_guidance"]
+            self.assertIn("pytest-supplement TEST_FILE", guidance)
+            self.assertIn("仅留结构化回执和退出码", guidance)
+            self.assertIn((Path(nv.__file__).parent / "verify_recipes.py").as_posix(), guidance)
             io.issues[vf.ISSUE_ID]["assignee_id"] = "other"
             with patch.object(worker, "_task_recipes") as loader:
                 result = worker.preflight()
             self.assertNotIn("task_recipes", result)
+            self.assertNotIn("pytest_supplement_guidance", result)
             loader.assert_not_called()
 
     def test_native_handoff_binds_recipe_to_ticket_candidate_and_actual_target(self):

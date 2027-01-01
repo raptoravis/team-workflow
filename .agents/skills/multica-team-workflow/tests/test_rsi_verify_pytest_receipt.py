@@ -109,12 +109,10 @@ def test_xfailed():
             self.assertEqual(refused.returncode, 4)
             self.assertFalse((root / "junit.xml").exists())
 
-    def test_verify_role_routes_authenticated_supplement_through_receipt(self):
+    def test_ready_guidance_routes_authenticated_supplement_through_receipt(self):
         sys.path.insert(0, str(SCRIPTS))
         self.addCleanup(sys.path.remove, str(SCRIPTS))
-        import instructions
+        from native_verify import PYTEST_SUPPLEMENT_GUIDANCE
 
-        role = instructions.template("multica-verifybot-gatekeeper")
-        self.assertLess(len(role), 4500)
-        self.assertIn('verify_recipes.py" pytest-supplement TEST_FILE', role)
-        self.assertIn("仅留结构化回执和退出码", role)
+        self.assertIn('verify_recipes.py" pytest-supplement TEST_FILE', PYTEST_SUPPLEMENT_GUIDANCE)
+        self.assertIn("仅留结构化回执和退出码", PYTEST_SUPPLEMENT_GUIDANCE)

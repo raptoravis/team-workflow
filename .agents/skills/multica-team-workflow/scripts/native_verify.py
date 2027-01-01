@@ -248,6 +248,15 @@ def published_branch_matches(item, branch, sha):
                 and pub["commit"] == sha)
 
 
+# Delivered only after acceptance gates, without changing the selected role text.
+PYTEST_SUPPLEMENT_GUIDANCE = (
+    "标准门禁保留 stderr。认证类 pytest 独立补测在各自隔离 BASE/候选目录用锁定解释器运行 "
+    f'python "{Path(__file__).resolve().with_name("verify_recipes.py").as_posix()}" '
+    "pytest-supplement TEST_FILE [TEST_FILE ...]，"
+    "仅留结构化回执和退出码，失败按原规则处理，禁直接运行 pytest 补测或另导原始诊断。"
+)
+
+
 # Delivered with the stage-1 preflight rather than the role text, which has no size headroom.
 FAILURE_PROTOCOL = (
     "独立补测验收项失败时先跑完其余必测与实玩项，并对失败写法做邻近变异探测（换赋值或拼接、同类 API、各入口），"
@@ -1243,6 +1252,7 @@ class NativeVerifier:
             **(differential.hint(ctx, parse_candidate(meta.get("mtw_candidate")))
                if stage == "mtw:verify:stage-1" and pf_status == "ready" else {}),
             **(dict(task_recipes=task_recipes) if task_recipes is not None else {}),
+            **(dict(pytest_supplement_guidance=PYTEST_SUPPLEMENT_GUIDANCE) if task_recipes is not None else {}),
             **(dict(failure_protocol=failure_protocol) if failure_protocol else {}),
             **discussion,
             **(dict(verify_skill=verify_skill) if verify_skill is not None else {}),
@@ -2702,6 +2712,7 @@ class NativeVerifier:
                     tip=pf["tip"], targets=pf["targets"], target=target["head"], tree=target["tree"],
                     index=len(rows), replay=stage2.replay_key(self, target),
                     task_recipes=self._task_recipes(ctx, pub["tested"]["candidate"], target),
+                    pytest_supplement_guidance=PYTEST_SUPPLEMENT_GUIDANCE,
                     **(dict(verify_skill=skill) if skill is not None else {}))
 
     def stage2_plan(self):
