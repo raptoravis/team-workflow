@@ -715,7 +715,15 @@ class FeatureCatalog(unittest.TestCase):
             (0, "P0"),
         )
         self.assertEqual(feature_priority_rank("遥测", {"id": "posthog-batch-telemetry-issue-sync"}), (2, "P2"))
-        self.assertEqual(feature_priority_rank("玩法·对话", {"id": "dialogue-loop"}), (0, "P0"))
+        from feature_catalog import priority_keywords
+        rules = priority_keywords({"priority_keywords": {"core": ["玩法", "dialogue", "story"], "core_modules": ["game"]}})
+        self.assertEqual(feature_priority_rank("玩法·对话", {"id": "dialogue-loop"}, keywords=rules), (0, "P0"))
+        self.assertEqual(feature_priority_rank("", {"id": "inventory-story"}), (1, "P1"))
+        self.assertEqual(feature_priority_rank("", {"id": "inventory-story"}, keywords=rules), (0, "P0"))
+        self.assertEqual(feature_priority_rank("", {"id": "inventory-history"}, keywords=rules), (1, "P1"))
+        self.assertEqual(feature_priority_rank("", {"id": "story", "priority": "P2"}, keywords=rules), (2, "P2"))
+        self.assertEqual(module_priority_rank("src/game"), 1)
+        self.assertEqual(module_priority_rank("src/game", keywords=rules), 0)
         self.assertEqual(feature_priority_rank("个人资料", {"id": "profile-bio"}), (1, "P1"))
         # Core keywords win ties over secondary keywords, and CJK 管理 alone is not secondary.
         self.assertEqual(feature_priority_rank("", {"id": "账号管理", "name": "账号管理"}), (0, "P0"))

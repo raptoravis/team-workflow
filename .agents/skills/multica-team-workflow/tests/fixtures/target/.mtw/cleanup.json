@@ -1,0 +1,35 @@
+{
+  "format": "mtw-cleanup-v1",
+  "test_caches": ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"],
+  "dependencies": ["node_modules", ".venv"],
+  "generated": [
+    "frontend/src/i18n/gameplay-slice.generated.json",
+    "frontend/src/lib/world-first-screen-css.generated.ts"
+  ],
+  "ignored_outputs": [
+    "backend/.venv/",
+    "frontend/.next-e2e/",
+    "frontend/.next-run-all/",
+    "frontend/.next/",
+    "frontend/next-env.d.ts",
+    "frontend/node_modules/",
+    "frontend/tsconfig.tsbuildinfo"
+  ],
+  "recoverable_caches": [
+    "backend/.venv/",
+    "frontend/.next-e2e/",
+    "frontend/.next-run-all/",
+    "frontend/.next/",
+    "frontend/node_modules/",
+    "mobile/node_modules/",
+    "node_modules/"
+  ],
+  "verify_cache_prefix": "frontend/.next-verify-",
+  "empty_only": [".yunxing/validation/"],
+  "playwright_results": "frontend/test-results/",
+  "sqlite": {
+    "directory": "backend/data/",
+    "preserve": "game.db",
+    "temporary": ["pytest-import", "issue-e2e"]
+  }
+}

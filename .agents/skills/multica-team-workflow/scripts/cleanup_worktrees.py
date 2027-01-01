@@ -11,6 +11,7 @@ import subprocess
 import time
 from urllib.parse import quote
 
+import cleanup_rules
 import multica_api as api
 from cleanup import inventory
 from installation_lock import installation_lock
@@ -21,15 +22,7 @@ from setup_workflow import common, git
 from workflow_admin import project_issues
 
 
-TEST_CACHES = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
-DEPENDENCIES = {"node_modules", ".venv"}
-DOKI_REPO = "github.com/raptoravis/dokiworlds"
-DOKI_GENERATED = {"frontend/src/i18n/gameplay-slice.generated.json",
-                  "frontend/src/lib/world-first-screen-css.generated.ts"}
-DOKI_OUTPUTS = {"backend/.venv/", "frontend/node_modules/", "frontend/.next/", "frontend/.next-e2e/",
-                "frontend/.next-run-all/", "frontend/next-env.d.ts", "frontend/tsconfig.tsbuildinfo"}
-DOKI_CACHES = {p for p in DOKI_OUTPUTS if p.endswith("/")} | {"node_modules/", "mobile/node_modules/"}
-GAME_DB = {"game.db", "game.db-wal", "game.db-shm", "game.db-journal"}
+POLICY_UNAVAILABLE = "无法核实目标版本的 .mtw/cleanup.json"
 OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-apply",
               "rebase-merge", "sequencer", "BISECT_START", "index.lock")
 WORKTREE_ROLES = {"Devbot", "Featurebot", "Scanbot", "Testcasebot", "Testbot", "Reviewbot", "Verifybot"}
@@ -107,31 +100,30 @@ def local_tip(repo, branch):
     return fields[1]
 
 
-def database_inventory(directory, issue, tracked, preserve):
+def database_inventory(directory, issue, tracked, preserve, rules):
     """Git reports the whole ignored directory or individual ignored files. Never infer that all its data is disposable."""
     if directory.is_symlink() or directory.resolve() != directory or not directory.is_dir():
         return None
-    prefix = re.escape(issue.lower().replace("-", ""))
-    pattern = re.compile(r"(?:pytest-import(?:-gw[0-9]+)?|" + prefix + r"-e2e-[0-9]+)\.db(?:-shm|-wal|-journal)?")
+    protected = cleanup_rules.preserved_files(rules)
     retained = []
     for child in directory.iterdir():
         if child.is_symlink() or not child.is_file() or child.resolve() != child:
             return None
-        if child.name in tracked or pattern.fullmatch(child.name):
+        if child.name in tracked or cleanup_rules.temporary_database(child.name, issue, rules):
             continue
-        if not preserve or child.name not in GAME_DB:
+        if not preserve or child.name not in protected:
             return None
         retained.append(child.name)
     if retained:
-        if "game.db" not in retained:
+        if rules["preserve"] not in retained:
             return None
-        with (directory / "game.db").open("rb") as stream:
+        with (directory / rules["preserve"]).open("rb") as stream:
             if stream.read(16) != b"SQLite format 3\0":
                 return None
     return sorted(retained)
 
 
-def retain_database(path, row):
+def retain_database(path, row, rules):
     """Keep the actual inodes, including the WAL. Never copy a live SQLite file or overwrite a previous backup."""
     folder = path.parent.with_name("mtw-preserved-" + path.parent.name.removeprefix("mtw-issues-"))
     target = folder / (path.name + "-" + row["head"][:12])
@@ -142,8 +134,8 @@ def retain_database(path, row):
     if any(p.name not in row["retain"] for p in target.iterdir()):
         raise ValueError("保留目录已有其他文件")
     for name in row["retain"]:
-        src, dest = path / "backend/data" / name, target / name
-        if name not in GAME_DB or src.resolve() != src or src.is_symlink() or not src.is_file():
+        src, dest = path / rules["database"] / name, target / name
+        if name not in cleanup_rules.preserved_files(rules) or src.resolve() != src or src.is_symlink() or not src.is_file():
             raise ValueError("数据库路径已变化")
         if not dest.exists():
             os.link(src, dest)
@@ -152,18 +144,23 @@ def retain_database(path, row):
     row["preserved_at"] = str(target)
 
 
-def check_files(path, row, include_caches, *, doki, snapshot):
+def check_files(path, row, include_caches, *, rules, snapshot):
     status = git(path, "--no-optional-locks", "status", "--porcelain=v2", "-z",
                  "--untracked-files=normal", "--ignored=matching", "--ignore-submodules=none")
     generated, dependencies, outputs = [], [], set()
     retained, blocked = None, None
+    database, verify = rules.get("database"), rules.get("verify")
     for line in status.split("\0"):
         if not line:
             continue
         # Only unstaged regular-file modifications to these exact build outputs.
-        if doki and line.startswith("1 .M N... 100644 100644 100644 "):
+        if line.startswith("1 .M N... 100644 100644 100644 "):
             name = line.split(" ", 8)[-1]
-            if name in DOKI_GENERATED:
+            if name in rules["generated"]:
+                if (path / name).resolve() != path / name or not (path / name).is_file():
+                    return "生成文件路径已变化"
+                if not git(path, "--no-replace-objects", "ls-tree", row["target_sha"], "--", name).startswith("100644 blob "):
+                    return "目标版本未登记该生成文件"
                 generated.append(name)
                 continue
         if not line.startswith("! "):
@@ -172,38 +169,41 @@ def check_files(path, row, include_caches, *, doki, snapshot):
         ignored = PurePosixPath(name)
         # --ignored=matching may report individual children of a cache directory.
         dirs = ignored.parts if name.endswith("/") else ignored.parts[:-1]
-        if TEST_CACHES.intersection(dirs):
-            continue
-        if doki and (name in DOKI_OUTPUTS or re.fullmatch(r"frontend/\.next-verify-[0-9a-f]{10}/", name)):
-            outputs.add(name)
-        elif doki and (name == "backend/data/" or (not name.endswith("/") and ignored.parts[:-1] == ("backend", "data"))):
+        if database and (name == database or (not name.endswith("/") and ignored.parent == PurePosixPath(database))):
             if retained is None:
-                tracked = () if name == "backend/data/" else {
-                    PurePosixPath(p).name for p in git(path, "ls-files", "-z", "--", "backend/data").split("\0")
-                    if p and PurePosixPath(p).parts[:-1] == ("backend", "data")
-                }
-                retained = database_inventory(path / "backend/data", row["issue"], tracked, include_caches)
+                tracked = {PurePosixPath(p).name for p in git(path, "ls-files", "-z", "--", database).split("\0")
+                           if p and PurePosixPath(p).parent == PurePosixPath(database)}
+                retained = database_inventory(path / database, row["issue"], tracked, include_caches, rules)
             if retained is None:
                 blocked = "有其他 Git 忽略的文件 " + name
                 continue
-            outputs.add("backend/data/")
-        elif doki and name in (".yunxing/validation/", "frontend/test-results/"):
+            outputs.add(database)
+        elif rules["tests"].intersection(dirs):
+            continue
+        elif name in rules["outputs"] or (verify and name.startswith(verify)
+                                         and re.fullmatch("[0-9a-f]{10}/", name[len(verify):])):
+            entry = path / name
+            if (entry.resolve() != entry or entry.is_symlink()
+                    or not (entry.is_dir() if name.endswith("/") else entry.is_file())):
+                return "生成目录或文件路径已变化"
+            outputs.add(name)
+        elif name in rules["empty"] or name == rules.get("results"):
             directory = path / name
             if (directory.is_symlink() or directory.resolve() != directory or not directory.is_dir()
-                    or any(name != "frontend/test-results/" or f.name != ".last-run.json"
+                    or any(name != rules.get("results") or f.name != ".last-run.json"
                            or f.is_symlink() or not f.is_file() for f in directory.iterdir())):
                 blocked = "有其他 Git 忽略的文件 " + name
                 continue
             outputs.add(name)
-        elif name.endswith("/") and ignored.name in DEPENDENCIES:
+        elif name.endswith("/") and ignored.name in rules["dependencies"]:
             dependencies.append(name)
         else:
             blocked = "有其他 Git 忽略的文件 " + name
     # A local recovery may evict whole ignored build directories even when a
     # private ignored file blocks removal. Never do so for dirty/unknown files.
     if blocked:
-        caches = sorted((outputs | set(dependencies)) & DOKI_CACHES)
-        if not (doki and include_caches and row.get("recover_caches") and caches and not generated):
+        caches = sorted((outputs | set(dependencies)) & rules["recover"])
+        if not (include_caches and row.get("recover_caches") and caches and not generated):
             return blocked
         if any((path / name).resolve() != path / name or (path / name).is_symlink()
                or not (path / name).is_dir() for name in caches):
@@ -226,7 +226,7 @@ def check_files(path, row, include_caches, *, doki, snapshot):
     return None
 
 
-def local_check(repo, path, row, include_caches, *, doki, snapshot=False):
+def local_check(repo, path, row, include_caches, *, rules, snapshot=False):
     entries = registered(repo)
     entry = entries.get(path)
     if not entry or "locked" in entry or "prunable" in entry:
@@ -252,7 +252,7 @@ def local_check(repo, path, row, include_caches, *, doki, snapshot=False):
     if any(line and (line[0].islower() or line[0] == "S")
            for line in git(path, "ls-files", "-v", "-z").split("\0")):
         return "存在 assume-unchanged 或 skip-worktree 文件"
-    return check_files(path, row, include_caches, doki=doki, snapshot=snapshot)
+    return check_files(path, row, include_caches, rules=rules, snapshot=snapshot)
 
 
 def _ensure_target_object(repo, target, target_sha):
@@ -306,24 +306,35 @@ def _check_branch_only(repo, row, *, snapshot=False):
     return None
 
 
-def plan_branches(repo, config, item, record, path, row, include_caches, *, cached_refs=None):
+def plan_branches(repo, config, item, record, path, row, include_caches, *, cached_refs=None, policy_cache=None):
     target = config["branch"]
     remote = workspace_names(item, record)["remote"]
     row["remote"] = remote
     if target in (row["branch"], remote):
         return "禁止删除目标分支"
-    if path.exists():
-        reason = local_check(repo, path, row, include_caches, doki=config["repository"] == DOKI_REPO, snapshot=True)
-    else:
-        reason = _check_branch_only(repo, row, snapshot=True)
-    if reason:
-        return reason
     if cached_refs is not None:
         default = cached_refs["HEAD"]
         row["target_sha"] = cached_refs["refs/heads/" + target]
         row["remote_sha"] = cached_refs.get("refs/heads/" + remote)
     else:
         default, row["target_sha"], row["remote_sha"] = remote_heads(repo, target, remote)
+    if path.exists():
+        sha = row["target_sha"]
+        try:
+            if policy_cache is None:
+                policy_cache = {}
+            if sha not in policy_cache:
+                _ensure_target_object(repo, target, sha)
+                policy_cache[sha] = cleanup_rules.load(repo, sha)
+            rules = policy_cache[sha]
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
+            return POLICY_UNAVAILABLE
+        row["cleanup_policy"] = rules["digest"]
+        reason = local_check(repo, path, row, include_caches, rules=rules, snapshot=True)
+    else:
+        reason = _check_branch_only(repo, row, snapshot=True)
+    if reason:
+        return reason
     if default in (row["branch"], remote):
         return "禁止删除默认分支"
     if row["remote_sha"] and item["metadata"].get("mtw_remote") != remote:
@@ -332,7 +343,7 @@ def plan_branches(repo, config, item, record, path, row, include_caches, *, cach
     if row["remote_sha"] and published and row["remote_sha"] != published:
         return "远端分支已离开交付提交"
     shas = {row["head"], row["local_sha"], row["remote_sha"]} - {None}
-    if shas:
+    if shas and row["head"] is None:
         _ensure_target_object(repo, target, row["target_sha"])
     for sha in shas:
         if not _is_merged_sha(repo, sha, row["target_sha"], item):
@@ -343,15 +354,20 @@ def plan_branches(repo, config, item, record, path, row, include_caches, *, cach
 def remove_group(repo, config, path, row, include_caches, *, local_only=False, before_remove=None):
     """Use exact old object IDs for both deletions. A rejected push leaves the checkout intact."""
     target, remote = config["branch"], row["remote"]
-    doki = config["repository"] == DOKI_REPO
-    if row.get("cache_only") and not (local_only and doki and include_caches and before_remove):
+    rules = None
+    if row["head"] is not None:
+        rules = cleanup_rules.load(repo, row["target_sha"])
+        if row.get("cleanup_policy") != rules["digest"]:
+            raise ValueError("工作树清理配置已变化")
+    if row.get("cache_only") and not (local_only and include_caches and before_remove
+                                      and rules and set(row["cache_only"]) <= rules["recover"]):
         raise ValueError("仅允许已核验的本机缓存回收")
     check_origin(repo, config["repository"])
     def state_check():
         if path.exists() != (row["head"] is not None):
             return "工作树登记已变化"
         if path.exists():
-            return local_check(repo, path, row, include_caches, doki=doki)
+            return local_check(repo, path, row, include_caches, rules=rules)
         return _check_branch_only(repo, row)
 
     if row["remote_sha"] and not local_only:
@@ -382,8 +398,8 @@ def remove_group(repo, config, path, row, include_caches, *, local_only=False, b
             row["completed"].append("caches")
             return
         if row.get("retain"):
-            retain_database(path, row)
-            if state_check() or any(not (Path(row["preserved_at"]) / name).samefile(path / "backend/data" / name)
+            retain_database(path, row, rules)
+            if state_check() or any(not (Path(row["preserved_at"]) / name).samefile(path / rules["database"] / name)
                                     for name in row["retain"]):
                 raise ValueError("保留数据库时工作树已变化")
             row["completed"].append("database_preserved")
@@ -613,6 +629,8 @@ def cleanup_merged_issue(
                     )
                 if not reason:
                     return dict(ok=True, mode="already_clean", issue=ident, completed=[])
+            if reason == POLICY_UNAVAILABLE:
+                return dict(ok=False, mode="local_and_remote", issue=ident, completed=[], kept_reason=reason)
             kept_reason = reason
 
     rem_res = _cleanup_remote()
@@ -736,6 +754,7 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False, local_only=Fa
                 candidate_remotes.append(workspace_names(item, record)["remote"])
             except (ValueError, TypeError):
                 pass
+    policy_cache = {}
     cached_refs = batch_remote_heads(repo, config["branch"], candidate_remotes) if candidate_remotes else None
     for path in paths:
         matches = by_path.get(path, [])
@@ -751,7 +770,8 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False, local_only=Fa
         row.update(issue=item.get("identifier") or iid, branch=record.get("branch"))
         reason = check_issue(item, record, path, config, policy, daemons)
         if not reason:
-            reason = plan_branches(repo, config, item, record, path, row, include_caches, cached_refs=cached_refs)
+            reason = plan_branches(repo, config, item, record, path, row, include_caches, cached_refs=cached_refs,
+                                   policy_cache=policy_cache)
         if not reason and local_only:
             reason = merged_history_guard(repo, item, row)
         if not reason and apply:

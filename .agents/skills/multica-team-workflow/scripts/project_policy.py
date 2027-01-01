@@ -9,6 +9,8 @@ import subprocess
 from qa_setup import _unique
 
 
+CLEANUP = ".mtw/cleanup.json"
+REPORT = ".mtw/report.json"
 DEPLOY = ".mtw/deploy.json"
 GATES = ".mtw/tests/gates.json"
 CASES = ".mtw/qa/cases.json"
@@ -35,7 +37,7 @@ def revision(repo, sha, path, *, remote=None):
     """None denotes a pre-policy tree. A bad file or read error is never a fallback."""
     if not repo or not (Path(repo) / ".git").exists():
         return None
-    if path not in (DEPLOY, GATES, CASES, RECIPES) or not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha):
+    if path not in (CLEANUP, REPORT, DEPLOY, GATES, CASES, RECIPES) or not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha):
         raise ValueError("Invalid project policy reference")
 
     def git(*args):

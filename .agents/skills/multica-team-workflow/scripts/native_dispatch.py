@@ -57,6 +57,7 @@ from feature_catalog import (
     catalog_read_identity,
     feature_priority_rank,
     module_priority_rank,
+    priority_keywords,
     part_path,
     unique_keys,
 )
@@ -466,7 +467,7 @@ _QA_PRIORITY_RE = re.compile(
 )
 
 
-def _qa_issue_priority_rank(item):
+def _qa_issue_priority_rank(item, *, keywords=None):
     """Extract explicit native priority or core-module priority rank (-1=urgent, 0=high/P0, 1=medium/P1, 2=low/P2)."""
     native_prio = str(item.get("priority") or "").strip().lower()
     if native_prio in ISSUE_PRIORITY_RANK:
@@ -481,12 +482,12 @@ def _qa_issue_priority_rank(item):
     if _is_refactor_qa_session(item):
         mod_m = re.search(r"审计代码范围[：:\s*]*`([^`\r\n]+)`", desc)
         if mod_m:
-            return module_priority_rank(mod_m.group(1))
+            return module_priority_rank(mod_m.group(1), keywords=keywords)
     cat_m = re.search(r"功能分类[：:\s*]*([^（\r\n]+)", desc)
     fid_m = _qa_feature(item)
     return feature_priority_rank(
         cat_m.group(1).strip() if cat_m else "",
-        {"id": fid_m.group(1) if fid_m else "", "name": title},
+        {"id": fid_m.group(1) if fid_m else "", "name": title}, keywords=keywords,
     )[0]
 
 
@@ -7039,6 +7040,7 @@ class NativeDispatcher:
             data = self._gh_read_file_at_sha(sha, index_path)
         if catalog_read_identity(self.config, index_path, data, allow_scope_migration=True) is None:
             raise ValueError("Invalid feature catalog identity")
+        self._priority_keywords = priority_keywords(data)
         self._qa_profile_rules = qa_paths.profile_rules(data, lambda name: self._gh_read_file_at_sha(sha, name))
         self._qa_bindings = qa_paths.case_rules(data, lambda name: self._gh_read_file_at_sha(sha, name))
         self._exploration_policy = exploration_policy.policy_from_catalog(data)
@@ -7168,8 +7170,18 @@ class NativeDispatcher:
         anchor = max(stamps) if sweeps else min(stamps)
         return self.io.now() - anchor >= QA_SWEEP_INTERVAL
 
+    def _module_keywords(self, sha):
+        # Sweep and refactor can run before the first regular QA selection.
+        # Share the same pinned catalog already needed by the archive note.
+        try:
+            self._exploration_catalog(sha)
+        except (ValueError, RuntimeError, GitHubReadUnavailable, subprocess.TimeoutExpired):
+            return None
+        return getattr(self, "_priority_keywords", None)
+
     def _select_next_sweep_target(self, sha, all_qa_sessions):
         modules = self._gh_list_code_modules(sha)
+        keywords = self._module_keywords(sha)
         if not modules:
             return None
         last_swept = {}
@@ -7184,10 +7196,10 @@ class NativeDispatcher:
             key=lambda mod: (
                 1 if _refactor_slug(mod) in last_swept else 0,
                 last_swept.get(_refactor_slug(mod), ""),
-                module_priority_rank(mod),
+                module_priority_rank(mod, keywords=keywords),
             ),
         )
-        prio_rank = module_priority_rank(mod)
+        prio_rank = module_priority_rank(mod, keywords=keywords)
         return dict(
             mode="sweep",
             target_id=_refactor_slug(mod),
@@ -7198,7 +7210,8 @@ class NativeDispatcher:
 
     def _build_sweep_session_description(self, nonce, sha, target):
         mod = target["module_path"]
-        prio = target.get("priority") or PRIORITY_LABELS.get(module_priority_rank(mod), "P1")
+        prio = target.get("priority") or PRIORITY_LABELS.get(
+            module_priority_rank(mod, keywords=self._module_keywords(sha)), "P1")
         prio_desc = {"P0": "核心重要模块", "P1": "重要业务模块", "P2": "次要辅助模块"}.get(prio, "重要业务模块")
         hours = int(QA_SWEEP_INTERVAL.total_seconds() // 3600)
         items = "".join(
@@ -7224,6 +7237,7 @@ class NativeDispatcher:
 
     def _select_next_refactor_target(self, sha, all_qa_sessions):
         modules = self._gh_list_code_modules(sha)
+        keywords = self._module_keywords(sha)
         active_lenses = (
             REFACTOR_LENSES + CLI_WORKFLOW_REFACTOR_LENSES
             if self.config.get("qa_surface") == "cli"
@@ -7260,7 +7274,7 @@ class NativeDispatcher:
             modules,
             key=lambda mod: (
                 1 if mod in recent_modules else 0,
-                module_priority_rank(mod),
+                module_priority_rank(mod, keywords=keywords),
                 recent_modules.index(mod) if mod in recent_modules else -1,
             ),
         )
@@ -7280,7 +7294,7 @@ class NativeDispatcher:
             lens = ordered_lenses[0]
             chosen = (mod, lens, f"{_refactor_slug(mod)}-{lens[0]}")
         mod, (lid, lname, lfocus), tid = chosen
-        prio_rank = module_priority_rank(mod)
+        prio_rank = module_priority_rank(mod, keywords=keywords)
         siblings = [m for m in modules if m != mod][:8]
         return dict(
             mode="refactor",
@@ -7300,7 +7314,8 @@ class NativeDispatcher:
         lid = target["lens_id"]
         lname = target["lens_name"]
         lfocus = target["lens_focus"]
-        prio = target.get("priority") or PRIORITY_LABELS.get(module_priority_rank(mod), "P1")
+        prio = target.get("priority") or PRIORITY_LABELS.get(
+            module_priority_rank(mod, keywords=self._module_keywords(sha)), "P1")
         prio_desc = {"P0": "核心重要模块", "P1": "重要业务模块", "P2": "次要辅助模块"}.get(prio, "重要业务模块")
         siblings = ", ".join(f"`{m}`" for m in target.get("sibling_modules") or []) or "（无其他同级目录）"
         return (
@@ -7410,7 +7425,7 @@ class NativeDispatcher:
                 except ValueError:
                     self._block(self.control_id, "invalid_qa_paths:" + fid)
                     continue
-                prio_rank, prio_label = feature_priority_rank(cat, feat, p_path)
+                prio_rank, prio_label = feature_priority_rank(cat, feat, p_path, keywords=getattr(self, "_priority_keywords", None))
                 for path in paths:
                     if exploration_policy.path_archive_reason(policy, fid, path):
                         continue
@@ -7461,7 +7476,7 @@ class NativeDispatcher:
         focus = feat.get("focus", "").strip()
         cat = target["category"]
         p_path = target.get("part_path") or ".mtw/features/index.json"
-        prio = target.get("priority") or feature_priority_rank(cat, feat, p_path)[1]
+        prio = target.get("priority") or feature_priority_rank(cat, feat, p_path, keywords=getattr(self, "_priority_keywords", None))[1]
         prio_desc = {"P0": "核心重要模块", "P1": "重要业务模块", "P2": "次要边缘模块"}.get(prio, "重要业务模块")
         reg = feat.get("regression")
         reg_line = f"- **回归用例 ID**：`{reg['id']}`（优先级 {reg['priority']}）\n" if isinstance(reg, dict) else ""
@@ -8682,9 +8697,10 @@ class NativeDispatcher:
         from dispatch_runtime import dispatch_key
         now = self.io.now()
         draining = queue_drain.current(self._control_meta) is not None
+        keywords = getattr(self, "_priority_keywords", None)
         unassigned_todo.sort(key=lambda i: (
             i["id"] not in resumed_ids,
-            dispatch_key(i, now, draining=draining, qa_rank=_qa_issue_priority_rank(i) + 1),
+            dispatch_key(i, now, draining=draining, qa_rank=_qa_issue_priority_rank(i, keywords=keywords) + 1),
             i["id"],
         ))
         for item in unassigned_todo:

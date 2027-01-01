@@ -34,15 +34,14 @@ _CORE_FEATURE_RE = re.compile(
     r"(?:^|[\s/._·\-:])(?:"
     r"core|engine|kernel|runtime|domain|auth|login|oauth|session|account|"
     r"billing|payment|checkout|order|ledger|subscription|wallet|credit|quota|"
-    r"gameplay|dialogue|story|play|playtest|chat|combat|quest|quests|character|"
-    r"creator|editor|draft|publish|workflow|dispatch|scheduler|save|transfer"
+    r"workflow|dispatch|scheduler|transfer"
     r")(?:$|[\s/._·\-:])|"
-    r"(?:核心|主链路|主流程|玩法|对话|剧情|剧本|创作|编辑|发布|鉴权|登录|账号|"
-    r"支付|计费|结账|账本|订单|会员|存档|引擎|调度|工作流)",
+    r"(?:核心|主链路|主流程|鉴权|登录|账号|"
+    r"支付|计费|结账|账本|订单|会员|引擎|调度|工作流)",
     re.I,
 )
 _CORE_MODULE_EXTRA_RE = re.compile(
-    r"(?:^|[/._\-])(?:game|api|gateway|server|backend|service|services|database|db|store|storage|sync)(?:$|[/._\-])",
+    r"(?:^|[/._\-])(?:api|gateway|server|backend|service|services|database|db|store|storage|sync)(?:$|[/._\-])",
     re.I,
 )
 _TESTCASE_COMMIT_SUBJECT_RE = re.compile(
@@ -61,7 +60,28 @@ def is_testcase_commit_subject(subject, scope):
     return bool(_TESTCASE_COMMIT_SUBJECT_RE.match(text))
 
 
-def feature_priority_rank(category, feature, part_path=None):
+def priority_keywords(data):
+    """Compile project vocabulary as literals, never as repository-supplied regex."""
+    raw = data.get("priority_keywords", {})
+    if not isinstance(raw, dict) or set(raw) - {"core", "core_modules"}:
+        raise ValueError("Invalid priority keywords")
+    patterns = {}
+    for kind, words in raw.items():
+        if (not isinstance(words, list) or len(words) > 64
+                or not all(isinstance(word, str) and re.fullmatch(r"[\w-]{1,40}", word) for word in words)):
+            raise ValueError("Invalid priority keywords")
+        atoms = [re.escape(w) if not w.isascii() else r"(?:^|[\s/._·\-:])" + re.escape(w) + r"(?=$|[\s/._·\-:])"
+                 for w in words]
+        if atoms:
+            patterns[kind] = re.compile("|".join(atoms), re.I)
+    return patterns
+
+
+def _project_match(keywords, kind, text):
+    return keywords and kind in keywords and keywords[kind].search(text)
+
+
+def feature_priority_rank(category, feature, part_path=None, *, keywords=None):
     """Return (rank, label) with P0 (0) core > P1 (1) important > P2 (2) secondary."""
     if isinstance(feature, dict):
         explicit = feature.get("priority")
@@ -94,23 +114,23 @@ def feature_priority_rank(category, feature, part_path=None):
         text = " ".join(str(x) for x in (category or "", part_path or "", feature or "") if x)
     # Core signals win ties (e.g. `admin login`, `audit ledger`, 账号管理, 订单管理); secondary keywords only demote
     # features that carry no core signal.
-    if _CORE_FEATURE_RE.search(text):
+    if _CORE_FEATURE_RE.search(text) or _project_match(keywords, "core", text):
         return 0, "P0"
     if _SECONDARY_FEATURE_RE.search(text):
         return 2, "P2"
     return 1, "P1"
 
 
-def module_priority_rank(module_path):
+def module_priority_rank(module_path, *, keywords=None):
     """Return (rank) for code modules during refactor audits: 0 core > 1 standard > 2 secondary."""
     text = (module_path or "").strip().strip("/")
     if not text or text == ".":
         return 1
-    if _CORE_FEATURE_RE.search(text):
+    if _CORE_FEATURE_RE.search(text) or _project_match(keywords, "core", text):
         return 0
     if _SECONDARY_FEATURE_RE.search(text):
         return 2
-    if _CORE_MODULE_EXTRA_RE.search(text):
+    if _CORE_MODULE_EXTRA_RE.search(text) or _project_match(keywords, "core_modules", text):
         return 0
     return 1
 
@@ -400,6 +420,7 @@ def catalog_needs_bootstrap(config, *, allow_local_ref=False):
 
 def validate_features(repo, rev, path, data):
     policy_from_catalog(data)
+    priority_keywords(data)
     def sha(value):
         return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value)
 
@@ -521,8 +542,8 @@ def check_publication(repo, config, path, mode, base, *, committed=False):
     previous_path = path if git(repo, "ls-tree", base, "--", path) else legacy_catalog_path(config)
     if git(repo, "ls-tree", base, "--", previous_path):
         previous = read_catalog_file(repo, base, previous_path)
-        if any(previous.get(k) != data.get(k) for k in ("qa_profiles", "qa_cases")):
-            raise ValueError("Catalog refresh cannot change QA profile binding")
+        if any(previous.get(k) != data.get(k) for k in ("qa_profiles", "qa_cases", "priority_keywords")):
+            raise ValueError("Catalog refresh cannot change QA profile binding or priority keywords")
         preserve_archives(policy_from_catalog(previous), policy_from_catalog(data))
         def feature_map(doc, ref, doc_path):
             groups = (split_categories(repo, ref, doc_path, doc) if doc.get("format") == "mtw-features-v2" and doc.get("parts")

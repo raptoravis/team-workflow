@@ -5,6 +5,7 @@ import re
 import subprocess
 
 import general_delivery as delivery
+import project_policy
 from general_quality import ancestry, is_explore_intake_carrier, labels, local_tip, time_of
 from multica_api import parallel_reads
 from native_contract import CONTROL_LABEL, matches_control, scope_digest, valid_sha
@@ -84,7 +85,31 @@ def deployed_work(state, completed):
     return ["当前版本已包含的本期完成单　" + "、".join(versions.values()) + "（按合并提交核对）"]
 
 
-def product_summary(completed, suggestions, missing):
+def report_domains(doc):
+    """Match literal keywords only. Labels become public report text."""
+    if doc is None:
+        return ()
+    if (not isinstance(doc, dict) or set(doc) != {"format", "domains"}
+            or doc["format"] != "mtw-report-v1" or not isinstance(doc["domains"], list)
+            or len(doc["domains"]) > 16):
+        raise ValueError("Invalid .mtw/report.json")
+    labels, rules = set(), []
+    for row in doc["domains"]:
+        if not isinstance(row, dict) or set(row) != {"label", "keywords"}:
+            raise ValueError("Invalid report category")
+        label, words = row["label"], row["keywords"]
+        if (not isinstance(label, str) or not re.fullmatch(r"[\w\u4e00-\u9fff][\w\u4e00-\u9fff ·-]{0,23}", label)
+                or label != public_text(label) or label.casefold() in labels
+                or not isinstance(words, list) or not 1 <= len(words) <= 64
+                or not all(isinstance(w, str) and w.isprintable() and w == w.strip() and 1 <= len(w) <= 48
+                           for w in words)):
+            raise ValueError("Invalid report label or keywords")
+        labels.add(label.casefold())
+        rules.append((label, tuple(w.casefold() for w in words)))
+    return tuple(rules)
+
+
+def product_summary(completed, suggestions, missing, *, domains=()):
     """Accept prose only for verified completed work. Keep supporting IDs out of the headline."""
     if not completed:
         return ["本期暂时没有可核实的完成记录。" if missing else "本期没有新完成的产品改动。"]
@@ -111,11 +136,8 @@ def product_summary(completed, suggestions, missing):
     if lines:
         return lines
     # A missing or unusable editorial pass must not prevent a scheduled delivery.
-    domains = (("创作和发布", "创作|草稿|发布|Creator|封面|剧本|章节"),
-               ("试玩和探索", "试玩|舞台|探索|场景|对话|地图|行动"),
-               ("语言和文字显示", "语种|繁中|语言|简体|台词|截断|英文"),
-               ("账号与存档", "登录|账号|存档|角色创建"), ("加载和资源占用", "加载|内存|占用|缓存"))
-    areas = [area for area, pattern in domains if any(re.search(pattern, r["title"], re.I) for r in completed)]
+    titles = [r["title"].casefold() for r in completed if r["title"]]
+    areas = [label for label, words in domains if any(w in title for title in titles for w in words)]
     if areas:
         return ["本期完成的改动涉及" + "、".join(areas) + "。"]
     return ["本期有已完成的改动，暂时缺少可核实的功能说明。"]
@@ -178,7 +200,14 @@ def project_report(state, api, rows, start, end, mode, now, issue, offset, page,
     added = [r for r in records if r["new"]]
     bugs = [r for r in added if r["kind"] == "缺陷"]
     dates = f"{start:%Y-%m-%d}" if mode == "daily" else f"{start:%Y-%m-%d} 至 {end - timedelta(days=1):%Y-%m-%d}"
-    product = product_summary(completed, suggestions, missing)
+    domains, report_error = (), False
+    if completed and state.get("repo_dir"):
+        try:
+            domains = report_domains(project_policy.revision(state["repo_dir"], local_tip(state), project_policy.REPORT))
+        except (ValueError, RuntimeError, OSError, KeyError, subprocess.SubprocessError):
+            # A bad optional report policy must not suppress verified work or counts.
+            report_error = True
+    product = product_summary(completed, suggestions, missing, domains=domains)
     heading = f"**{name}** · {dates}（北京时间）"
     verify_bugs = sum(r["verify"] for r in bugs)
     bug_sources = (
@@ -188,6 +217,8 @@ def project_report(state, api, rows, start, end, mode, now, issue, offset, page,
     metrics = [f"新增业务单 {len(added)} 张，本期完成 {len(completed)} 张"
              + ("（仅含已核实记录）" if missing else ""),
              f"新建 QA 会话 {len(sessions)} 次，新增缺陷 {len(bugs)} 个，其中 {bug_sources}"]
+    if report_error:
+        metrics.append("项目报告分类配置未能核实，本次未使用关键词分类。")
     if missing:
         metrics.append(f"{len(missing)} 张工单的状态历史未核实，完成数可能偏低。")
     if risks:
