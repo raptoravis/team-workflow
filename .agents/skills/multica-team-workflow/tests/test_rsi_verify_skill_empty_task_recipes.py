@@ -33,7 +33,7 @@ class VerifySkillEmptyTaskRecipesTests(unittest.TestCase):
             "task_recipes 为空时可直接执行",
             "禁触实站/真号/凭据",
             "勿因此报 human",
-            "真号 QA 槽位或私稿桥接等专项",
+            "项目专项",
             "task_recipes",
             "禁按标题/正文/旧评自选",
             "不授额外权限",

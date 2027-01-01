@@ -46,8 +46,8 @@ class VerifyVitestIsolationContractTests(unittest.TestCase):
         self.assertTrue(worker.startswith(role))
         self.assertLess(len(role), 4500)
         for snippet in (
-            "补跑 Vitest 须待 run-checks/npm ci 结束后执行，勿与安装或构建重叠",
-            "多文件合跑若遇 5 秒超时或结果波动，保留原超时阈值（禁放宽超时或削弱断言）",
+            "补测勿与安装或构建重叠",
+            "多文件合跑若遇超时或结果波动，保留原超时阈值（禁放宽超时或削弱断言）",
             "改为逐文件隔离复跑并定向复跑超时用例（候选与 BASE 同口径）",
             "隔离后稳定通过或与 BASE 同特征失败则按规 finalize（既有稳定失败走 --baseline-report）",
             "若仅因共享宿主机短暂高负载在隔离后仍双向超时波动且无断言失败或候选独有失败，优先报 retry 待低负载自动复测，勿直接报 human",

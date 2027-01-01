@@ -25,6 +25,7 @@ if str(HERE) not in sys.path:
 
 import isolated_web
 import qa_setup
+import qa_project
 from setup_workflow import git, repository_id
 from testbot_deploy import DOKI, qa_versions
 from resources import save
@@ -566,12 +567,27 @@ def run(args, cwd, env, timeout=240, *, input=None):
         return subprocess.CompletedProcess(str_args, proc.returncode, stdout, None)
 
 
+def extraction_layout(repo, sha):
+    require(re.fullmatch("[0-9a-f]{40}", sha), "invalid snapshot")
+    entry = git(repo, "--no-replace-objects", "ls-tree", sha, "--", qa_project.LAYOUT)
+    if not entry:
+        return qa_project.LEGACY.copy(), []
+    require(entry.startswith("100644 blob "), "invalid QA layout mode")
+    raw = git(repo, "--no-replace-objects", "show", sha + ":" + qa_project.LAYOUT)
+    require(len(raw) <= 16384, "oversized QA layout")
+    return qa_project.validate_layout(json.loads(raw, object_pairs_hook=qa_setup._unique)), [qa_project.LAYOUT]
+
+
 def extract(repo, dest, sha, web, *, mobile=False, setup=False):
-    paths = ["backend", "packages", "scripts", "frontend" if web else "frontend/messages"]
+    cfg, paths = extraction_layout(repo, sha)
+    paths.extend([cfg["backend"], cfg["packages"], cfg["scripts"],
+                  cfg["frontend"] if web else cfg["frontend"] + "/" + cfg["messages"]])
     if setup:
         paths.append(qa_setup.PATH)
+        if web:
+            paths.append(qa_project.SERVER)
     if mobile:
-        paths.append("mobile/src/lib")
+        paths.append(cfg["mobile"])
     extract_paths(repo, dest, sha, paths)
 
 
@@ -4501,13 +4517,15 @@ def web_server(frontend, env, *, encounter=False):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
-    with isolated_web.landing_server(frontend.parent / "backend") as lp:
+    spec = qa_project.server(frontend.parent)
+    cmd = qa_project.command(spec["frontend"], port)
+    cmd[3:3] = spec["isolated_frontend_flags"]
+    with isolated_web.landing_server(frontend.parent / qa_project.layout(frontend.parent)["backend"]) as lp:
         thread = threading.Thread(target=lp.serve_forever, daemon=True)
         thread.start()
         proc = None
         try:
-            proc = subprocess.Popen(["node", "node_modules/next/dist/bin/next", "dev", "--webpack",
-                                     "--hostname", "127.0.0.1", "--port", str(port)], cwd=frontend,
+            proc = subprocess.Popen(cmd, cwd=frontend,
                                     env=dict(env, LP_BACKEND_URL=f"http://127.0.0.1:{lp.server_port}"),
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                     start_new_session=(os.name != "nt"),
@@ -4639,8 +4657,9 @@ def _file_sha256(path):
 def run_locked_app_cli(src, env):
     """Verify locked @doki-app/cli entry in an ephemeral snapshot without touching the repo."""
     root = src.parent
-    app_cli = src / "packages/doki-app-cli"
-    legacy_cli = src / "packages/doki-cli"
+    layout = qa_project.layout(src)
+    app_cli = src / layout["packages"] / layout["cli"]
+    legacy_cli = src / layout["packages"] / layout["legacy_cli"]
     pkg_path = app_cli / "package.json"
     lock_path = app_cli / "package-lock.json"
     entry_path = app_cli / "doki-app.mjs"
@@ -4816,7 +4835,9 @@ def run_locked_app_cli(src, env):
 def test_dependencies(repo, info):
     """Keep the SHA server lease while borrowing its managed test dependencies."""
     if info.get("mode") != "local":
-        yield repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python"), repo / "frontend/node_modules"
+        layout, _ = extraction_layout(repo, info["deployed_sha"])
+        python = repo / layout["backend"] / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        yield python, repo / layout["frontend"] / "node_modules"
         return
     import doki_local_server as server
     live = server.ensure(repo, info["deployed_sha"])
@@ -4837,13 +4858,14 @@ def prepare_matrix_python(backend, root, env, *, receipt=None):
     require(uv is not None, "uv required for isolated matrix dependencies")
     venv = root / "matrix-venv"
     python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    before = (backend / "uv.lock").read_bytes()
+    lock = backend / qa_project.layout(backend.parent)["backend_lock"]
+    before = lock.read_bytes()
     tool_env = dict(env, UV_PROJECT_ENVIRONMENT=str(venv), UV_LINK_MODE="copy",
                     PYTHON_DOTENV_DISABLED="1")
     print("MTW_ISOLATED_PHASE backend-dependencies", flush=True)
     result = run([uv, *argv[1:]], backend, tool_env, timeout=timeout)
     require(result.returncode == 0 and python.is_file(), "locked matrix interpreter preparation failed")
-    require((backend / "uv.lock").read_bytes() == before, "matrix lock changed during setup")
+    require(lock.read_bytes() == before, "matrix lock changed during setup")
     if receipt is not None:
         receipt.update(python=argv[argv.index("--python") + 1], installer="uv_frozen",
                        scope="ephemeral", frontend_started=False, timezone_source="packaged_tzdata")
@@ -4886,13 +4908,18 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
         src = root / "src"
         print("MTW_ISOLATED_PHASE extract", flush=True)
         if cases == [LOCKED_APP_CLI]:
-            extract_paths(repo, src, before["deployed_sha"], ["packages/doki-app-cli", "packages/doki-cli", qa_setup.PATH])
+            cfg, paths = extraction_layout(repo, before["deployed_sha"])
+            paths.extend(cfg["packages"] + "/" + cfg[key] for key in ("cli", "legacy_cli"))
+            extract_paths(repo, src, before["deployed_sha"], [*paths, qa_setup.PATH])
         else:
             extract(repo, src, before["deployed_sha"],
                     bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
                                        BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE, NPC_PAYOFF_REFRESH,
                                        H5_ADVISOR_SOURCE_REVIEW, H5_RELEASE_SOD, MAP_FARE_EN, "interaction-consent", "loopback-assets"} & set(cases)),
                     mobile=MOBILE_PKCE_OAUTH in cases, setup=private_python or bool(web))
+        layout = qa_project.layout(src)
+        backend = src / layout["backend"]
+        frontend = src / layout["frontend"]
         for case in cases:
             row = result["cases"][case] = dict(passed=False)
             phase = "locked-app-cli" if case == LOCKED_APP_CLI else "backend"
@@ -4905,47 +4932,47 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                 if private_python:
                     phase = "backend-dependencies"
                     receipt = {}
-                    python = prepare_matrix_python(src / "backend", root, env, receipt=receipt)
+                    python = prepare_matrix_python(backend, root, env, receipt=receipt)
                     row["backend_environment"] = receipt
                     phase = "backend"
                 print("MTW_ISOLATED_PHASE backend-tests", flush=True)
-                row.update(run_backend(case, src / "backend", python, env))
+                row.update(run_backend(case, backend, python, env))
                 if case == LEGACY_NAME:
                     phase = "legacy-name-components"
-                    with dependencies(src / "frontend", modules, env):
-                        row.update(run_legacy_name_components(src / "frontend", env))
+                    with dependencies(frontend, modules, env):
+                        row.update(run_legacy_name_components(frontend, env))
                 if case == MOBILE_PKCE_OAUTH:
                     phase = "mobile-pkce-frontend"
-                    with dependencies(src / "frontend", modules, env):
-                        row.update(run_mobile_pkce_frontend(src / "frontend", env))
+                    with dependencies(frontend, modules, env):
+                        row.update(run_mobile_pkce_frontend(frontend, env))
                     phase = "mobile-pkce-client"
                     row.update(run_mobile_pkce_client(src / "mobile", env))
                 if case == BROWSER_SESSION_EXCHANGE:
                     phase = "browser-session-frontend"
-                    with dependencies(src / "frontend", modules, env):
-                        row.update(run_browser_session_frontend(src / "frontend", env))
+                    with dependencies(frontend, modules, env):
+                        row.update(run_browser_session_frontend(frontend, env))
                 if case == ACCOUNT_PROFILE:
                     phase = "account-profile-frontend"
-                    with dependencies(src / "frontend", modules, env):
-                        row.update(run_account_profile_frontend(src / "frontend", env))
+                    with dependencies(frontend, modules, env):
+                        row.update(run_account_profile_frontend(frontend, env))
                 if case == NPC_PAYOFF_REFRESH:
                     phase = "npc-payoff-refresh-frontend"
-                    with dependencies(src / "frontend", modules, env):
-                        row.update(run_npc_payoff_refresh_frontend(src / "frontend", env))
+                    with dependencies(frontend, modules, env):
+                        row.update(run_npc_payoff_refresh_frontend(frontend, env))
                 if case == MAP_FARE_EN:
                     phase = "map-fare-en-frontend"
-                    with dependencies(src / "frontend", modules, env):
-                        row.update(run_map_fare_en_frontend(src / "frontend", env))
+                    with dependencies(frontend, modules, env):
+                        row.update(run_map_fare_en_frontend(frontend, env))
                 if case == H5_RELEASE_SOD:
                     phase = "h5-release-sod-frontend"
-                    with dependencies(src / "frontend", modules, env):
-                        row.update(run_h5_release_sod_frontend(src / "frontend", env))
+                    with dependencies(frontend, modules, env):
+                        row.update(run_h5_release_sod_frontend(frontend, env))
                 if case == H5_ADVISOR_SOURCE_REVIEW:
                     phase = "h5-advisor-frontend"
-                    with dependencies(src / "frontend", modules, env):
-                        row.update(run_h5_advisor_source_review_frontend(src / "frontend", env))
+                    with dependencies(frontend, modules, env):
+                        row.update(run_h5_advisor_source_review_frontend(frontend, env))
                 if case == "loopback-assets":
-                    with dependencies(src / "frontend", modules, env):
+                    with dependencies(frontend, modules, env):
                         row.update(run_loopback(src, python, env))
                 if case == GUEST_PREVIEW:
                     phase = "guest-preview-dependencies"
@@ -4956,16 +4983,15 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     row.update(run_guest_preview(src, python, env, modules, row))
                 if case == QUEST_GATES:
                     phase = "quest-dependencies"
-                    with dependencies(src / "frontend", modules, env):
+                    with dependencies(frontend, modules, env):
                         phase = "quest-browser"
                         row.update(run_quest_gate_browser(src, env, evidence, row))
                 if case == "interaction-consent":
                     phase = "consent-dependencies"
-                    frontend = src / "frontend"
-                    lock = _file_sha256(frontend / "package-lock.json")
+                    lock = _file_sha256(frontend / layout["frontend_lock"])
                     (argv, timeout), = qa_setup.commands(src, "isolated-frontend", "isolated-npm")
                     setup = run([_npm_command(), *argv[1:]], frontend, env, timeout=timeout)
-                    require(setup.returncode == 0 and lock == _file_sha256(frontend / "package-lock.json"),
+                    require(setup.returncode == 0 and lock == _file_sha256(frontend / layout["frontend_lock"]),
                             "isolated UI dependencies unavailable or changed")
                     phase = "consent-browser"
                     row["browser"] = run_consent_browser(src, env, evidence)
@@ -4984,7 +5010,6 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                 row.setdefault("failures", []).append(code)
             print(case, "backend", row.get("failure", row.get("pytest")), flush=True)
         if web:
-            frontend = src / "frontend"
             with dependencies(frontend, modules, env):
                 if cases == [ENCOUNTER]:
                     isolated_web.prepare_encounter(frontend)

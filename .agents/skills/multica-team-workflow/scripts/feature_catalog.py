@@ -10,7 +10,7 @@ from pathlib import Path
 from exploration_policy import policy_from_catalog, preserve_archives
 from multica_api import current_session
 from native_contract import CATALOG_FORMAT, catalog_peer_branch, scope_digest
-from qa_paths import validate_paths
+from qa_paths import DOKI, profile_rules, validate_paths
 from setup_workflow import git, repository_id
 
 
@@ -407,6 +407,8 @@ def validate_features(repo, rev, path, data):
               if data["format"] == "mtw-features-v2" else data.get("categories"))
     if not sha(data.get("head")) or not isinstance(groups, dict):
         raise ValueError("Invalid Scanbot catalog header")
+    rules = profile_rules(data, lambda name: read_catalog_file(repo, rev, name))
+    doki = (data.get("repository"), data.get("branch")) == DOKI
     ids = set()
     case_ids = set()
     for category, items in groups.items():
@@ -422,7 +424,7 @@ def validate_features(repo, rev, path, data):
             if "introduced_commit" in item and not sha(item["introduced_commit"]):
                 raise ValueError("Invalid Scanbot feature introduced_commit")
             ids.add(item["id"].strip())
-            validate_paths(item)
+            validate_paths(item, doki=doki, rules=rules)
             if "regression" in item:
                 case = item["regression"]
                 fields = ("id", "precondition", "expected", "evidence")
@@ -518,6 +520,8 @@ def check_publication(repo, config, path, mode, base, *, committed=False):
     previous_path = path if git(repo, "ls-tree", base, "--", path) else legacy_catalog_path(config)
     if git(repo, "ls-tree", base, "--", previous_path):
         previous = read_catalog_file(repo, base, previous_path)
+        if previous.get("qa_profiles") != data.get("qa_profiles"):
+            raise ValueError("Catalog refresh cannot change QA profile binding")
         preserve_archives(policy_from_catalog(previous), policy_from_catalog(data))
         def feature_map(doc, ref, doc_path):
             groups = (split_categories(repo, ref, doc_path, doc) if doc.get("format") == "mtw-features-v2" and doc.get("parts")

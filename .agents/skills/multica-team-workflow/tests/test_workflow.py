@@ -118,12 +118,14 @@ class Isolation(unittest.TestCase):
         self.assertEqual(qa.splitlines().count("MTW_NATIVE_QA_SWEEP 1"), 1)
         self.assertEqual(dispatch.splitlines().count("MTW_NATIVE_QA_BUDGET 3"), 1)
         self.assertEqual(dispatch.splitlines().count("MTW_NATIVE_PY_DISPATCH 1"), 1)
-        self.assertEqual([s for s in qa.splitlines() if s.startswith("- `qa_mode=")], budgets)
-        for rule in ("一个功能的一条路径", "默认常规预算", "剧本、起点和目标节点",
+        self.assertEqual([s for s in qa.splitlines() if s.startswith("- `qa_mode=")], [budgets[0], *budgets[2:]])
+        self.assertNotIn("剧本", qa)
+        self.assertNotIn("删最老档", qa)
+        for rule in ("一个功能的一条路径", "默认常规预算", ".mtw/roles/qa.md",
                      "qa_budget_exhausted", ".mtw/features/index.json",
                      "regression", "功能 ID", "用例 ID"):
             self.assertIn(rule, qa)
-        for rule in ("禁止自行升档", "同一剧情分支", "等待生成也计时", "不再读图", "不改测其他功能",
+        for rule in ("禁止自行升档", "等待生成也计时", "不再读图", "不改测其他功能",
                      "mtw_result=TICKET:human", "不启动发布"):
             self.assertIn(rule, qa)
 

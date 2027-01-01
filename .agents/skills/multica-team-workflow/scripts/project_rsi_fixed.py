@@ -168,7 +168,7 @@ def recover(home, state, api, item, worker, meta, log, report, detail, now, *, s
         require(release_root.resolve() == release_root and _version(_release_files(release_root)) == release,
                 "RSI 运行快照有变化")
         require(all((release_root / "scripts" / name).read_bytes() == (isolated_qa.HERE / name).read_bytes()
-                    for name in ("isolated_qa.py", "qa_setup.py", "isolated_guard.py", "isolated_loopback.py",
+                    for name in ("isolated_qa.py", "qa_project.py", "qa_setup.py", "isolated_guard.py", "isolated_loopback.py",
                                  "isolated_loopback.mjs", "isolated_guest_action.py", "qa_paths.py")), "隔离执行器尚未同步")
         proof = dict(issue=item["identifier"], case=case, release=release, sha=sha, at=stamp, status="checking")
         report["fixed_qa"] = attempts[iid] = proof

@@ -56,7 +56,7 @@ class VerifyTransientFlakeRetryTests(unittest.TestCase):
         self.assertTrue(worker.startswith(role))
         self.assertLess(len(role), 4500)
         for expected in (
-            "补跑重型 pytest/vitest 须避开与 run-checks/npm ci 并行重叠",
+            "补测避开 run-checks 和依赖安装",
             "瞬时定时/并发峰值/超时波动",
             "单跑原用例通过或跨轮失败项漂移，无确定性失败及候选独有失败",
             "保持原阈值不删改或跳过门禁",

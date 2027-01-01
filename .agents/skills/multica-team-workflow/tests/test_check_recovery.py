@@ -247,7 +247,13 @@ class CheckRecovery(unittest.TestCase):
             return 0, 1, "success"
 
         io.git, io.run_cmd = intercept, run
-        result = verifier.run_checks(checks_file=self.spec, evidence_dir=self.root / "logs", scope_by_diff=True)
+        # The ticket uses a synthetic base ID. Resolve it to this real fixture commit
+        # for the immutable project policy read, as for the diff above.
+        import project_checks
+        load = project_checks.at_revision
+        with patch.object(project_checks, "at_revision",
+                          side_effect=lambda host, root, rev: load(host, root, git("rev-parse", "HEAD").decode().strip())):
+            result = verifier.run_checks(checks_file=self.spec, evidence_dir=self.root / "logs", scope_by_diff=True)
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["changed_paths"], [".yunxing/测试 file.py", "backend/new.py"])
         self.assertEqual(calls, commands)

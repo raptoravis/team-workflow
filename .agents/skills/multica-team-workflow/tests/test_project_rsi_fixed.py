@@ -78,7 +78,7 @@ class FixedRecovery(unittest.TestCase):
 
         old = release({"scripts/qa_paths.py": b"# legacy"})
         root = release({"scripts/" + name: (scripts / name).read_bytes() for name in (
-            "isolated_qa.py", "qa_setup.py", "isolated_guard.py", "isolated_loopback.py",
+            "isolated_qa.py", "qa_project.py", "qa_setup.py", "isolated_guard.py", "isolated_loopback.py",
             "isolated_loopback.mjs", "isolated_guest_action.py", "qa_paths.py")})
         (fx.home / "project-rsi-binding.json").write_text(json.dumps(dict(release=root.name, scope=scope)))
         fx.agent["instructions"] = "\n".join([qa_paths.ISOLATED_MARKER, qa_paths.FIXED_MARKER,

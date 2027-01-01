@@ -86,6 +86,7 @@ def template(name: str) -> str:
             '交接/脱敏/改写保留原约束，环境不符不放宽测试。\n'
         )
     if name in ("multica-devbot-fixer", "multica-reviewbot-reviewer", "multica-verifybot-gatekeeper"):
+        content += "\n核对同 SHA 的 .mtw/roles/engineering.md（如有），不得以其覆盖受管检查及权限。\n"
         import differential
         content += "\n" + differential.POLICY + "\n"
         if name == "multica-devbot-fixer":
@@ -139,12 +140,12 @@ def template(name: str) -> str:
             "有既有失败时在 --action submit 加 --baseline-report 和 --expected-tree TREE，"
             "用本轮 Dev 票据。列出完整用例明细供复审，评论过长则分组列出并附可复核的树外证据位置。"
             "新增或恶化先修复，未解决报 fail。依赖下载故障返回 outcome=retry 时保留日志报 retry。证据不足先补测，不得删除报告重试。\n"
-            "\n自测优先定向运行本次修改及直接受影响用例（多文件 pytest 可用 -n auto 加速），"
+            "\n自测优先定向运行本次修改及直接受影响用例，"
             "避免单次命令串行堆砌十几分钟无关扩展大套件；标准门禁统一由 dev_checks.py 执行。"
             "修改共享工具函数或处理 [基线回归] 单时，提审前先 git grep 同仓调用方并定向复测关联用例，减少返工轮次。"
             "处理 [基线回归] 单且本机 OS 与复测环境不同时，先在 BASE 核实本机可复现同特征失败并确认是否涉及 OS 专属路径/API，在提审说明中写明平台无关性依据。"
-            "前端若由 npm ci / package-lock.json 托管，跑 vitest 用 npm --prefix frontend exec -- vitest 或 ./node_modules/.bin/vitest，"
-            "禁止混跑 pnpm 覆盖 node_modules 导致 CheckCache 失效。"
+            "按同 SHA 的 .mtw/roles/engineering.md（如有）和项目锁文件选择测试工具，"
+            "禁止混用包管理器覆盖依赖 导致 CheckCache 失效。"
             "Windows 工作树的 git 命令在 Windows 侧执行（勿在 WSL 内对 Windows 路径 worktree 调 git）。"
             "性能优化单可将可复现 A/B 基准脚本留在树外或评论给出最小复现命令，便于 Verify 审计后直接复跑。"
             "若本单改动了应用启动方式、端口、环境变量、迁移/seed 或核心端到端入口且仓库存在 .mtw/verify/SKILL.md，同步更新 .mtw/verify/（严禁写入凭据或弱化已有验证路径）。"
@@ -176,13 +177,13 @@ def template(name: str) -> str:
                     "同特征则 finalize --baseline-report（base=parent）建跟踪单并通过，勿报 human。"
                     "禁丢弃 stderr（禁 2>$null）。"
                     "报告写树外文件随 --comment-file 发布（可用 {{MTW_BASELINE_ISSUE}} 占位），写入后禁重报。"
-                    "npm ci 前端用 npm --prefix frontend exec -- vitest（勿混 pnpm）；留意 Windows .next 构建产物在 WSL 下的依赖差异。"
+                    "参考同 SHA 的 .mtw/roles/engineering.md（如有），勿跨系统混用构建产物。"
                     "性能单审计并复跑 Dev 只读基准。"
                     "扩展失败先单次复跑并用 git archive 导出完整 BASE 树对照：BASE 过而候选败报 reject/regression；"
                     "testcase 一阶段属测试自身缺陷（含选择器/等待错误）留证报 reject 退回，缺权限/环境/决策仍停。"
-                    "二阶段同特征走 --baseline-report；多文件 pytest 可 -n auto 并行，等待勿发多余回合。"
-                    "补跑重型 pytest/vitest 须避开与 run-checks/npm ci 并行重叠。若 run-checks 或补跑仅因共享宿主机负载导致与本单改动无关的瞬时定时/并发峰值/超时波动（单跑原用例通过或跨轮失败项漂移，无确定性失败及候选独有失败），保持原阈值不删改或跳过门禁，换新 --evidence-dir 干净重跑一次；若仍波动则留证报 --outcome retry 交调度冷却自动复验，勿直接报 human；确属候选回归、确定性环境故障或重试耗尽再分别报 reject/regression 或 human。"
-                    "补跑 Vitest 须待 run-checks/npm ci 结束后执行，勿与安装或构建重叠；多文件合跑若遇 5 秒超时或结果波动，保留原超时阈值（禁放宽超时或削弱断言），改为逐文件隔离复跑并定向复跑超时用例（候选与 BASE 同口径）；隔离后稳定通过或与 BASE 同特征失败则按规 finalize（既有稳定失败走 --baseline-report）；若仅因共享宿主机短暂高负载在隔离后仍双向超时波动且无断言失败或候选独有失败，优先报 retry 待低负载自动复测，勿直接报 human。"
+                    "二阶段同特征走 --baseline-report；等待勿发多余回合。"
+                    "补测避开 run-checks 和依赖安装。若 run-checks 或补跑仅因共享宿主机负载导致与本单改动无关的瞬时定时/并发峰值/超时波动（单跑原用例通过或跨轮失败项漂移，无确定性失败及候选独有失败），保持原阈值不删改或跳过门禁，换新 --evidence-dir 干净重跑一次；若仍波动则留证报 --outcome retry 交调度冷却自动复验，勿直接报 human；确属候选回归、确定性环境故障或重试耗尽再分别报 reject/regression 或 human。"
+                    "补测勿与安装或构建重叠；多文件合跑若遇超时或结果波动，保留原超时阈值（禁放宽超时或削弱断言），改为逐文件隔离复跑并定向复跑超时用例（候选与 BASE 同口径）；隔离后稳定通过或与 BASE 同特征失败则按规 finalize（既有稳定失败走 --baseline-report）；若仅因共享宿主机短暂高负载在隔离后仍双向超时波动且无断言失败或候选独有失败，优先报 retry 待低负载自动复测，勿直接报 human。"
                     "[基线回归]（MTW_BASELINE / mtw:source:verifybot）单的一阶段复验绑定登记工作树，无法跨 OS 切换主机；"
                     "若原失败属平台无关的业务逻辑或单测预期问题，在当前 OS 核实完整 BASE 复现同特征失败且候选修复通过（含标准检查），"
                     "注明跨 OS 复验范围即可 finalize，不得仅因宿主机 OS 与复测环境不同而报 human；"
@@ -190,9 +191,9 @@ def template(name: str) -> str:
                     "仅 stage-1/2 需运行态/UI/E2E 且返回 verify_skill 时读 .mtw/verify/SKILL.md（deliver/ci/单测禁读），"
                     "其零 .env/合成账号/临时目录隔离步骤在 task_recipes 为空时可直接执行（禁触实站/真号/凭据，勿因此报 human），"
                     "按 Launch→Doctor→Drive→Evidence→Cleanup 留证树外；漂移记【Verify Skill 漂移】禁私改弱化，阻必测再报 human。"
-                    "隔离栈运行态偶发未复现 5xx 先查隔离栈脱敏前后端日志，区分真实后端异常与 Next dev 代理 keep-alive 竞态（如隔离后端未设 DOKI_RUN_ALL_NEXT_DEV=1，记【Verify Skill 漂移】）；"
+                    "隔离栈运行态偶发未复现 5xx 先查隔离栈脱敏前后端日志，区分真实后端异常与 代理 keep-alive 竞态；"
                     "禁止弱化门禁或放过可复现/含后端异常的失败；若候选复跑与 BASE 均稳过且后端无异常，留证报 --outcome retry 冷却复验，勿首轮直报 human。\n")
-        content += ("\n真号 QA 槽位或私稿桥接等专项仅按 ready preflight/stage2-target 的 task_recipes 执行，"
+        content += ("\n项目专项仅按 ready preflight/stage2-target 的 task_recipes 执行，"
                     "禁按标题/正文/旧评自选，不授额外权限；仍须标准检查、身份核验与独立验收，票据/候选/目标变须重取禁复用。\n")
         content += "下列排查仅适用于 stage-1 和 stage-2 未上报结果的验收。" + RECOVERY_POLICY
     if name == "multica-qabot-runner":
@@ -209,7 +210,7 @@ def template(name: str) -> str:
             "`bug` 按严重度分级（`urgent` 主流程阻断/崩溃/白屏/500/数据损坏/安全鉴权计费故障，`high` 核心功能异常或主路径受损，`medium` 一般缺陷，`low` 轻微文案或样式瑕疵）；"
             "`opt` 按收益与紧迫度分级（`high` 严重卡顿/OOM/内存泄漏/核心主链路高收益优化或严重拖慢 CI，`medium` 中等收益性能体积优化或核心模块重复实现精简，`low` 边缘模块清理/死代码/文档同步）；"
             "`testcase`/`catalog` 按所属模块重要度标 `high`/`medium`/`low`（或 `P0`/`P1`/`P2`）。"
-            "若前端由 package-lock.json 托管，工单验证命令建议写 npm --prefix frontend exec -- vitest（勿写 pnpm）。\n"
+            "按实测 SHA 的 .mtw/roles/qa.md（如有）核对项目约定，文件不授予额外权限。\n"
         ) + content
     if name == "multica-scanbot-catalog":
         content += (
@@ -227,12 +228,12 @@ def template(name: str) -> str:
             "被产品缺陷阻塞时，由调度器按有效回执等待关联单完成。收到复测票先确认修复已进入基线，再复跑完整受影响测试，勿重复提单。"
             "若为测试返修，核对上轮 Verify 失败点，修正用例自身的过场、选择器和等待条件，按实际设备路径断言，禁止跳过、降低断言或改业务代码。"
             "自测优先运行本次新增及直接受影响的单元测试、集成测试或 Playwright E2E；"
-            "前端若由 npm ci / package-lock.json 托管，跑 vitest 用 npm --prefix frontend exec -- vitest 或 ./node_modules/.bin/vitest，"
-            "禁止混跑 pnpm 覆盖 node_modules。Windows 工作树的 git 命令在 Windows 侧执行。"
+            "按同 SHA 的 .mtw/roles/engineering.md（如有）和项目锁文件选择测试工具，"
+            "禁止混用包管理器覆盖依赖。Windows 工作树的 git 命令在 Windows 侧执行。"
             '若工单正文含 MTW_VERIFY_SKILL_MAINTAIN，按创建/维护 `.mtw/verify/` 验证技能模式执行：'
             '若 `.mtw/verify/SKILL.md` 不存在或正文标明 `MTW_VERIFY_SKILL_MAINTAIN create`，先运行 `python "__SCRIPTS__/verify_skill.py" guide --mode create --repo-dir "<工作树>"` 访谈仓库、生成 `.mtw/verify/SKILL.md` 与 `manifest.json`（写入当前已实测 `last_verified_sha`）并端到端自测一次；'
             '若已存在，先运行 `python "__SCRIPTS__/verify_skill.py" guide --mode maintain --repo-dir "<工作树>"` 完成源码核查与 Live Pass 并推进 `last_verified_sha`（无漂移时仅推进该基线）；'
-            "维护隔离启动脚本时同步核对代理保活配置（如 Next dev 反代后端漏设 `DOKI_RUN_ALL_NEXT_DEV=1` 易引发 keep-alive 竞态 500）；"
+            "维护隔离启动脚本时同步核对代理保活配置与 keep-alive 竞态；"
             "全程严禁改动业务源码或单元/集成/E2E 测试代码，仅允许修改 `.mtw/verify/**`；"
             "若实测发现真实业务回归，严禁弱化 verify skill，须通过 `intake_handoff.py` 交 Issuebot 提 `bug` 单；"
             "逐项 `git add --` `.mtw/verify/**` 后运行 `dev_checks.py`（自动执行 `verify_skill.py validate --strict`）并送 Review → Verify 合并。\n"
@@ -323,7 +324,7 @@ def qa_catalog_identity(scope: dict) -> str:
 
 _WEB_DEPLOY = (
     "开始、发布新 Bug 或追加证据前、结束前核实 origin 和 git ls-remote --exit-code origin refs/heads/__BRANCH__，"
-    "无缓存核对 /api/deploy-info 分支和唯一版本，再核远端。变更重新复现和取证。发布中落后写回读 mtw_native_wait=deploy 报 TICKET:awaiting_deploy，其他不明报 human。"
+    "核对项目验证指南指定的部署版本与分支，再核远端。变更重新复现和取证。发布中落后写回读 mtw_native_wait=deploy 报 TICKET:awaiting_deploy，其他不明报 human。"
 )
 
 
@@ -332,7 +333,7 @@ def cli_qa_instructions(content: str, scope: dict) -> str:
     if (scope or {}).get("qa_surface") != "cli":
         return content
     updated = content.replace(
-        "网页优先使用 `ego-browser`，仅实际需要打开网页时才运行 `ego-browser skill`（纯代码、单测、静态审查或 doki_qa.mjs 阶段禁止调用）。",
+        "网页优先使用 `ego-browser`，仅实际需要打开网页时才运行 `ego-browser skill`（纯代码、单测、静态审查或受管脚本阶段禁止调用）。",
         "纯 CLI/技能仓形态无需启动浏览器，全程通过命令行与树外隔离沙盒实测取证。",
     ).replace(
         "网页优先使用 `ego-browser`，先跑 `ego-browser skill`。",
@@ -782,6 +783,7 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web", doki=Fals
         command = ('python "__SCRIPTS__/worker_context.py" --workspace __WORKSPACE__ --project __PROJECT__ '
                    f'--scope __NATIVE_SCOPE__ --role {role} --agent 本人UUID --issue ISSUE_UUID')
         if role == "qa" and doki:
+            parts.append("仅本套 Dispatch 唯一指定 story 且有剧本、起点和目标节点才走同一剧情分支。")
             command += ' --doki-repo "__QA_REPO__"'
             parts[0] = parts[0].replace(
                 _WEB_DEPLOY, "用下方 testbot_deploy.py 核实版本。发布中落后交接 awaiting_deploy，临时故障先复查。")
@@ -792,7 +794,7 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web", doki=Fals
     if role in ("dev", "review", "qa"):
         parts[0] = parts[0].replace(
             "网页优先使用 `ego-browser`，先运行 `ego-browser skill`。",
-            "网页优先使用 `ego-browser`，仅实际需要打开网页时才运行 `ego-browser skill`（纯代码、单测、静态审查或 doki_qa.mjs 阶段禁止调用）。",
+            "网页优先使用 `ego-browser`，仅实际需要打开网页时才运行 `ego-browser skill`（纯代码、单测、静态审查或受管脚本阶段禁止调用）。",
         )
         if role in ("dev", "review"):
             if role == "dev":
@@ -820,10 +822,11 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web", doki=Fals
                 "禁止仅为了签新票而报 human，也禁止凭旧版本截图直接判通过或提未复证缺陷（续测耗尽优先交 RSI 复查，无可用 RSI 时超重试上限仍自动转人工）。"
                 "承接续测新票时先读上轮评论记录的待复证目标与步骤，直奔疑似异常在最新部署 SHA 复证，再按剩余预算补齐关键未测项。"
                 "报 retry 时在【QA 续测】写明具体卡点、脱敏证据、需要谁做什么及可复验条件。按实测附 --qa-retry-reason "
-                "save_read（存档读取失败）、story_load（剧本加载失败）、version_drift（版本漂移）或 service_timeout（请求超时），不匹配则省略。"
-                "仅 save-resume 的 slot-selection、save-recover、save-language、soul-host 遇 save_read，或中文基准稿 npc-relations、npc-inventory 遇 story_load，"
-                "且确认历次未进入游戏、未写入、无需原账号或进度，先关闭浏览器再附 --qa-restart-safe。无法确认则省略。"
-                "测试站部署接口短暂 502/503/超时先稍候复试一次，发布滚动期间按 awaiting_deploy 处理而非报 human。"
+                + ("save_read（存档读取失败）、story_load（剧本加载失败）、" if doki else "")
+                + "version_drift（版本漂移）或 service_timeout（请求超时），不匹配则省略。"
+                + ("仅 save-resume 的 slot-selection、save-recover、save-language、soul-host 遇 save_read，或中文基准稿 npc-relations、npc-inventory 遇 story_load，"
+                   "且确认历次未进入游戏、未写入、无需原账号或进度，先关闭浏览器再附 --qa-restart-safe。无法确认则省略。" if doki else "")
+                + "测试站部署接口短暂 502/503/超时先稍候复试一次，发布滚动期间按 awaiting_deploy 处理而非报 human。"
             )
         if role in ("dev", "review"):
             submit_hint = (
@@ -861,9 +864,10 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web", doki=Fals
     if role == "verify":
         from baseline_regression import POLICY as baseline_policy
         parts.append(baseline_policy)
-        parts.append(qa_paths.RETEST_MARKER)
+        if doki:
+            parts.append(qa_paths.RETEST_MARKER)
         parts.extend([contract.VERIFY_PY_MARKER, contract.CI_MARKER, contract.MERGE_SLOT_MARKER])
     if role == "qa":
-        parts.append(qa_paths.worker_policy())
-        parts.extend(contract.budget_line(mode) for mode in contract.QA_BUDGETS)
+        parts.append(qa_paths.worker_policy(doki=doki))
+        parts.extend(contract.budget_line(mode) for mode in contract.QA_BUDGETS if doki or mode != "story")
     return "\n".join(parts) + "\n"

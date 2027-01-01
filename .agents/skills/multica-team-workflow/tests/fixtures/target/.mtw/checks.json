@@ -1,0 +1,54 @@
+{
+  "executor": "host",
+  "platform": "windows",
+  "other_platforms": "full-approved",
+  "commands": [
+    ["npm.cmd", "--prefix", "packages/doki-cli", "test"],
+    ["npm.cmd", "--prefix", "packages/dokiworlds-app-sdk", "test"],
+    ["npm.cmd", "--prefix", "packages/dokiworlds-ext-sdk", "test"],
+    ["uv", "run", "--python", "3.12", "--with", "PyYAML==6.0.3", "python", "-m", "unittest", "discover", "-s", ".yunxing/tests", "-p", "test_validate_skills.py", "-v"],
+    ["uv", "run", "--python", "3.12", "--with", "PyYAML==6.0.3", "python", ".yunxing/scripts/validate_skills.py"],
+    ["uv", "run", "--python", "3.12", "python", ".yunxing/scripts/generate_turn_contract_schemas.py", "--check"]
+  ],
+  "scoped_commands": [
+    {
+      "paths": ["frontend/", "packages/", ".yunxing/", "deploy/"],
+      "commands": [
+        ["npm.cmd", "--prefix", "frontend", "ci"],
+        ["npm.cmd", "--prefix", "frontend", "run", "typecheck"],
+        ["npm.cmd", "--prefix", "frontend", "run", "build"]
+      ],
+      "lane": "frontend"
+    },
+    {
+      "paths": ["backend/", "deploy/", ".yunxing/", "packages/", "frontend/src/lib/pack-ui-compiler-core.ts", "frontend/public/assets/design-idles/"],
+      "commands": [
+        ["uv", "sync", "--project", "backend", "--python", "3.12", "--locked"],
+        ["powershell", "-NoProfile", "-Command", "Set-Location backend; uv run --python 3.12 --locked python scripts/check_release_safety.py; exit $LASTEXITCODE"]
+      ],
+      "lane": "backend"
+    }
+  ],
+  "format": "mtw-checks-v1",
+  "parallel": ["frontend", "backend"],
+  "cache": {
+    "frontend": "frontend/node_modules",
+    "backend": "backend/.venv",
+    "manifests": ["frontend/package-lock.json", "frontend/package.json", "packages/dokiworlds-ext-sdk/package.json"]
+  },
+  "focus": {
+    "backend": {
+      "root": "backend",
+      "tests": "tests/",
+      "sources": ["app/", "scripts/", "skills/"],
+      "argv": ["uv", "run", "--locked", "--python", "3.12", "python", "-m", "pytest", "-q", "--tb=short", "--"]
+    },
+    "frontend": {
+      "root": "frontend",
+      "tests": "tests/unit/",
+      "sources": ["src/", "messages/"],
+      "argv": ["npm.cmd", "test", "--"]
+    },
+    "packages": ["packages/doki-cli/src/", "packages/doki-cli/tests/"]
+  }
+}

@@ -102,14 +102,14 @@ class QaBugSource(unittest.TestCase):
         qa = instructions.template("multica-qabot-runner")
         self.assertIn("MTW_NATIVE_QA_READ_ONLY 1", qa.splitlines())
         self.assertIn("git ls-remote --exit-code origin refs/heads/__BRANCH__", qa)
-        self.assertIn("/api/deploy-info", qa)
+        self.assertIn("核对项目验证指南指定的部署版本", qa)
         self.assertIn("重新复现和取证", qa)
         self.assertIn("所有仓库之外", qa)
         self.assertIn("发布新 Bug 或追加证据前", qa)
         self.assertNotIn("fetch 目标分支后检出", qa)
         for required in (".mtw/features/index.json", ".mtw/features/__NATIVE_SCOPE__.json",
                          ".mtw/features/__NATIVE_SCOPE__/", "读取失败或校验不通过时不得回退", "git show <测试SHA>", "gh api",
-                         "MTW_NATIVE_QA_FEATURE_DIRS 1", "gameplay/part-dialogue", "跨目录全局唯一",
+                         "MTW_NATIVE_QA_FEATURE_DIRS 1", "accounts/part-login", "跨目录全局唯一",
                          ":(exclude).mtw/features/**", "优先验证", "继续常规关键路径探索"):
             self.assertIn(required, qa)
 

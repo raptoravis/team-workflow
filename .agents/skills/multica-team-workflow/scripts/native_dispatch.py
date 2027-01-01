@@ -1979,15 +1979,20 @@ class NativeDispatcher:
         # Only the actual scenario, not e.g. a feature title or historical comments.
         focus = (item.get("description") or "").partition("**实测路径**：")[2].partition("## 通过条件")[0]
         req = qa_paths.requirements(fid, path, focus, (self.repository, self.branch) == qa_paths.DOKI)
-        missing = [r for r in req if r in qa_paths.UNAVAILABLE]
-        missing += qa_paths.execution_gap(fid, path, req, any(
-            qa_paths.runner_supported(w, qa_paths.isolated_case(fid, path, req))
-            for w in self._pool_status.get("qa", [])))
+        missing = []
         if (self.repository, self.branch) == qa_paths.DOKI:
+            if path:
+                qa_paths.validate_paths({"paths": [dict(path, focus="-", expected="-")]})
+            missing = [r for r in req if r in qa_paths.UNAVAILABLE]
+            missing += qa_paths.execution_gap(fid, path, req, any(
+                qa_paths.runner_supported(w, qa_paths.isolated_case(fid, path, req))
+                for w in self._pool_status.get("qa", [])))
             sup = qa_paths.supplemental_case(fid, path, req)
             missing += qa_paths.supplemental_gap(fid, path, req, any(
                 qa_paths.supplemental_supported(w, sup)
                 for w in self._pool_status.get("qa", [])))
+        elif req and not any(qa_paths.supports(w, path) for w in self._pool_status.get("qa", [])):
+            missing = req
         if not missing or self._isolated_case(item):
             return False
         key = fid + "/" + (path["id"] if path else "legacy")
@@ -7034,6 +7039,7 @@ class NativeDispatcher:
             data = self._gh_read_file_at_sha(sha, index_path)
         if catalog_read_identity(self.config, index_path, data, allow_scope_migration=True) is None:
             raise ValueError("Invalid feature catalog identity")
+        self._qa_profile_rules = qa_paths.profile_rules(data, lambda name: self._gh_read_file_at_sha(sha, name))
         self._exploration_policy = exploration_policy.policy_from_catalog(data)
         catalog_scope = data["scope"]
         if data["format"] == "mtw-features-v1":
@@ -7398,7 +7404,7 @@ class NativeDispatcher:
                 if not fid or fid in uncertain:
                     continue
                 try:
-                    paths = qa_paths.paths_for(feat, doki)
+                    paths = qa_paths.paths_for(feat, doki, getattr(self, "_qa_profile_rules", None))
                 except ValueError:
                     self._block(self.control_id, "invalid_qa_paths:" + fid)
                     continue
@@ -7419,7 +7425,7 @@ class NativeDispatcher:
                         gaps[f"{fid}/{path['id']}"] = ["isolated_qa:" + sup]
                         continue
                     isolated = requested if capable else None
-                    if not isolated and path and (missing := [r for r in path["requires"] if r in qa_paths.UNAVAILABLE]):
+                    if doki and not isolated and path and (missing := [r for r in path["requires"] if r in qa_paths.UNAVAILABLE]):
                         gaps[f"{fid}/{path['id']}"] = missing
                         continue
                     if key in occupied:
@@ -7455,8 +7461,9 @@ class NativeDispatcher:
         prio_desc = {"P0": "核心重要模块", "P1": "重要业务模块", "P2": "次要边缘模块"}.get(prio, "重要业务模块")
         reg = feat.get("regression")
         reg_line = f"- **回归用例 ID**：`{reg['id']}`（优先级 {reg['priority']}）\n" if isinstance(reg, dict) else ""
-        fixed_case = qa_paths.isolated_case(fid, target.get("path"),
-                                           (target.get("path") or {}).get("requires", []))
+        fixed_case = None
+        if (self.repository, self.branch) == qa_paths.DOKI:
+            fixed_case = qa_paths.isolated_case(fid, target.get("path"), (target.get("path") or {}).get("requires", []))
         is_backend_path = fixed_case in {"chapter-travel", "legacy-sqlite-migration", "guest-action-save"}
         is_cli_surface = self.config.get("qa_surface") == "cli" or is_backend_path
         default_expected = (
