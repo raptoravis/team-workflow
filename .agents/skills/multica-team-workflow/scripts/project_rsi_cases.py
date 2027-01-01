@@ -237,13 +237,25 @@ def packet(state, item, api, *, observed_tokens=None):
                 usage=result["usage"], repository=state["repository"], branch=state["branch"])
 
 
-def snapshot(source, target=None):
+def _snapshot_excluded(rel):
+    # The synthetic target is part of the contract tests. Never copy a real
+    # project's .mtw directory or hidden files inside the fixture.
+    parts = rel.parts
+    if parts[:4] == ("tests", "fixtures", "target", ".mtw"):
+        parts = parts[4:]
+        if rel.suffix not in {".json", ".txt"}:
+            return True
+    return any(x.startswith(".") or x == "__pycache__" for x in parts)
+
+
+def snapshot(source, target=None, *, tests_only=False):
     """Pin workflow code and runtime images, excluding caches and local credentials."""
     require(source.is_dir() and source.resolve() == source, "MTW 源码路径无效")
     manifest = {}
-    for path in sorted(source.rglob("*")):
+    folder = source / "tests" if tests_only else source
+    for path in sorted(folder.rglob("*")):
         rel = path.relative_to(source)
-        if any(x.startswith(".") or x in {"__pycache__", "node_modules"} for x in rel.parts):
+        if "node_modules" in rel.parts or _snapshot_excluded(rel):
             continue
         require(not path.is_symlink() and path.resolve() == path, "源码重定向")
         runtime_image = rel.parent == Path("avatars") and path.suffix == ".png"
@@ -1326,9 +1338,9 @@ def patch_hashes(changed):
 
 
 def _unchanged_tests(folder, manifest):
-    expected = {name[6:]: value for name, value in manifest.items() if name.startswith("tests/")}
+    expected = {name: value for name, value in manifest.items() if name.startswith("tests/")}
     tests = folder / "tests"
-    return snapshot(tests) == expected if tests.is_dir() else not expected
+    return snapshot(folder, tests_only=True) == expected if tests.is_dir() else not expected
 
 
 def validate_patch(root, case):
@@ -1348,7 +1360,7 @@ def validate_patch(root, case):
             require(rel in EDITABLE, "修复超出允许的流水线文件")
             changed[rel] = body
     for path in candidate.rglob("*"):
-        if any(p.startswith(".") or p == "__pycache__" for p in path.relative_to(candidate).parts):
+        if _snapshot_excluded(path.relative_to(candidate)):
             continue
         require(not path.is_symlink() and path.resolve() == path, "候选重定向")
         if path.is_file() and path.relative_to(candidate).as_posix() not in case["base"]:

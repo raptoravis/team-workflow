@@ -269,6 +269,43 @@ class CaseContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "超出允许"):
             cases.validate_patch(root, dict(base=manifest))
 
+    def test_verification_includes_only_the_target_fixture_and_pins_its_contents(self):
+        source, root = self.root / "source", self.root / "case"
+        fixture = "tests/fixtures/target/.mtw/qa/"
+        server = fixture + "server.json"
+        script = fixture + "scripts/journey.ts.txt"
+        files = {"scripts/native_dispatch.py": "x=1", "tests/contracts.py": "pass",
+                 server: '{"port": 8000}', script: "test fixture"}
+        private = [".mtw/qa/server.json", "tests/.mtw/credentials.json",
+                   fixture + ".local.json", fixture + ".private/keys.txt", fixture + "local.py"]
+        for name in [*files, *private]:
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(files.get(name, "private"), encoding="utf8")
+        candidate = root / "candidate"
+        base = cases.snapshot(source, candidate)
+        self.assertEqual(set(base), set(files))
+        (candidate / "scripts/native_dispatch.py").write_text("x=2", encoding="utf8")
+        (candidate / "tests/test_rsi_fixture.py").write_text("pass", encoding="utf8")
+        with patch.object(cases.subprocess, "run") as execute:
+            execute.return_value.returncode = 0
+            cases.validate_patch(root, dict(base=base))
+            verified = root / "verification/multica-team-workflow"
+            for name in (server, script):
+                self.assertEqual((verified / name).read_text(encoding="utf8"), files[name])
+            (candidate / server).write_text("{}", encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "超出允许"):
+                cases.validate_patch(root, dict(base=base))
+            (candidate / server).write_text(files[server], encoding="utf8")
+
+            def remove_fixture(*args, **kwargs):
+                (verified / script).unlink()
+                return execute.return_value
+
+            execute.side_effect = remove_fixture
+            with self.assertRaisesRegex(ValueError, "验证期间回归测试"):
+                cases.validate_patch(root, dict(base=base))
+
     def test_fixed_verifier_rejects_weakening_or_missing_regression_and_failed_contracts(self):
         source = self.root / "source"
         (source/"scripts").mkdir(parents=True)
