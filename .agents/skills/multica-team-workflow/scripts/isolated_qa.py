@@ -2579,6 +2579,19 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
         return _execute_plan(repo, cases, expected_sha, before, python, modules, plan)
 
 
+def _paired_run_parent():
+    # Webpack's relative request for the Next dev client becomes "./D:/..."
+    # when the dependency junction points to a different Windows drive.
+    import doki_local_server
+
+    temporary = Path(tempfile.gettempdir()).resolve()
+    if os.name == "nt":
+        root = doki_local_server.server_root()
+        if temporary.drive.lower() != root.drive.lower():
+            return root
+    return temporary
+
+
 def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
     fixtures = plan["fixtures"] if plan else None
     needs_python = cases not in ([LOCKED_APP_CLI], [SUPPLIES_LOCALIZATION])
@@ -2600,6 +2613,8 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
         [H5_PHONE_LOBBY], [SUPPLIES_LOCALIZATION], [DEV_QA_PAIRED_GRANTS],
     )
     run_base = Path(tempfile.gettempdir()).resolve() if short_windows_run else base
+    if short_windows_run and cases == [DEV_QA_PAIRED_GRANTS]:
+        run_base = _paired_run_parent()
     with temporary_run_root(run_base, long_paths=short_windows_run) as root:
         env = clean_env(root)
         src = root / "src"
@@ -3027,6 +3042,8 @@ def run_paired_grants_browser(src, python, env, sha, *, package_preview=False):
     root = src.parent
     layout = qa_project.layout(src)
     frontend = src / layout["frontend"]
+    if frontend.drive.lower() != (frontend / "node_modules").resolve(strict=True).drive.lower():
+        raise FrontendCheckError("Next dependencies on another drive", {"phase": "paired-h5-cross-drive"})
     # Keep only the browser executable cache from the default profile. Chromium
     # creates disposable contexts and never imports that profile's browser state.
     if os.name != "nt" and "PLAYWRIGHT_BROWSERS_PATH" not in env:
@@ -4108,7 +4125,7 @@ def run_h5_package_preview(repo, cases, sha):
     before = result["version"]
     row = result["cases"][H5_PACKAGE_VALIDATION]
     row["passed"] = result["passed"] = False
-    with temporary_run_root(Path(tempfile.gettempdir()).resolve(), long_paths=True) as root:
+    with temporary_run_root(_paired_run_parent(), long_paths=True) as root:
         src = root / "src"
         env = clean_env(root)
         extract(repo, src, sha, True, setup=True)

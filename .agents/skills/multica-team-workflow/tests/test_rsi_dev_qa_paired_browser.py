@@ -1,6 +1,6 @@
 from contextlib import nullcontext, redirect_stdout
 from io import StringIO
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sys
 import tempfile
 import unittest
@@ -14,6 +14,19 @@ from test_qa_paths import catalog, dispatch, path
 
 
 class PairedBrowserTests(unittest.TestCase):
+    def test_cross_drive_next_client_uses_managed_staging_and_preserves_short_same_drive_temp(self):
+        server = PureWindowsPath("D:/dev/worktrees/project/.mtw-local-server")
+        other = PureWindowsPath("C:/Users/qa/AppData/Local/Temp")
+        short = PureWindowsPath("d:/Temp")
+        with (mock.patch.object(runner, "os", name="windows") as platform,
+              mock.patch.object(runner, "Path") as path,
+              mock.patch("doki_local_server.server_root", return_value=server)):
+            platform.name = "nt"
+            path.return_value.resolve.return_value = other
+            self.assertEqual(runner._paired_run_parent(), server)
+            path.return_value.resolve.return_value = short
+            self.assertEqual(runner._paired_run_parent(), short)
+
     def test_previous_backend_only_worker_cannot_claim_the_browser_path(self):
         target = dict(path("paired-session-and-h5-grants"), profile="creator")
         feature = "dev-qa-synthetic-identities"
