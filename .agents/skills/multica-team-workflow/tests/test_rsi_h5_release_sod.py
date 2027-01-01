@@ -137,21 +137,44 @@ class H5ReleaseSodIsolation(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     isolated_qa._validate_h5_release_sod_proof(proof_path)
 
-    def test_run_backend_invokes_isolated_guard_and_validates_exact_31_cases(self):
+    def test_whole_file_includes_new_nodes_and_rejects_missing_duplicate_or_changed_evidence(self):
+        for fault in (None, 'missing', 'duplicate', 'changed_collection', 'skipped', 'failed_collection'):
+            with self.subTest(fault=fault):
+                self._whole_file(fault)
+
+    def _whole_file(self, fault):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = root / "src"
             backend = src / "backend"
             (backend / "tests").mkdir(parents=True)
             captured = {}
+            names = [*isolated_qa.H5_RELEASE_SOD_CASES,
+                     'test_distribution_slot_and_catalog_conflict_isolation[]',
+                     'test_distribution_slot_and_catalog_conflict_isolation[hosted:]',
+                     'test_distribution_slot_and_catalog_conflict_isolation[h5:]',
+                     'test_file_inbox_progress_is_chosen_at_review', 'test_future_regression']
+            nodes = ['tests/' + ('test_mtw_h5_release_sod.py' if name.startswith('test_mtw')
+                                 else 'test_h5_release.py') + '::' + name for name in names]
 
             def fake_run(args, cwd, env, timeout=240):
                 captured["args"] = [str(a) for a in args]
                 captured["cwd"] = Path(cwd)
                 captured["env"] = dict(env)
+                collecting = '--collect-only' in captured['args']
+                selected = nodes[:-1] if fault == 'changed_collection' and not collecting else nodes
+                Path(env['MTW_QA_COLLECTION']).write_text(json.dumps(selected), encoding='utf8')
+                if collecting:
+                    return CompletedProcess(args, 1 if fault == 'failed_collection' else 0, b'', None)
                 report_idx = captured["args"].index("--junitxml") + 1
+                executed = names[:-1] if fault == 'missing' else names + names[-1:] if fault == 'duplicate' else names
+                report = _junit_xml(executed)
+                if fault == 'skipped':
+                    tree = ElementTree.fromstring(report)
+                    ElementTree.SubElement(tree[-1], 'skipped')
+                    report = ElementTree.tostring(tree, encoding='unicode')
                 Path(captured["args"][report_idx]).write_text(
-                    _junit_xml(isolated_qa.H5_RELEASE_SOD_CASES),
+                    report,
                     encoding="utf8",
                 )
                 Path(env["MTW_H5_RELEASE_SOD_PROOF"]).write_text(
@@ -161,6 +184,10 @@ class H5ReleaseSodIsolation(unittest.TestCase):
                 return CompletedProcess(captured["args"], 0, b"31 passed\n", None)
 
             with patch.object(isolated_qa, "run", side_effect=fake_run):
+                if fault:
+                    with self.assertRaises((ValueError, isolated_qa.BackendCheckError)):
+                        isolated_qa.run_backend(isolated_qa.H5_RELEASE_SOD, backend, Path('python'), {})
+                    return
                 details = isolated_qa.run_backend(isolated_qa.H5_RELEASE_SOD, backend, Path("python"), {})
 
             self.assertTrue((backend / "tests/test_mtw_h5_release_sod.py").is_file())
@@ -168,12 +195,14 @@ class H5ReleaseSodIsolation(unittest.TestCase):
             self.assertIn(isolated_qa.ISOLATED_STDLIB_PLUGIN, captured["args"])
             self.assertEqual(captured["env"]["PYTEST_DISABLE_PLUGIN_AUTOLOAD"], "1")
             self.assertEqual(captured["env"]["DATABASE_URL"], "sqlite:///:memory:")
-            self.assertIn("tests/test_h5_release.py::test_return_resubmit_withdraw_replay", captured["args"])
-            self.assertIn("tests/test_h5_release.py::test_qa_review_competing_decisions", captured["args"])
+            self.assertIn("tests/test_h5_release.py", captured["args"])
+            self.assertIn('--h5-inbox-child', captured['args'])
             self.assertIn("tests/test_mtw_h5_release_sod.py", captured["args"])
-            self.assertEqual(details["pytest"], 31)
+            self.assertEqual(details["pytest"], len(names))
+            self.assertEqual(details['collected'], details['executed'])
+            self.assertIn('test_future_regression', details['cases'])
             self.assertEqual(details["network"], "denied")
-            self.assertEqual(details["subprocess"], "denied")
+            self.assertEqual(details["subprocess"], "single_guarded_inbox_python")
             self.assertEqual(details["sqlite"], "sandbox_only")
             self.assertIn("sod_and_non_browser_execute", details["sod_proof"])
 
@@ -255,7 +284,8 @@ class H5ReleaseSodIsolation(unittest.TestCase):
         claim = {"role": "qa", "qa_paths": 1, "supplemental_case": isolated_qa.H5_RELEASE_SOD}
         guide = instructions.doki_qa_guide(item, claim, "scope-1", Path("/repo"), Path("/scripts"))
         self.assertIn("--case h5-release-sod --expected-sha DEPLOYED_SHA", guide)
-        self.assertIn("pytest=31", guide)
+        self.assertIn("collected=executed=pytest", guide)
+        self.assertIn("coverage=whole_file", guide)
         self.assertIn("h5-release.test.tsx", guide)
         self.assertEqual(
             instructions.doki_qa_guide(item, {**claim, "supplemental_case": "other"}, "scope-1", Path("/repo"), Path("/scripts")),
