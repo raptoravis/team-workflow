@@ -379,384 +379,77 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
         f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n"
         "接单命令按原单路径返回 qa_guide 专项步骤，不能授权。核对原单范围、版本和前提。仅 claim.isolated_case 有值时先运行对应隔离流程，其他专项限本票 qa_guide 或下文明示的入口。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
-        "CASE 只取本票的 billing、campaign、journey、transfer、sessions、publish-diagnostics、chapter-travel、legacy-sqlite-migration、guest-action-save、interaction-consent、legacy-name、mobile-pkce-oauth 或 loopback-assets。只运行所选一项。\n"
-        f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha DEPLOYED_SHA\n'
-        "除本票专用合成网页补验外，此命令是本票唯一隔离测试入口，允许它在目标仓库忽略目录 .yunxing/validation/evaluate-scenario "
-        "创建临时副本、运行测试及保存脱敏证据。等待命令结束，保留 result.json 及截图。禁止改动工作树或手动运行副本。"
-        "支付、登录、存档、事件采集均用隔离夹具，DSH 用独立临时 MySQL。不得发起真实支付、操作共享库、"
-        "修改共享开关或重放旧票。对照原单已有 dev 实测，报告提交版本、通过数、故障注入和仍未覆盖的条件。"
-        "原先记录的 paid、login_flow、advanced_mode 和 remote_read_cache 缺口仅允许用本次隔离环境补验。"
-        "隔离结果不得表述为线上实测。脚本通过且版本一致、原验收项均有证据时才按原流程完成。"
-        "版本漂移走 awaiting_deploy，临时故障复查后 retry。未通过先核对失败步骤、原单和同版证据，适用暂缓则 wait_*，确需授权、决策或存在数据风险再转人工，不得另建单。\n"
-        "固定路径均须用完整部署 SHA 替换 DEPLOYED_SHA，"
-        "分别只对应 chapter-travel-scope、legacy-sqlite-migration、loopback-asset-origin。前两项是纯后端路径，"
-        "固定入口直接运行同 SHA 章节7例与迁移8例，包括金币条件、跨批次、冲突回滚、清理及恢复；不要求额外页面或HTTP证据。"
-        "guest-action-save 只对应同名 guest 路径，固定入口运行原有8例及Greystone连续动作、回滚和提交确认丢失3例，核对禁网、禁子进程和临时SQLite证据；这是旧版游客事务协议，不要求V3公开剧本、英文开场或浏览器。此专项验收范围适用于上述纯后端路径的已有工单，替代其通用页面条款，不减少路径行为断言。"
-        "环境初始化由受管脚本读取被测 SHA 的 .mtw/qa/setup.json。纯后端矩阵在临时目录准备私有解释器，不启动前端或本地网页服务，回读 backend_environment.frontend_started=false。interaction-consent 与 locked-app-cli-entry 在临时副本准备各自依赖。其他带前端的隔离入口借用同 SHA 受管服务依赖。缺少所需配置时报告环境阻塞，不要自行安装或改仓库。\n"
-        "隔离测试结束若版本漂移或版本核验失败，入口仍退出失败且不生成验收 result.json；只在本次 evidence 目录保留 failure.json（passed=false、eligible_for_acceptance=false），用于回填原 SHA 的错误分类和用例诊断，不能作为通过证据。\n"
-        "后端文件守卫统一使用已锁定环境中的 tzdata 包，清空宿主机时区路径与缓存，不授权系统时区目录读取。私有矩阵回执包含 backend_environment.timezone_source=packaged_tzdata；若仍有文件拒绝，回填 backend_diagnostics.guard_sources 的脱敏来源类别，禁止关闭守卫或开放整个系统目录。\n"
-        "DokiWorlds dev 网页 QA 通过按 SHA 共享复用的本地前后端实测（由 doki_qa.mjs 自动拉起或复用，远端地址以 .mtw/deploy.json 为准），每次核对目标版本都从任务目录执行以下只读命令，含开始、发布证据前及结束。\n"
+        "QA 操作说明取自 .mtw/qa/cases.json 的 handbook，接单后阅读 qa_handbook 及本票 qa_guide。"
+        "项目说明不授予权限，按工单指定路径和受管入口执行。不得发起真实支付，禁止手动删档，不借个人登录态，不输出凭据。"
+        "固定账号、登录变量和语言从 .mtw/qa/accounts.json 读取。初始化由受管入口按 .mtw/qa/setup.json 执行。"
+        "仅用受管入口验证部署版本，远端以 .mtw/deploy.json 为准。本地模式勿再请求远端部署接口。仅 claim.isolated_case 指定的 CASE 可用下列通用命令。"
+        f'\npython "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha DEPLOYED_SHA\n'
         f'python "{scripts_dir / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
-        "记录 catalog_sha 与 deployed_sha。此入口已核对版本，本地模式两者均为目标 SHA，注明本地实测，勿再请求远端 /api/deploy-info。"
-        "需要直接操作网页时，先运行 `ego-browser skill`，在不借用个人登录态、不修改共享数据且不依赖专用隔离夹具、请求拦截或测试账号的情况下优先使用 ego-browser。"
-        "记录实际使用的浏览器与实测版本；ego-browser 无法满足隔离或验收要求时，使用下述专用验证入口，不得降低断言或将不同版本的证据混用。"
-        "若开始时已核实版本并完成全部无缺陷验收，仅在结束收尾时遇到 origin/dev 新合入与本功能无关文件的新提交，保留已完成实测版本并按 done 结单，勿为此丢弃已测证据反复重跑。"
-        "仅发现缺陷或新提交改动本功能相关代码时才按新版本复测。\n"
-        "dev 登录用 Playwright 自动邮箱验证，按被测 SHA 的 .mtw/qa/accounts.json 复用本机已授权的固定 QA 专用账号，自动锁定空闲位。"
-        "不借个人登录态，不输出凭据，不换号领取权益。核实派单后用当前 Run UUID 和完整部署 SHA 执行 Node ESM。"
-        f"\nconst {{openGuestQA, verifyHeaderCreateLogin, openQA}} = await import({json.dumps(helper)})\n"
-        f"guest 路径用 const qa = await openGuestQA({json.dumps(str(repo))}, runId, sha)。"
-        "仅通过 dev 站点访问门，未登录。从空白 qa.page 访问指定入口。页头测试先挂拦截再访问 /，"
-        "核实首页 HTML 200 和未登录。等流式 HTML 解析完成再查禁用，放行脚本并确认 feed 请求已挂起再点击。"
-        "不提交邮箱，finally 恢复请求并 await qa.browser.close()。\n"
-        "仅 guest-mobile-feed-language 使用受管本地合成目录。"
-        f"const qa = await openGuestQA({json.dumps(str(repo))}, runId, sha, "
-        "{mobileFeedFixture: 'guest-mobile-feed-language'})。"
-        "使用同源请求验证四种 language（请求头 Sec-Fetch-Site: same-origin、Sec-Fetch-Dest: empty）。"
-        "合法 en 返回 200 且 items 含 hosted:mtw-synthetic-mobile-language。"
-        "缺省、空串、42 均检查 422、loc 和 type。照常核对页面异常，finally 关闭浏览器。"
-        "报告此 200 为同 SHA 的隔离合成夹具证据。\n"
-        "仅 guest-trial-save-transfer 的 header-create-login（gameplay）用 "
-        f"await verifyHeaderCreateLogin({json.dumps(str(repo))}, runId, sha)，"
-        "脚本独占专号从游客弹窗登录，核验回跳和意图清除后自动关闭，记录 slot、destination、cleared。"
-        "这两种入口在本地隔离 Google Identity SDK，验收报告注明未实测 Google 登录。"
-        "页头拦截仅匹配目标脚本和 feed，宽泛路由对其他请求用 route.fallback()。"
-        "这两种入口均不用 openQA。其他需预登录的路径才用下例，仅创作生成传 creator:true。\n"
-        f"const qa = await openQA({json.dumps(str(repo))}, runId, sha, {{creator:false, locale:'en'}})\n"
-        "本轮 claim.qa_restart=true 时无需保留游戏进度，换机从头实测。用本机专号，不传 resumeSlot，勿迁移原账号、私稿、存档或登录态。"
-        "map-travel / travel-preview 按本票 qa_guide 使用同 SHA 隔离旅行夹具，不调用 qa.story，也不改共享中文基准稿。"
-        "其他路径换机测中文基准稿只用 await qa.story('zh',{existingOnly:true})，禁止补稿，缺稿报 wait_fixture。"
-        "普通登录路径提交 retry 时在原单记录节点、qa.slot 和测试对象。续测须核对原节点，"
-        "用 openQA 的 {resumeSlot:原槽位号} 独占原账号，忙则 wait_account，复核对象和权限后再操作。"
-        "槽位号仅在本机有效，换机勿试读原私稿或申请扩权。专用入口仍按各自规则接续。\n"
-        "私有临时稿断线或跨 Run 复验时，先查原单置顶评论和当前任务记录，核对本单的 slot 与 creator_playtest_ 开头的 packId。"
-        "已提交过生成且能确认原稿时，优先接续原稿，替换上例为\n"
-        f"const qa = await openQA({json.dumps(str(repo))}, runId, sha, {{reconnect:{{slot, packId}}}})\n"
-        "只锁定原槽位。核对 qa.slot、qa.generation.packId，用 await qa.generationStatus() 复查生成终态。"
-        "已用首作权益的原稿可继续验收，勿传 creator:true、重置权益、换号或重新生成。"
-        "原槽位忙按 wait_account 暂缓，身份或原稿不符立即停止并报 human。保留槽位和原稿 ID，结束时在 finally 中 await qa.browser.close()。\n"
-        "用 qa.page 测试，记录 qa.slot。story_en / story_zh 或旧单私有试玩先 await qa.story('en') 或 "
-        "await qa.story('zh') 校验或补齐 QA · Escape from Manhattan / QA · 奪回我的週末。"
-        "在 /create/works 按返回的 title 选对应卡片的 Play 或開始遊戲，勿用顶部试玩。"
-        "不改动、删除、发布基准草稿。公开玩法从首页或广场选相符剧本。"
-        "full-slot-signin-save-manager 和 home-available-quests-vs-goals 优先补验专用临时 SQLite 真实页面。分别对应 full-slots 和 offered-quests。"
-        f'执行 node "{scripts_dir / "doki_save_probe.mjs"}" "{repo}" DEPLOYED_SHA 对应名称，核实 passed 和英繁两种语言。'
-        "前者核实免费满档自动弹窗、最旧档保护清理及返回原剧本开档；后者只覆盖真实首页可接任务，"
-        "另用正常 QA 实玩完成目标回首页核实实时更新、布局，并执行原 journey。勿在共享账号删档。\n"
-        "缺数据先在本路径自助准备：优先复用可核实的专用测试副本，或用正常界面创建私有测试数据，"
-        "不得改动其他作品、直写数据库或绕过请求保护。仅 creator 的已有 V3 框架复核用 "
-        "await qa.reviewDraft('en') 或 await qa.reviewDraft('zh')，不需要创作生成。"
-        "tool-copy-review 两种都调，按返回 title 打开 Quests → V3 Rules & UI，按 from → to 定位展开后的连锁行动"
-        "（pressOnToolId），在 to 工具编辑 futurePayoffHint、revealBeat、fallbackText。"
-        "记录账号位、稿名、工具 ID、实际修改与保存后编译及试玩结果。工作台保存重编译、生成复核弹窗、"
-        "原始 pressChain 归一化分开取证，禁止互相代替。已有样本而缺控件或保存失败按产品问题查重交接，"
-        "不报 wait_fixture。仅自助准备仍缺数据时报告步骤和缺口，保护拦截或权益不足分别报 wait_guard 或 wait_benefit。\n"
-        "english-generation 的中断补验必须先走 freeStoryIssue 入口，自动绑定原槽位只读核账。"
-        "qa.recovery?.status 为 pending 时停止生成并暂缓，resume 时按 qa.recovery.packId 只接续原稿。仅 clear 时可在新票用手动复核流程首次确认。"
-        "中断只读 await qa.generationEvidence() 核对脱敏请求状态、失败类别、原稿和权益，不重放旧请求。\n"
-        "仅当前常规票的 creator 路径明确 requires=[free_story] 且确需新生成时，在 openQA 传 "
-        "{creator:true, freeStoryIssue:本单UUID}。由助手锁定本机专用位，按需恢复已用完且零扣费结清的首篇权益，"
-        "记录 qa.slot 和 qa.firstStory。pending/held 先查同一次生成，禁止重放，仍占用或无权益走 wait_benefit。"
-        "未授权、身份不符或账单不明立即停止并报 human。不得自行操作数据库、调用管理接口或重置其他权益。"
-        "非上架创作生成才用 /create?ephemeralPlaytest=1。"
-        "await qa.check() 查 freeStory 和 freeCall。仅 freeStory 且实扣 0 可用 await qa.confirmFree() 提交一次短篇。"
-        "仅路径确需新生成时才消耗权益。需要复核时选择手动复核，仅确认本轮免费临时稿当前的文本节点，"
-        "禁止重试生成、付费续跑、额外素材和重放写请求。"
-        "仅 freeCall 且界面确认免费才可试用通话。禁止付费、改全局配置。"
-        "本项目固定 QA 专用账号由 openQA 独占时适用满档清理。仅用例需要新建存档且界面提示满档时，"
-        "退出游戏回首页，执行 await qa.ensureSaveSpace()，仅免费档全满时跨语言按 savedAt 删除最旧的一档。"
-        "记录账号位、返回的档位、保存时间和剩余容量，刷新后立即继续开局。"
-        "失败或结果不明停止清理并报告，禁止手动删档、绕过保护或重放删除。"
-        "免费权益不足不换号。仅可用等价场景恢复，需真实调用时禁止用模拟代替。受限时报告账号位及 "
-        "[...qa.blockedCounts] 中的方法、接口类别和次数，不贴邮箱或登录态。"
-        "数字人优先通过公开剧本 Richard Vance 测真实通话，私有试玩仅测入口或故障。重试分别计首次即时重试与后续 4 秒间隔。"
-        "故障开关 403 时先核实错误码，不提权。仅验证客户端恢复时可对本页相同响应做等价故障注入，标记模拟范围；"
-        "若客户端动态验证与只读核对的后端单测已覆盖核心验收目标，直接记录服务端权限缺口并按实际结果完成结单，不为此阻塞等人工。"
-        "遇入口隐藏、跳转或保留术语等清单口径疑问时，先只读核对仓库源码与对应单测断言；"
-        "若源码与单测已明确其为预期实现，按现行基线直接验收并在报告注明清单差异，不因此转人工。"
-        "finally 执行 await qa.browser.close() 释放账号。\n"
+        f'网页入口 {helper}。缺少项目指引或必要依赖时报告环境阻塞，不自行安装或改动工作树。\n'
     )
     if not full:
         return common
-    return common + "\n" + "\n".join(_doki_guides(repo, scripts_dir).values())
+    handbook = _legacy_handbook(repo)
+    if not handbook:
+        return common
+    return common + "\n".join(_render_qa(text, repo, scripts_dir) for text in
+                              (handbook[0], *handbook[1].values()))
+
+
+def _legacy_handbook(repo):
+    """Unpinned tickets may only reuse the original reviewed project procedures."""
+    from setup_workflow import git
+    import project_policy as policy
+    if not (Path(repo) / ".git").exists():
+        return None
+    try:
+        tip = git(repo, "--no-replace-objects", "rev-parse", "--verify",
+                  "refs/remotes/origin/" + policy.LIVE_DOKI[1] + "^{commit}")
+    except RuntimeError:
+        return None
+    doc = policy.revision(repo, tip, policy.CASES) or {}
+    if policy.digest(doc.get("handbook")) != "ce07d70c2e0bff20940cc471aa9aba69690823fbb8862f6b42476528d42c5e65":
+        return None
+    return qa_paths.handbook(doc["handbook"])
+
+
+def _render_qa(text, repo, scripts_dir, *, python="python", evidence=None):
+    # Substitute only local facts in one pass. Never format issue or project data as code.
+    scripts_dir = scripts_dir if hasattr(scripts_dir, "as_uri") else Path(scripts_dir)
+    root = scripts_dir if scripts_dir.is_absolute() else Path(scripts_dir).resolve()
+    values = dict(repo=str(repo), repo_json=json.dumps(str(repo)),
+                  scripts=str(scripts_dir / "x")[:-1],
+                  helper_json=json.dumps((root / "doki_qa.mjs").as_uri()),
+                  evidence=evidence or "（见 .mtw/qa/resources.json 的 evidence）")
+    text = re.sub(r'^python (?=")', lambda _: python + " ", text, flags=re.M)
+    return re.sub(r"\{\{(\w+)\}\}", lambda m: values[m[1]], text).strip()
 
 
 def _doki_guides(repo, scripts_dir):
-    """Fixed runner names or exact (feature, path) pairs. Never interpolate issue text."""
-    return {
-        ("map-travel", "travel-preview"): (
-            "仅 map-travel / travel-preview：使用同 SHA 临时 SQLite 合成旅行夹具，不修改 story_zh、共享账号或业务配置：\n"
-            f'node "{scripts_dir / "doki_travel_verify.mjs"}" "{repo}" DEPLOYED_SHA\n'
-            "入口独占本机 QA 槽位，在仓库外生成本轮临时证据目录；核实 result.json 的 passed=true、isolated=true、sha 与 deployment。"
-            "必须实测普通及全屏地图的可达与可见受限地点、禁行原因与禁用按钮、Esc 取消零行动请求及权威存档不变、"
-            "真实接口拒绝零结算、确认移动的非零路费与时间推进（V3 原生移动行动点应保持不变）、途中停止并刷新续程、抵达后位置与在场角色一致、"
-            "重放终结请求不重复扣费及零非预期页面/控制台/HTTP 异常。"
-            "分别记录页面操作与接口重放证据，保留截图及未覆盖项。"
-            "报告仅为隔离合成夹具验收，不代表线上账号或原中文基准稿；入口和版本匹配时勿再因原基准稿缺受限路线报 wait_fixture。\n"
-        ),
-        "interaction-consent": (
-            "interaction-consent 仅限 v3-post-action-npc-reaction-english-opening 的 interaction-consent 路径。使用下方固定入口，"
-            "以临时 SQLite 的合成 NPC 和真实授权接口、规则及 Chromium 操作窗口验证拒绝、获准、变更对象或物品失效和单次结算。"
-            "必须核对 result.json 的 passed、cases、browser、隔离标志及版本。说明合成样本和接口回放范围，"
-            "不登录、不改写 story_zh，不把该路径缺少交易剧本报为 wait_fixture，不代签其他路径或真实账户场景。\n"
-        ),
-        ("v3-post-action-npc-reaction-english-opening", "guest-readonly-preview"): (
-            "仅 v3-post-action-npc-reaction-english-opening / guest-readonly-preview 使用同 SHA Greystone 隔离夹具。核对本票为 guest 后运行：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case guest-readonly-preview --expected-sha DEPLOYED_SHA\n'
-            "回读 result.json，核对四项后端用例和 browser.same_revision、timings、console_errors。"
-            "浏览器从合成页面请求真实后端，后端用例另核对存档与手账零读取、错误目标和版本冲突。"
-            "按原单区分合成浏览器 HTTP 证据与产品页面交互，保留尚未实测的条件。\n"
-        ),
-        "loopback-assets": (
-            "loopback-assets 使用一次性 SQLite 合成账号、私有草稿和内存素材存储，运行真实 Next.js → FastAPI → CLI "
-            "pull --assets、转发来源回退及恢复、匿名拒绝和凭据撤销。无需共享账号或 DOKI-207 授权，禁止自行批准设备或放开 auth 守卫。"
-            "此 CLI 路径只核对接口文档的浏览器异常，不要求创作页面交互。"
-            "必须回读 integration.passed、downloaded=1、revoked=true、fallbacks=3、recovered=true、console_errors=[]；"
-            "记录合成夹具范围，不能称为线上数据验收。入口存在且票据匹配时，不得再因缺入口报 access 或 wait_fixture。\n"
-        ),
-        "publish-diagnostics": (
-            "publish-diagnostics 仅覆盖 creator-auto-publish-playability-gate / creator-publish-diagnostics，必须增加 "
-            "--expected-sha DEPLOYED_SHA。入口在凭据排除的同 SHA 副本运行真实后端五类拒绝×三语言的15例，"
-            "禁止网络、子进程和隔离目录外写入/数据库，逐次核对409和草稿指针未变。它不需要额外发布授权，也不放开共享浏览器守卫。"
-            "仅结合原单同 SHA 的15项前端诊断及页面实测证据验收；版本不符时先补做页面诊断。不得声称验证真实线上发布。\n"
-        ),
-        "legacy-name": (
-            "legacy-name 仅覆盖 character-creation-avatar-upgrade / legacy-name，必须增加 "
-            "--expected-sha DEPLOYED_SHA。入口在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中执行："
-            "后端 test_legacy_avatar_home（真实 /api/home 在 en 与 zh-TW 均返回 200，核对无名称来源标记的 Traveler、旅人、"
-            "TRAVELER、Unnamed Traveler 与显式 isDefaultDisplayName=false 同名记录的 displayName、来源标记及默认选择 ID 保持不变），"
-            "以及将真实首页响应传入 HomeTab 组件测试，核对双语选择器仅本地化旧系统占位名、其余记录与选择 ID 不变、打开编辑表单保留原值且不触发保存。"
-            "回读 result.json 核对 passed=true、pytest=1、component_cases=1、home_http（en 与 zh-TW 均为 200）及隔离边界"
-            "（network=denied、subprocess=denied、sqlite=sandbox_only），并结合同 SHA 本地网页无未捕获控制台或非预期 4xx/5xx 异常证据验收"
-            "（若原单网页证据版本落后则补做一次同 SHA 页面健康检查）。注明隔离合成夹具边界，不得宣称验证线上旧账号；入口就绪且票据匹配时勿再报 wait_fixture。\n"
-        ),
-        "mobile-pkce-oauth": (
-            "mobile-pkce-oauth 仅覆盖 expo-mobile-app-webview-bridge / pkce-google-oauth，必须增加 "
-            "--expected-sha DEPLOYED_SHA。入口在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中执行："
-            "后端 6 项 PKCE OAuth 契约（/start、同源/跨站 /bind HttpOnly Cookie 绑定、/callback 一次性授权码与重放/CSRF/错票拒绝、"
-            "/exchange code_verifier 一次性消费与销毁/过期/停用拒绝、dokiworlds:// 与非生产 exp:// 白名单及开放重定向拦截），"
-            "前端 google.test.ts 与 /auth/mobile 桥接页（缺票、有效绑定+exp:// 回跳+GIS 重定向挂载、400 过期票、500 故障注入与重试恢复、零控制台报错），"
-            "以及移动端 mobile-oauth.ts 与 mobile-oauth-store.ts 的 PKCE S256、回调解析、同 state 并发/重复幂等、失败恢复与 16 条 FIFO 有界淘汰（不依赖 mobile/node_modules）。"
-            "不放宽 openGuestQA 的 /api/auth 守卫，不接触真实 Google 账号。回读 result.json 并注明隔离快照边界（未测真实 Google 登录）；入口就绪且票据匹配时勿再报 wait_guard。\n"
-        ),
-        "browser-session-exchange": (
-            "仅 expo-mobile-app-webview-bridge / browser-session-exchange：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口验证真实服务端路由与桥接故障恢复，不要在 openQA/openGuestQA 中向 /api/auth/browser-session 发起写请求，也不要放宽普通浏览器 /api/auth 写守卫：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case browser-session-exchange --expected-sha DEPLOYED_SHA\n'
-            "此专项独立于 claim.isolated_case；在凭据排除、禁外网、禁子进程与临时 SQLite 的同 SHA 副本中使用可丢弃测试会话，"
-            "核对合法原生 Bearer 同源 POST /api/auth/browser-session 返回 200、32 位十六进制 session_id 与 HttpOnly/Secure/SameSite=strict Cookie、"
-            "换得的 DokiSession 调用 /api/auth/me 200、cross-site 403、非原生 Bearer（含 DokiSession）及无效/已撤销/停用会话 401、"
-            "WebView /api/auth/logout 后 DokiSession 401 而原原生 Bearer 仍 /api/auth/me 200、以及真实后端 503 故障注入与重试恢复 200；"
-            "同时运行前端 mobile-native-bridge 单测与 503/网络/拒绝故障恢复及零控制台报错检查。"
-            "回读 result.json 核对 passed=true、pytest=3、exchange_proof、frontend_vitest、bridge_fault_recovery=true、console_errors=[] "
-            "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查"
-            "（openGuestQA 打开首页核实 HTTP 200 且无未捕获控制台或非预期 4xx/5xx 异常）。"
-            "报告须注明隔离合成夹具边界，不得宣称验证真实线上登录；入口就绪且票据匹配时勿再报 wait_guard。\n"
-        ),
-        "account-profile": (
-            "仅 account-settings-privacy / account-profile：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口验证真实头像上传、失败保留原图、登出重登持久化、跨账号隔离与导航/账号页同步，不要在 openQA 中向 /api/auth/me/avatar 或 /api/auth/logout 发起写请求，也不要放宽普通浏览器 /api/auth 写守卫：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case account-profile --expected-sha DEPLOYED_SHA\n'
-            "此专项独立于 claim.isolated_case；在凭据排除、禁外网、禁子进程与临时 SQLite 的同 SHA 副本中使用可丢弃合成账号与内存 OSS 替身，"
-            "核对 GET /api/auth/me 200、POST /api/auth/me/avatar 上传 PNG/WEBP 200、POST /api/auth/logout 204、登出后 /api/auth/me 401、重登后新头像持久保留、"
-            "非法文件类型 400 / 超限 400 / 未登录 401 / OSS 不可用 503 全部保留原头像并可恢复上传 200、以及切换第二账号无残留且切回首账号恢复原头像；"
-            "同时运行前端 vitest 核对导航与账号页 UserAvatar 同步、上传失败保留原图及零控制台报错。"
-            "回读 result.json 核对 passed=true、pytest=3、account_profile_proof、frontend_vitest、avatar_sync_cases=3、failure_preserves_original=true、console_errors=[] "
-            "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查"
-            "（openQA 核对当前账号信息、刷新恢复与上传控件且无未捕获控制台或非预期 4xx/5xx 异常）。"
-            "报告须注明隔离合成账号与内存对象存储夹具边界，不得宣称验证真实线上 OSS 或账号登录；入口就绪且票据匹配时勿再报 wait_guard。\n"
-        ),
-        "editor-account-switch": (
-            "仅 character-creation-avatar-upgrade / editor-account-switch：使用下方 openQA(repo, runId, sha, {fixture: 'editor-account-switch'}) 专用回环隔离入口。"
-            "先打开 /home 及已有化身编辑器并延迟编辑器模块响应，再调用 qa.fixture.switchAccount()；该辅助入口只在同 SHA 临时 SQLite 中创建第二个合成账号，"
-            "通过同一浏览器上下文的另一个标签页触发真实 storage 身份变更事件，返回第二账号的 userId 与 home 快照，不返回会话凭据。"
-            "切换后放行模块，核对旧弹层关闭、旧化身未保存或选中、第二账号默认化身不变及零化身写请求，并核实 qa.check()。"
-            "普通 openQA 的 auth 写保护保持不变；不得自行放开 logout 或登录接口。报告注明隔离合成双账号边界，不宣称第三方登录验证。\n"
-        ),
-        "locked-app-cli-entry": (
-            "仅 doki-cli-sdk-authoring / locked-app-cli-entry：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口验证锁定 CLI 依赖与故障恢复，不要在只读仓库内执行 npm install/ci，也不要使用全局 @doki-app/cli：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case locked-app-cli-entry --expected-sha DEPLOYED_SHA\n'
-            "此专项独立于 claim.isolated_case；入口在凭据排除的同 SHA 一次性临时副本中核对 packages/doki-cli/package.json 的 private=true、"
-            "注入缺依赖与同名全局探针确认 ERR_MODULE_NOT_FOUND 且不回退全局命令，再按 package-lock.json 校验值执行 --ignore-scripts 隔离恢复"
-            "并离线运行完整 packages/doki-app-cli/entry.test.mjs（--version、npm --prefix 调用方相对路径离线 h5 check --json、非法 HTML 非零退出与 JSON 错误）。"
-            "回读 result.json 核对 passed=true、locked_version、legacy_cli_private=true、fault_injection（global_fallback_blocked=true、recovered_after_install=true）、"
-            "entry_tests（total=3、passed=3、failed=0）与 cli_proof，并结合一次同 SHA 本地网页只读健康检查"
-            "（openGuestQA 打开 /create/cli 核实 HTTP 200 且无未捕获控制台或非预期 4xx/5xx 异常）。"
-            "报告须注明隔离临时目录边界；入口就绪且票据匹配时勿再报 wait_fixture 或因缺本地依赖转人工。\n"
-        ),
-        "npc-payoff-refresh": (
-            "仅 creator-english-copy-punctuation-closure / npc-payoff-refresh：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口确定性验证五类英文 NPC 临时行动卡收益提示（240 字符完整保留、超 240 字符提取末尾完整后果、超 240 字符不可分时依次回退作者 futurePayoffHint / 有规则依据的后果 / 无可用内容时省略）、卡片刷新保留、卡面与详情一致及模型异常故障恢复：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case npc-payoff-refresh --expected-sha DEPLOYED_SHA\n'
-            "此专项独立于 claim.isolated_case；在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中通过真实 generate_live_causal_actions、merge_dynamic、refresh_ambient_proposals 与 GET /api/game/save 核对五类边界提示及故障恢复，并将真实后端投影出的刷新前后卡片交给前端 english-proposal-copy 与 ConversationActionCards 渲染验证卡面与详情一致及零控制台报错。"
-            "回读 result.json 核对 passed=true、pytest=6、payoff_proof、frontend_vitest、card_detail_parity=true、console_errors=[] "
-            "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 英文 V3 剧本页面实测或健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。"
-            "报告须区分隔离合成边界夹具与真实试玩范围；入口就绪且票据匹配时勿再报 wait_fixture。\n"
-        ),
-        "map-fare-en": (
-            "仅 map-travel / map-fare-en：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口在英文合成地图夹具上验证可达免费路线（Fare 显示 Free）、可达收费路线（Fare 仅显示数值与货币名，无重复 Fare: 前缀，且满足货币门控后真实移动落库）、受限不可达路线与余额不足路线（Fare 显示 —、按钮禁用且展示清晰锁定原因）及异常请求恢复：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case map-fare-en --expected-sha DEPLOYED_SHA\n'
-            "此专项独立于 claim.isolated_case；在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中通过真实 GET /api/game/save 与 POST /api/game/action 核对免费/收费/锁定/余额不足/404 恢复矩阵，并将真实后端返回的英文包与存档交由前端 MapDrawer / JourneyMap（en.json）及原有 map-travel.test.tsx 渲染验证无重复 Fare: 前缀、锁定原因清晰与零控制台报错。"
-            "回读 result.json 核对 passed=true、pytest=4、map_fare_proof、frontend_vitest、fare_labels_verified=true、no_duplicate_fare_prefix=true、locked_route_verified=true、console_errors=[] "
-            "及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 英文剧本本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。"
-            "报告须明确区分隔离合成英文收费夹具与真实基准稿覆盖范围；入口就绪且票据匹配时勿再因英文基准稿缺可达收费路线报 wait_fixture。\n"
-        ),
-        "v3-room-identity": (
-            "仅 creator-deck-editor-draft-recovery / v3-recompile-room-identity：保留原 UI 实测要求，删除边界使用专门的同 SHA 隔离夹具补验，禁止删除真实被引用房间来凑测试：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case v3-room-identity --expected-sha DEPLOYED_SHA\n'
-            "入口执行两项原有真实 HTTP V3 框架回归，第一项验证起点、新增房间及主角位置在保存/重编译后一致；第二项生成三间按位置分配 ID 的草稿，仅删除无引用的中间房间，检查剩余 ID、通路、导出、重编译和后续编辑无幽灵或重复房间。核对 passed=true、pytest=2、cases 与隔离边界，完成同 SHA 页面健康检查，区分合成删除矩阵与真实私稿实测。\n"
-        ),
-        "historical-reviewed-release": (
-            "仅 v3-official-reviewed-pack-actions / historical-release：先运行受管历史版本隔离夹具，不修改真实官方数据或存档：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case historical-reviewed-release --expected-sha DEPLOYED_SHA\n'
-            "核对 passed=true、pytest=10、network=denied、subprocess=denied、sqlite=sandbox_only。它覆盖两档位、hash-only/完整 pin、host/非 host 的八项真实 bootstrap 历史存档恢复，及临时审核目录中严格匹配版本/哈希的动作和奖励投影、错哈希保留原内容两项矩阵。原有同 SHA 本地页面健康检查仍须完成，明确说明合成审核绑定与真实历史素材展示的边界；不能声称真实官方账号或远端媒体已被验证。\n"
-        ),
-        "capacity-migration": (
-            "仅 save-manager-resume-layout / capacity-migration：使用同 SHA 固定隔离入口，不能因缺容量迁移数据反复等待，也不能在真实数据库删除表：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case capacity-migration --expected-sha DEPLOYED_SHA\n'
-            "入口在禁网、禁子进程和临时 SQLite 中执行原有四项容量/头像夹具：完整架构严格三次查询、缺礼包表时带锁读取与事务恢复、缺订阅表保留礼包来源、两表均缺失仍保留头像。回读 passed=true、pytest=4、cases 与隔离边界，再用同 SHA 本地页面确认无异常，注明合成迁移矩阵边界。\n"
-        ),
-        ("creator-no-placeholder-art-gate", "multimedia-asset-gate"): (
-            "creator-no-placeholder-art-gate / multimedia-asset-gate 可使用 openQA(...,{creator:true}) 返回的 qa.validateImport(manifest, assets)，assets 为 [{name,mimeType,buffer:Buffer}] 的合成媒体；仅允许本地已认证专用位提交固定 POST /api/creator/imports/validate，返回 status 与 assetsStatus。不得从页面取令牌、借用真实作品或开放其他请求；合法包 ready、损坏媒体 incomplete 及恢复分别核对真实 HTTP 200。\n"
-        ),
-        "conditional-worldbook": (
-            "仅 v3-opening-setup-d20-worldbook / conditional-worldbook：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口验证条件世界书路由、预算裁剪、知识栏隔离与故障恢复（不要因公开/私有剧本缺少 manifest.worldbook 报 wait_fixture）：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case conditional-worldbook --expected-sha DEPLOYED_SHA\n'
-            "此专项为纯后端私有环境矩阵（backend_environment.frontend_started=false、timezone_source=packaged_tzdata），在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中执行 3 项用例（含上游 test_book_315 及合成条件/预算与隔离/503 故障恢复测试）：核对关键词（大小写无关）、属性（stats.*）、地点（location）与日历（calendar.{day,year,slot}）命中/未命中、按优先级降序最多 10 条注入 line/json 最终台词模型上下文、超 tokenBudget 条目整条跳过且低优先级小条目可入选、/api/game/bootstrap 剥离 worldbook、对话及 503 故障恢复前后 state.knowledge 与持久化存档无写入。回读 result.json 核对 passed=true、pytest=3、cases、worldbook_proof 与隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。报告须注明隔离合成夹具边界（未覆盖真实线上模型或已发布含世界书剧本）；入口就绪且票据匹配时勿再报 wait_fixture。\n"
-        ),
-        "private-playtest": (
-            "仅 creator-deck-editor-draft-recovery / private-playtest：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口验证同一作品的未发布草稿试玩、公开已发布版本内容与存档隔离、非成员及游客拒读、审核版本隔离、未授权发布/撤下/恢复拦截及故障恢复（不要因本地专号无同时含公开旧版与可编辑草稿的作品报 wait_fixture，也不要为验收调用真实发布接口）：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case private-playtest --expected-sha DEPLOYED_SHA\n'
-            "此专项为纯后端私有环境矩阵（backend_environment.frontend_started=false、timezone_source=packaged_tzdata），在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中执行 11 项用例（含上游 test_playtest_entry.py 9 项核心契约及 2 项合成同作品隔离/权限/故障恢复 HTTP 测试）：核对作者试玩 playtest_{draftVersionId} 返回未发布修改与独立存档且不计入常规存档库、公开 /api/game/packs 与 /api/game/bootstrap 仍返回原发布版且独立开档互不串档、普通非成员账号读草稿返回 403 且不泄露草稿文案、游客读草稿返回 404、pending_review 审核版本不可经试玩入口读取、无发布授权的作者/协作者调用发布/撤下及普通账号调用审核恢复均返回 403 且版本指针与状态不变、撤销协作者成员权限后立即 403 且存档不变，以及注入对象存储异常后原发布/草稿状态与存档不变且解除故障即恢复 200。回读 result.json 核对 passed=true、pytest=11、cases、playtest_proof 与隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。报告须注明隔离合成夹具边界（未覆盖真实已发布作品或跨真实账号前端登录交互）；入口就绪且票据匹配时勿再报 wait_fixture。\n"
-        ),
-        "dev-qa-env-gate": (
-            "仅 dev-qa-synthetic-identities / env-gate-and-batch-prepare：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口运行 backend/tests/test_dev_qa.py 的四项后端契约用例（不要在只读仓库安装依赖、切换版本或操作共享 DEV 账号/数据库）：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case dev-qa-env-gate --expected-sha DEPLOYED_SHA\n'
-            "此专项为纯后端私有环境矩阵（backend_environment.frontend_started=false、timezone_source=packaged_tzdata），在凭据排除、禁网、禁子进程与临时 SQLite 的同 SHA 副本中精确执行 test_retry_conflicts_and_no_registration、test_isolation、test_per_group_and_per_action_rbac_no_bypass_and_legacy_env_ignored 与 test_audit_empty_lookup_and_distinct_outcomes_without_secrets 四例：覆盖非 DEV/缺部署印章/DOKI_DEV_QA_ENABLED 关闭 404、按组按操作 RBAC 最小权限校验（忽略旧 DOKI_DEV_QA_OPERATORS 且 admin/super_admin 不自动放行）、空组 lookup 200 与脱敏审计、并发批量 prepare 幂等建号与重名/跨组 denied、零注册奖励与默认角色副作用、普通账号改用 Doki-QA-* 昵称 403，以及关闭开关/非 DEV/畸形超深超大 JSON/无效 Cookie 故障注入（404/422/401/403）与恢复（200）。回读 result.json 核对 passed=true、pytest=4、四项 cases、backend_environment（frontend_started=false、timezone_source=packaged_tzdata）及隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only）。本路径属纯后端隔离验证，不要求浏览器页面操作或真实外部账号；报告须注明同 SHA 临时 SQLite 隔离夹具边界，并单列故障注入与恢复结果；入口就绪且票据匹配时勿再报 environment 阻塞或 wait_fixture。\n"
-        ),
-        "h5-release-sod": (
-            "仅 dev-h5-first-release-phone-lobby / submit-review-and-separation-of-duties：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口借用受管本地服务依赖运行完整后端 test_h5_release.py + 选人独立性/非浏览器 execute 补测与前端 h5-release.test.tsx，保持只读 QA 工作树不变（不要自行检出、安装依赖或调用真实发布接口）：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case h5-release-sod --expected-sha DEPLOYED_SHA\n'
-            "此专项独立于 claim.isolated_case；在凭据排除、禁网与临时 SQLite 的同 SHA 副本中先收集再执行整份上游 test_h5_release.py（当前 44 例）及 1 例伴随补测，新增函数与参数实例自动纳入；子进程仅允许一次固定参数的同版 candidates.py Python 调用，子进程内仍启用禁网、禁后续子进程、凭据与沙箱读写防护（覆盖四项声明必填、submit/reject/withdraw 流转、普通与 dev-qa:h5 合成审核员未试玩 TRIAL_REQUIRED 拦截、短会话结束保留初审、撤权重授失效、并发互斥、失效阻断无脏写与过期候选补提，另含 1 例合成补测核对初审员同人队列不可见与选人 403 拦截、作者入选及重复受众 409 INVALID_AUDIENCE、execute 携带 Origin/Sec-Fetch-Site 403 拦截与非浏览器 execute 200 恢复），并用同 SHA 受管 node_modules 运行 frontend/tests/unit/authoring/h5-release.test.tsx（覆盖四项声明与失联刷新、试玩前置拦截及 ReviewQueue 401/403/503 错误提示与空态区分）。"
-            "回读 result.json 核对 passed=true、coverage=whole_file、collected=executed=pytest（按实际收集数量，当前45）、collection完整节点清单、sod_proof、frontend_vitest（>=15）、queue_error_cases=4 与隔离边界（network=denied、subprocess=single_guarded_inbox_python、sqlite=sandbox_only）；漏执行、重复、跳过或失败均不能通过，并结合一次同 SHA 本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。"
-            "真实 H5 页面读取依赖 DEV 服务器的共享发布目录，Mac/Windows 本地服务不具备该挂载；本地健康检查只检查普通公开页，不以本地 /create/h5 的目录错误判定产品失败。"
-            "如需补验真实 H5 页面，先确认专号具有 authoring:internal 与 h5:internal:dev（不需要 h5:publish），核对 DEV 实际部署 SHA，再仅对本次验收进程设置 MTW_DOKI_QA_ORIGIN 为 .mtw/deploy.json 已授权的 qa_origin，使用 openQA(repo,runId,sha,{resumeSlot:原槽位,entryPath:'/create/h5'}) 直达，锁定原槽位只读验收；首页可能单独要求门禁，不以首页代替 H5 入口。"
-            "仅当已用无认证 GET 确认该 DEV 部署公开可达且没有门禁页时，允许同时设置 MTW_DOKI_QA_PUBLIC_DEV=1；仍正常登录、核对部署 SHA 并保留请求保护。缺作者资格交环境维护人按最小权限补齐，QA 不自行授权；有门禁时仍须合法门禁配置。禁止伪造密码、空 catalog 或 .lock。"
-            "报告分开记录本地隔离测试与真实 DEV 页面及各自 SHA，不把隔离结果冒充实站或真实发布验收；入口就绪且票据匹配时勿再因工作树缺依赖报 environment 或 wait_fixture。\n"
-        ),
-        "h5-advisor-offline-playtest": (
-            "仅 dev-h5-advisor-source-and-playtest / sandboxed-offline-playtest。核对票据和本地完整部署 SHA 后运行：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case h5-advisor-offline-playtest --expected-sha DEPLOYED_SHA\n'
-            "回读 result.json 核对 5 项隔离 Pytest、4 项 Vitest、6 项真实离线 Chromium 历程，"
-            "记录试玩授权与双来源引用、截图外发与本地预览、非法动作、两次轮询保活、离线隔离、重载、输入及故障注入结果。"
-            "后端守卫保持禁子进程，使用合成素材和模拟模型。worker 启停、后端到 Chromium 联动与实际 Linux 降权须由匹配的受管环境补验；"
-            "结合本票验收要求复查页面与接口异常。若报告 managed_chromium_missing，须核验原节点同版 Playwright 浏览器可用后重跑。\n"
-        ),
-        "h5-advisor-source-review": (
-            "仅 dev-h5-advisor-source-and-playtest / author-consultation-and-source-review：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口运行前后端 H5 Advisor 基础咨询与源码节选用例（无需真实账号、在线模型或付费调用，禁止自行在只读仓库检出或安装依赖）：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case h5-advisor-source-review --expected-sha DEPLOYED_SHA\n'
-            "此专项独立于 claim.isolated_case；在凭据排除、禁外网、禁子进程与临时 SQLite 的同 SHA 副本中，借用受管本地服务同版 Python 与 node_modules 依赖，执行 backend/tests/test_h5_advisor.py 的 8 项基础咨询与源码节选测试及 frontend/tests/unit/authoring/H5Advisor.test.tsx 的 6 项对应前端单测（不展开离线试玩路径）：覆盖仅作品本人有效 Web 会话与 Cache-Control: private, no-store 及零密钥回显、空态原型咨询与取消清空、托管版本锁定与追问、DSH/独立模型路由与接收方变更 409、会话中途撤销 401 重验、ZIP 源码提取过滤二进制与密钥/内嵌资源遮蔽及 48,000 字符限额行号保留、按勾选片段发送与强制引用/可玩示例 502 及超时 504 校验、前端还原文件行号且复制不含路径与编号。回读 result.json 核对 passed=true、pytest=8、cases、frontend_vitest=6、frontend_cases 与隔离边界（network=denied、subprocess=denied、sqlite=sandbox_only），并结合一次同 SHA 本地网页只读健康检查（无未捕获控制台或非预期 4xx/5xx 异常）。报告须注明隔离合成夹具与模拟模型边界（未覆盖真实线上模型或离线试玩路径）；入口就绪且票据匹配时勿再报 environment 或 wait_fixture。\n"
-        ),
-        "d20-formula": (
-            "仅 v3-opening-setup-d20-worldbook / d20-formula-check 使用 openQA(repo,runId,sha,{fixture:'d20-formula'})；调用 qa.fixture.d20Formula('pass'|'fail') 得到专用合成剧本的 path、tool_id 与 expected，再打开 qa.origin+path，在 390×844 和宽屏实点该工具。样本经真实产品编译，默认属性6、技能1、修正-1、DC15，成功率60%；用普通确定性种子准备成功与失败开局，未强制结算或伪造 API 响应。核对真实结算为 D20+6+1-1≥15、skill/mods 标签、公式条、3D 骰子及失败后无旧重投/教训加成，检查幂等重放和页面异常。两后端为同 SHA 独立进程、临时 SQLite 合成账号与素材，报告明确合成剧本边界，不声称真实官方样本覆盖。\n"
-        ),
-        ("doki-cli-sdk-authoring", "sandbox-reload"): (
-            "仅 DOKI-207 的 sandbox-reload（doki-cli-sdk-authoring）走本地 CLI 专用入口。用部署 SHA 调用以下入口，框架从该提交准备隔离的 CLI 源码。"
-            f"const qa = await openQA({json.dumps(str(repo))}, runId, sha, {{creator: true, sandboxReload: 'DOKI-207'}})。"
-            "在外层 try/finally 中调用 await qa.runSandboxReload(projectDir, async ({playUrl, observations}) => { ... })。"
-            "exercise 自身用 try/finally，在 finally 先保存页面和控制台证据，并确保 await qa.page.close()，断言失败也要关闭页面。"
-            "只在外层 finally 调用 await qa.browser.close()，并在其后用 finally 原样输出 qa.sandboxReloadEvidence() 和 qa.runtimeEvidence() 的完整脱敏对象。"
-            "projectDir 使用本次临时 YAML 工程和专用媒体夹具。可从经授权的本地回拉缓存准备 remoteAssets 映射，勿绑定云端 packId。"
-            "入口在私有上下文完成设备批准、CLI 凭据提取与撤销，并通过真实 cmdPlay 启动仅 loopback 的 rules 预览。"
-            "在回调中用 qa.page 打开 playUrl，经试玩代理分别验证本地和回拉缓存媒体的 Range 206、Content-Range、HEAD 和提前断连。"
-            "实际保存受监听的 YAML，在五秒内查看 observations() 中同一沙盒的 PUT 200，再刷新预览观察内容变化。保留原有 statCache、并发合并及退出清理证据。"
-            "核对清理证据有 proxy-closed、沙盒 DELETE 204、worker-stopped、token-revoked 和 context-disposed。"
-            "断言失败时独立核对上述清理证据，有确认记录就如实记录成功。"
-            "通过 previewNavigation 区分首开和刷新，按事件顺序核对试玩入口、初始化与正文。入口 404 要保留其状态、来源和当前沙盒匹配结果，即使随后进入正文。若有未解释的运行期错误或 dropped 大于零，不得判通过。公开静态路径、标准错误码与安全来源由 helper 自动记录，勿自行压缩或输出原始控制台文本、请求头或响应体。"
-            "若创建中断且未收到沙盒 ID，记录两小时 TTL 回收限制。只报告脱敏 HTTP 状态、时间和验收结果，不输出设备码或令牌。\n"
-        ),
-        ("v3-post-action-npc-reaction-english-opening", "encounter"): (
-            "\n仅 v3-post-action-npc-reaction-english-opening / encounter：先用 qa.story('zh') 核实基准稿。"
-            "无遭遇时直接用下列同 SHA 隔离补验，不要求修改基准稿或寻找公开存档。普通 /v3-orthogonal-preview 的完整 HUD "
-            "对无 detail、失败说明的卡隐藏详情按钮，缩小视口不会开启精简 HUD。\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case encounter --expected-sha DEPLOYED_SHA\n'
-            "此专项独立于 claim.isolated_case，沿用上述隔离目录与安全规则。用完整 deployed_sha 替换 DEPLOYED_SHA。"
-            "浏览器夹具在临时中文质证预览提供精简 HUD（turn 1、2），双视口逐张切换玩法说明、选择、换轮；"
-            "后端另用三轮质证 HTTP 测试核对签发、结算、读档和超时恢复。回读 result.json 的版本、passed、pytest、vitest、"
-            "browser 两项及截图，区分预览数据、隔离后端和真实试玩。仅全部覆盖才可按原流程完成，勿仅因基准稿无遭遇报 wait_fixture。"
-            "用例失败保留证据，区分环境故障和产品缺陷，不得以脚本退出替代验收。\n"
-        ),
-        ("v3-objective-route-recap", "handover-with-cards"): (
-            "仅 v3-objective-route-recap / handover-with-cards：核对本票和完整部署 SHA，先用固定隔离补验执行交付矩阵，无需占用 QA 账号。\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case handover-with-cards --expected-sha DEPLOYED_SHA\n'
-            "此专项独立于 claim.isolated_case；只用同 SHA、凭据排除的临时 SQLite 合成夹具。"
-            "回读 result.json，核对 SHA、passed 和当前节点、错节点、错状态、退出、失败五例。"
-            "记录行动与读档接口证据；页面交互与控制台仍按原单验收。页面缺夹具时保留已取得的后端证据，按 wait_fixture 记录页面缺口。\n"
-        ),
-        ("creator-english-copy-punctuation-closure", "fallback-action"): (
-            "仅 DOKI-343 fallback-action：用同 SHA 的本地独占 creator QA 会话依次调用 "
-            "await qa.fallbackDraft(scenario)，scenario 为 explicit、derived、quoted、name、period、exclamation、ellipsis。"
-            "每组返回独立私有草稿 title、toolId、预期规则 flag 和完整 revealBeat。"
-            "按 title 从作品卡试玩，跳过序章，在初始场景观察并执行对应兜底卡。"
-            "逐组保留草稿原文、卡面、实际规则效果、完整 NPC 输入和 HTTP / 控制台证据。"
-            "缺模板、保存失败或未出现可执行卡时记录具体阶段与实测结果。\n"
-        ),
-        ("creator-english-copy-punctuation-closure", "rule-review"): (
-            "仅 creator-english-copy-punctuation-closure / rule-review：每组保存后先从作品卡试玩，"
-            "调用 await qa.skipPrologue() 处理跳過序章、跳过序章或 Skip prologue，再打开 HUD 规则面板。"
-            "按繁中界面英文、英文界面简中、英文界面繁中逐组核对五字段全文和末尾后果，核完再改下一组。勿重复等待菜单。\n"
-        ),
-        ("v3-objective-route-recap", "quest-gates-without-cards"): (
-            "仅 v3-objective-route-recap / quest-gates-without-cards：核对本票和完整部署 SHA，先用固定隔离入口核验无卡交付。\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case quest-gates-without-cards --expected-sha DEPLOYED_SHA\n'
-            "回读 result.json，核对 SHA、passed、current 与 wrong-node 两例。该补验使用合成剧本和临时 SQLite，"
-            "对比真实读档接口的 NPC 批量投影与独立行动检查，并核对读取前后存档一致。"
-            "浏览器夹具将真实读档结果交给同 SHA 的 NPC 行动组件。核对当前节点可用、错节点隐藏、"
-            "前端判定与后端锁定原因一致、控制台与 HTTP 正常，记录两张截图。"
-            "只在后端和浏览器证据齐全且符合原单条件时完成，记录覆盖限于合成交付夹具。\n"
-        ),
-        ("v3-objective-route-recap", "route-recap"): (
-            "仅 v3-objective-route-recap / route-recap：优先同一 qa 独占账号依次调用 await qa.routeRecap('en') 与 "
-            "await qa.routeRecap('zh')。此路径英文专用 QA · The Rescue Window（非 QA V3 编辑稿，非曼哈顿），繁中 QA · 奪回我的週末。"
-            "各自切到英文、繁中，按返回的 title、saveSlot、chapter、quest、npc、node、routes "
-            "用 await qa.page.goto(new URL(entry.path, qa.origin).href) 打开该私有试玩空档，entry 为当次返回值。"
-            "此入口等价于作品卡片指定独立试玩档，勿用公共档或 ensureSaveSpace，不覆盖任何存档。"
-            "各完成一条分支进入下一章，按 nextRoom 找到 npcId，桌面进入交谈，点击 conversation-identity，"
-            "在 npc-dossier-drawer 的 v3-dossier-story 核实正文。核对 branchChoices[node]、章节回顾和 NPC 档案只含所选路线，"
-            "重载同一档复核。仅查询入口不算通过。记录账号位、试玩档位、两条对照文案和实际进度，"
-            "缺独立空档或有效分支才按数据缺口暂缓，身份或版本异常停下核查。\n"
-        ),
-        ("creator-auto-publish-playability-gate", "auto-publish"): (
-            "\n仅 creator-auto-publish-playability-gate 的 auto-publish 路径，先查原单处理记录。"
-            "已有发布作品时用 openQA 的 {publishedStory:{slot,packHash}} 只读接续原槽位和作品 SHA256 前十位，"
-            "不传 creator、freeStoryIssue，不恢复权益、不重新生成。核对 qa.published 与 /create/works，"
-            "不要用裸 fetch 或 page.request 读报告。原槽位忙按 wait_account。"
-            "已发布复验按下方 time-binding 命令补验当前 SHA，原生成版本另记。"
-            "首次生成才使用简易模式明确要求等待推进时间，"
-            "保留同一作品 ID。流中断时只读恢复并轮询原作，用同一账号核对 /create/works 已发布列表。"
-            "仅在本次浏览器会话正式提交生成后调用 await qa.storyEvidence()，按请求幂等键核对原作、发布版本、可玩性和时间交互证据。pending 不代表失败。"
-            "published.advances 是同内容哈希报告中实际成功的 V3 时间推进，记录 toolId 和步数，"
-            "与 verb=time / op.time 的专项正反例分开判定。V3 已推进时间时不能仅因无旧字段报缺失。"
-            "若真实作品已上架且 playability=true，但缺少 verb=time 或 op.time 绑定证据，助手自动补跑同 SHA 正反例，"
-            "记录 bindingProof。仅 bindingProof.status=unverified 且复核版本一致时，可按下面命令补查一次：\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case time-binding --expected-sha DEPLOYED_SHA\n'
-            "此补验沿用上述隔离目录规则，独立于 claim.isolated_case。分别记录真实作品缺口、列表、连接异常和 result.json。"
-            "5 例全过仅证明执行器行为，不代表该作品含时间交互。明确要求该作品包含却缺失时，用 intake_handoff.py stage 按 bug "
-            "交 Issuebot 查重，标明单次样本和实际结果；仅缺自动化覆盖用 testcase。已查明的产品失败同样交接。"
-            "不得因样本缺失反复生成、误判通过或直接转人工。无法确认原作、版本漂移或证据不足仍按原规则处理。\n"
-        ),
-        ("v3-post-action-npc-reaction-english-opening", "dialogue-continuity"): (
-            "仅 v3-post-action-npc-reaction-english-opening / dialogue-continuity 可在同 SHA 补验部分及最后一份转交、换人知情范围、重放与模拟 503 恢复。\n"
-            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case dialogue-continuity --expected-sha DEPLOYED_SHA\n'
-            "此专项独立于 claim.isolated_case，使用私有 Python 3.12，不启动前端。核对 result.json 中 pytest=6、passed=true 和 continuity_proof。"
-            "合成剧本与模拟模型只提供后端证据，不能替代浏览器实玩或真实对白验收。缺失前置条件按原规则暂缓，单列故障注入与未覆盖项。\n"
-        ),
-    }
+    handbook = _legacy_handbook(repo)
+    return {key: _render_qa(text, repo, scripts_dir) for key, text in handbook[1].items()} if handbook else {}
 
 
-def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python"):
+def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", context=None):
     """Select at most one reviewed procedure after verifying the live QA claim."""
     if (claim.get("role") != "qa" or claim.get("qa_paths") != 1 or claim.get("stage")
             or item.get("creator_type") != "agent" or contract.issue_meta(item).get("mtw_native_scope") != scope):
         return ""
     binding = qa_paths.worker_binding(repo, item, claim)
+    handbook = (binding or {}).get("handbook") or _legacy_handbook(repo)
+    if not handbook:
+        return ""
+    if context is not None:
+        evidence = None
+        if binding and "handbook" in binding:
+            import qa_project
+            from general_delivery import github
+            import project_policy
+            doc = project_policy.revision(repo, claim["qa_policy"]["sha"], project_policy.RESOURCES,
+                                          remote=lambda path: github({"repository": qa_paths.DOKI[0]}, path))
+            if doc is not None:
+                evidence = qa_project.resources(doc)["evidence"]
+        context["qa_handbook"] = _render_qa(handbook[0], repo, scripts_dir, python=python, evidence=evidence)
     target = qa_paths.session_target(item, scope, binding)
     if not target:
         return ""
@@ -775,8 +468,13 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python"):
         return ""
     if key == ("creator-english-copy-punctuation-closure", "fallback-action") and item.get("identifier") != "DOKI-343":
         return ""
-    guide = _doki_guides(repo, scripts_dir).get(key, "")
-    return re.sub(r'^python (?=")', lambda _: python + " ", guide, flags=re.M).strip()
+    procedure = handbook[1].get(key)
+    if not procedure and key == qa_paths.OFFLINE_ADVISOR_CASE and binding:
+        # A ticket created between the handbook rollout and the new adapter
+        # may only borrow the identical reviewed supplemental procedure.
+        legacy = _legacy_handbook(repo)
+        procedure = legacy[1].get(key) if legacy else None
+    return _render_qa(procedure or "", repo, scripts_dir, python=python)
 
 
 def worker_template(skill: str, role: str, *, qa_surface: str = "web", doki=False) -> str:

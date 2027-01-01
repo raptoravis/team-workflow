@@ -7,6 +7,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 import qa_samples
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -75,6 +76,7 @@ class PrivatePlaytestQATests(unittest.TestCase):
         updated_claim = json.loads(issue["metadata"]["mtw_native_claim"])
         self.assertEqual(updated_claim.get("supplemental_case"), CASE)
 
+    @with_handbook
     def test_doki_instructions_and_guide_advertise_marker_and_case_entry(self):
         scope = {"repository": qa_paths.DOKI[0], "branch": qa_paths.DOKI[1]}
         text = instructions.doki_qa_instructions(scope, Path("/repo"), Path("/scripts"))

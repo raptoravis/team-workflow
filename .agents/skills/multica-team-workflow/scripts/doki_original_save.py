@@ -11,11 +11,9 @@ import multica_api as api
 from project_rsi import obj, require
 from issue_workspace import validate_record, workspace_policy
 from project_rsi_worktrees import git
-from isolated_qa import versions
-
-ISSUE = '01a2bbdd-69fb-7701-a431-fc5adbc60525'
-TREE = 'ec7402d51601924fd755185388606af52171b6c8'
-TITLE = '退票單上的妹妹'
+from isolated_qa import (versions, DOKI_321_ISSUE as ISSUE, DOKI_321_TREE as TREE, DOKI_321_TITLE as TITLE,
+                         DOKI_321_SAVE_SLOT, DOKI_321_SLOT)
+from project_policy import LIVE_DOKI
 
 
 def authorize(issue, run, repo, sha):
@@ -36,8 +34,7 @@ def authorize(issue, run, repo, sha):
             and not any(k in meta for k in ('mtw_pr', 'mtw_merged', 'mtw_delivery', 'mtw_human_action')),
             '原候选或审查身份变化')
     root = Path(repo).resolve()
-    require(root == Path(state['repo_dir']).resolve() and state['repository'] == 'github.com/raptoravis/dokiworlds'
-            and state['branch'] == 'dev', '仓库范围变化')
+    require(root == Path(state['repo_dir']).resolve() and (state['repository'], state['branch']) == LIVE_DOKI, '仓库范围变化')
     version = versions(root)
     require(version.get('mode') == 'local' and version['deployed_sha'] == sha, '部署版本变化')
     common = git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir')
@@ -47,7 +44,7 @@ def authorize(issue, run, repo, sha):
                            binding['daemon'], identifier=item['identifier'])
     require(git(path, 'write-tree') == TREE and not git(path, 'diff', '--name-only', '--'),
             '候选工作树变化')
-    return dict(slot=2, saveSlot=2, title=TITLE, tree=TREE)
+    return dict(slot=DOKI_321_SLOT, saveSlot=DOKI_321_SAVE_SLOT, title=TITLE, tree=TREE)
 
 
 if __name__ == '__main__':

@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import isolated_qa
+import project_policy as policy
+import qa_project
 from general_delivery import github
 from project_rsi import human_decision, require, scoped
 from project_rsi_learning import regression_cases
@@ -19,10 +21,7 @@ WORKFLOW = "github.com/raptoravis/team-workflow"
 SKILL = ".agents/skills/multica-team-workflow"
 GUEST = "scripts/doki_qa.mjs"
 GUEST_TEST = "tests/doki_qa.test.mjs"
-AUTH_TESTS = (
-    "tests/unit/auth/qa-credentials.test.ts", "tests/unit/auth/google.test.ts",
-    "tests/unit/components/GuestWorldHeader.test.tsx", "tests/unit/components/LoginDialogRecovery.test.tsx",
-)
+GUEST_FIXTURE = "scripts/doki_fixture_qa.mjs"
 ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 
@@ -78,7 +77,12 @@ def guest_suite(root, workflow, tip, installed, env, test_digest):
     require(helper.read_text(encoding="utf8").strip() == expected.strip(), "QA 入口与合并版本不一致")
     test = git(workflow, "--no-replace-objects", "show", f"{tip}:{SKILL}/{GUEST_TEST}", timeout=10)
     require(hashlib.sha256(test.encode()).hexdigest() == test_digest, "QA 测试与管理员安装版本不一致")
-    for rel, body in ((GUEST, helper.read_bytes()), (GUEST_TEST, test.encode())):
+    fixture = installed / GUEST_FIXTURE
+    require(fixture.is_file() and fixture.resolve() == fixture
+            and fixture.read_text(encoding="utf8").strip() == git(
+                workflow, "--no-replace-objects", "show", f"{tip}:{SKILL}/{GUEST_FIXTURE}", timeout=10).strip(),
+            "QA 夹具与合并版本不一致")
+    for rel, body in ((GUEST, helper.read_bytes()), (GUEST_FIXTURE, fixture.read_bytes()), (GUEST_TEST, test.encode())):
         dest = root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(body)
@@ -90,34 +94,65 @@ def guest_suite(root, workflow, tip, installed, env, test_digest):
     return 1
 
 
-def frontend_suite(root, repo, tip, env, files):
+def regression_plan(repo, tip):
+    spec = policy.revision(repo, tip, policy.REGRESSION)
+    patterns = {
+        "frontend_inputs": r"[\w-]+(?:\.[\w-]+)*",
+        "script_inputs": r"[\w-]+\.mjs",
+        "public_scripts": r"public/[\w.-]+\.js",
+        "auth_triggers": r"(?:[\w-]+/)+[\w.-]+\.[jt]s",
+        "auth_tests": r"(?:[\w-]+/)+[\w.-]+\.test\.[jt]sx?",
+    }
+    require(isinstance(spec, dict) and spec.get("format") == "mtw-regression-v1"
+            and spec.keys() == {"format", "timeout", "unit_root", *patterns}
+            and type(spec["timeout"]) is int and 1 <= spec["timeout"] <= 180
+            and isinstance(spec["unit_root"], str) and re.fullmatch(r"[\w-]+(?:/[\w-]+)*", spec["unit_root"]),
+            "无效的回归配置")
+    for key, pattern in patterns.items():
+        paths = spec[key]
+        require(policy.titles(paths) and all(re.fullmatch(pattern, p) and not p.startswith("-")
+                                              and not p.endswith(".") for p in paths), "无效的回归输入")
+    unit = spec["unit_root"] + "/"
+    require(unit.split("/")[0] in spec["frontend_inputs"] and all(p.startswith(unit) for p in spec["auth_tests"]),
+            "回归用例不在单元测试目录")
+    layout = qa_project.revision_layout(repo, tip)
+    cases = isolated_qa.case_plan(repo, tip)
+    require(cases, "缺少同版本 QA 用例")
+    frontend, scripts = layout["frontend"], layout["scripts"]
+    inputs = [frontend + "/" + f for f in spec["frontend_inputs"] + spec["public_scripts"]]
+    extra = [scripts + "/" + name for name in spec["script_inputs"]]
+    auth = set(spec["auth_tests"])
+    return dict(frontend=frontend, paths=inputs + extra, timeout=spec["timeout"],
+                triggers=set(extra) | {frontend + "/" + p for p in (*auth, *spec["auth_triggers"])},
+                auth=auth, units={k: {unit + path for path in row["vitest"]}
+                                  for k, row in cases["suites"].items() if k in isolated_qa.VITEST})
+
+
+def frontend_suite(root, repo, tip, env, files, plan):
     src = root / "src"
-    isolated_qa.extract_paths(repo, src, tip, [
-        "frontend/src", "frontend/tests", "frontend/messages", "frontend/package.json",
-        "frontend/tsconfig.json", "frontend/vitest.config.ts", ":(glob)frontend/public/doki-*.js",
-        "scripts/qa-credentials.mjs"])
-    frontend = src / "frontend"
-    with isolated_qa.dependencies(frontend, repo / "frontend/node_modules", env):
-        return isolated_qa.run_vitest(frontend, env, files, root / "result.json", timeout=60)
+    isolated_qa.extract_paths(repo, src, tip, plan["paths"])
+    frontend = src / plan["frontend"]
+    modules = repo / plan["frontend"] / "node_modules"
+    require(modules.resolve() == modules, "前端依赖目录被重定向")
+    with isolated_qa.dependencies(frontend, modules, env):
+        return isolated_qa.run_vitest(frontend, env, files, root / "result.json", timeout=plan["timeout"])
 
 
-def suites(state, paths, workflow_paths):
-    if (state["repository"], state["branch"]) != DOKI:
+def suites(plan, paths, workflow_paths):
+    if not plan:
         return []
     selected = []
-    if paths.intersection({"scripts/qa-credentials.mjs", "frontend/tests/playwright/playwright.config.ts",
-                           *("frontend/" + path for path in AUTH_TESTS)}):
+    if paths.intersection(plan["triggers"]):
         selected.append("frontend_auth")
-    for suite, tests in isolated_qa.VITEST.items():
-        if any("frontend/tests/unit/" + path in paths and "tests/unit/" + path not in AUTH_TESTS
-               for path in tests):
+    for suite, tests in plan["units"].items():
+        if any(plan["frontend"] + "/" + path in paths for path in tests - plan["auth"]):
             selected.append(suite)
     if f"{SKILL}/{GUEST}" in workflow_paths and f"{SKILL}/{GUEST_TEST}" in workflow_paths:
         selected.append("guest_sdk")
     return selected
 
 
-def verify(home, binding, repos, tips, selected):
+def verify(home, binding, repos, tips, selected, plan):
     repo, workflow = repos
     installed = home / "releases" / binding["release"]
     checks = {}
@@ -132,12 +167,12 @@ def verify(home, binding, repos, tips, selected):
                 checks["guest_sdk"] = dict(status="passed", tests=count)
             except ERRORS as exc:
                 checks["guest_sdk"] = dict(status="failed", error=type(exc).__name__)
-        files = set(AUTH_TESTS if "frontend_auth" in selected else ())
+        files = set(plan["auth"] if "frontend_auth" in selected else ())
         for name in selected:
-            files.update("tests/unit/" + path for path in isolated_qa.VITEST.get(name, ()))
+            files.update(plan["units"].get(name, ()))
         if files:
             try:
-                count = frontend_suite(root, repo, tips[0], env, sorted(files))
+                count = frontend_suite(root, repo, tips[0], env, sorted(files), plan)
                 checks["vitest"] = dict(status="passed", tests=count, files=len(files))
             except ERRORS as exc:
                 checks["vitest"] = dict(status="failed", error=type(exc).__name__)
@@ -215,7 +250,8 @@ def check_one(home, state, binding, item, api, previous, authorize):
     result.update(project_commits=project[0], workflow_commits=workflow[0])
     if not project[0] or not workflow[0]:
         return result
-    selected = suites(state, project[1], workflow[1])
+    plan = regression_plan(repos[0], tips[0]) if (state["repository"], state["branch"]) == DOKI else None
+    selected = suites(plan, project[1], workflow[1])
     result["suites"] = selected
     if not selected:
         result["status"] = "uncovered"
@@ -227,7 +263,7 @@ def check_one(home, state, binding, item, api, previous, authorize):
 
     result["qa_releases"] = validate_live(selected)
     result["environment"] = "local_snapshot"
-    result["checks"] = verify(home, binding, repos, tips, selected)
+    result["checks"] = verify(home, binding, repos, tips, selected, plan)
     if validate_live(selected) != result["qa_releases"] or tips_for(state, repos) != tips:
         result["status"] = "stale"
     elif not result["checks"] or any(row["status"] != "passed" for row in result["checks"].values()):

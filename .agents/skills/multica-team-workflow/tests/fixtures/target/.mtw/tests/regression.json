@@ -1,0 +1,35 @@
+{
+  "format": "mtw-regression-v1",
+  "frontend_inputs": [
+    "src",
+    "tests",
+    "messages",
+    "package.json",
+    "tsconfig.json",
+    "vitest.config.ts"
+  ],
+  "public_scripts": [
+    "public/doki-analytics-config.js",
+    "public/doki-campaign.js",
+    "public/doki-session-dwell.js",
+    "public/doki-trial-events.js",
+    "public/doki-world-billing.js",
+    "public/doki-world-cozy-zh-tw.js",
+    "public/doki-world-input-history.js",
+    "public/doki-world-seo.js"
+  ],
+  "script_inputs": [
+    "qa-credentials.mjs"
+  ],
+  "auth_triggers": [
+    "tests/playwright/playwright.config.ts"
+  ],
+  "auth_tests": [
+    "tests/unit/auth/qa-credentials.test.ts",
+    "tests/unit/auth/google.test.ts",
+    "tests/unit/components/GuestWorldHeader.test.tsx",
+    "tests/unit/components/LoginDialogRecovery.test.tsx"
+  ],
+  "unit_root": "tests/unit",
+  "timeout": 60
+}

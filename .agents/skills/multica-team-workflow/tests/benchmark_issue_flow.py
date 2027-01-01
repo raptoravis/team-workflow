@@ -10,6 +10,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 import env_isolation  # noqa: F401
+from guide_samples import with_handbook
 import instructions
 import intake_handoff
 import native_dispatch as dispatch
@@ -21,6 +22,7 @@ from test_native_dispatch import FakeIO, SHA_TIP, make_config
 from test_qa_paths import catalog, path
 
 
+@with_handbook
 def measure_text(encoding):
     def size(text):
         return len(encoding.encode_ordinary(text)) if encoding else len(text)

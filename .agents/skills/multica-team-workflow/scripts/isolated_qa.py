@@ -1077,6 +1077,8 @@ def case_plan(repo, sha):
     require(isinstance(pw, dict) and policy.playwright_config(pw.get("config")) and pw.get("project") == "desktop"
             and type(pw.get("timeout_ms")) is int and 0 < pw["timeout_ms"] <= 160000, "invalid browser configuration")
     isolated_web.validate_fixtures(doc.get("fixtures"))
+    if "offline_playtest" in doc:
+        advisor_inputs(doc)
     return doc
 
 
@@ -1349,9 +1351,25 @@ def frontend_diagnostics(files, result, data=None, *, reason):
     )
 
 
-def run_h5_advisor_offline_chromium(frontend, env):
-    target = "internal-worlds/advisor-play.test.mjs"
-    result = run(["node", "--test", "--test-reporter=tap", target], frontend, env, timeout=180)
+def advisor_inputs(plan):
+    if not plan or "offline_playtest" not in plan:
+        return dict(vitest=["tests/unit/authoring/H5Advisor.test.tsx"],
+                    chromium="internal-worlds/advisor-play.test.mjs", timeout=180)
+    inputs = plan["offline_playtest"]
+    require(isinstance(inputs, dict) and set(inputs) == {"vitest", "chromium", "timeout"}
+            and policy.titles(inputs["vitest"]) and len(inputs["vitest"]) == 1
+            and re.fullmatch(r"[a-zA-Z0-9_][\w-]*/(?:[\w-]+/)*[\w.-]+\.test\.tsx?", inputs["vitest"][0])
+            and isinstance(inputs["chromium"], str)
+            and re.fullmatch(r"[a-zA-Z0-9_][\w-]*/(?:[\w-]+/)*[\w.-]+\.test\.mjs", inputs["chromium"])
+            and type(inputs["timeout"]) is int and 1 <= inputs["timeout"] <= 180,
+            "invalid offline playtest configuration")
+    return inputs
+
+
+def run_h5_advisor_offline_chromium(frontend, env, *, plan=None):
+    inputs = advisor_inputs(plan)
+    result = run(["node", "--test", "--test-reporter=tap", inputs["chromium"]], frontend, env,
+                 timeout=inputs["timeout"])
     output = result.stdout.decode("utf8", errors="replace")
     passed = re.findall(r"^ok [0-9]+ - (.+)$", output, flags=re.MULTILINE)
     missing = sorted(set(H5_ADVISOR_CHROMIUM_CASES) - set(passed))
@@ -1368,8 +1386,8 @@ def run_h5_advisor_offline_chromium(frontend, env):
                 chromium_evidence="offline_synthetic_works", chromium_fault_injection_verified=True)
 
 
-def run_h5_advisor_source_review_frontend(frontend, env):
-    files = ["tests/unit/authoring/H5Advisor.test.tsx"]
+def run_h5_advisor_source_review_frontend(frontend, env, *, plan=None):
+    files = advisor_inputs(plan)["vitest"]
     report = frontend.parent / "h5-advisor-frontend.json"
     count = run_vitest(frontend, env, files, report, test_names=H5_ADVISOR_FRONTEND_TESTS)
     require(count == len(H5_ADVISOR_FRONTEND_TESTS), "incomplete h5-advisor frontend evidence")
@@ -1944,17 +1962,17 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                 if case == H5_ADVISOR_SOURCE_REVIEW:
                     phase = "h5-advisor-frontend"
                     with dependencies(frontend, modules, env):
-                        row.update(run_h5_advisor_source_review_frontend(frontend, env))
+                        row.update(run_h5_advisor_source_review_frontend(frontend, env, plan=plan))
                 if case == H5_ADVISOR_OFFLINE_PLAYTEST:
                     phase = "h5-advisor-offline-vitest"
-                    files = ["tests/unit/authoring/H5Advisor.test.tsx"]
+                    files = advisor_inputs(plan)["vitest"]
                     report = frontend.parent / "h5-advisor-offline-vitest.json"
                     with dependencies(frontend, modules, env):
                         count = run_vitest(frontend, env, files, report, test_names=H5_ADVISOR_OFFLINE_FRONTEND_CASES)
                         row.update(frontend_vitest=count, frontend_cases=list(H5_ADVISOR_OFFLINE_FRONTEND_CASES),
                                    backend_browser_integration_verified=False, linux_privilege_drop_verified=False)
                         phase = "h5-advisor-offline-chromium"
-                        row.update(run_h5_advisor_offline_chromium(frontend, env))
+                        row.update(run_h5_advisor_offline_chromium(frontend, env, plan=plan))
                 if case == "loopback-assets":
                     with dependencies(frontend, modules, env):
                         row.update(run_loopback(src, python, env))

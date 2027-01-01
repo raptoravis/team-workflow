@@ -5,6 +5,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
 import isolated_qa
@@ -12,6 +13,7 @@ import qa_paths
 
 
 class LegacyNameGuidanceContract(unittest.TestCase):
+    @with_handbook
     def test_doki_qa_instructions_specify_legacy_name_contract(self):
         scope = dict(repository="github.com/raptoravis/dokiworlds", branch="dev")
         text = instructions.doki_qa_instructions(scope, "D:/repo", "D:/runtime")

@@ -2,6 +2,8 @@
 from pathlib import Path
 import sys
 import unittest
+import json
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
@@ -13,7 +15,10 @@ class OfflineSupplement(unittest.TestCase):
     def test_guide_preserves_both_trees_and_the_real_gate(self):
         claim = dict(role="verify", stage="mtw:verify:stage-1", prior_run_ids=["first"])
         meta = dict(mtw_native_retry_run="first")
-        text = native_verify.offline_supplement(*DOKI, claim, meta)["offline_supplement"]
+        path = Path(__file__).parent / "fixtures/target/.mtw/verify/offline.json"
+        with patch("project_policy.revision", return_value=json.loads(path.read_text(encoding="utf8"))) as fetch:
+            text = native_verify.offline_supplement(*DOKI, claim, meta, repo="repo", base="a"*40)["offline_supplement"]
+            fetch.assert_called_once_with("repo", "a"*40, ".mtw/verify/recipes.json")
         for term in ("仅 Doki 可离线的扩展 pytest", "相同隔离条件实测 BASE 和候选",
                      "排除 **/.env*、**/*.key、**/*.pem", "isolated_qa.clean_env",
                      "APP_ENV=local", "PYTHON_DOTENV_DISABLED=1", "isolated_guard.py",

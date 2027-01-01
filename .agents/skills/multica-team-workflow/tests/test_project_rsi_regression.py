@@ -56,6 +56,8 @@ class RegressionTests(unittest.TestCase):
                 return ["c"*40], {"scripts/qa-credentials.mjs"}
             return ["d"*40], {reg.SKILL + "/" + rel for rel in (reg.GUEST_TEST, reg.GUEST)}
         self.match = self.enterContext(patch.object(reg, "linked", side_effect=linked))
+        self.enterContext(patch.object(reg, "regression_plan",
+                                       return_value=dict(triggers={"scripts/qa-credentials.mjs"}, units={})))
         self.tests = self.enterContext(patch.object(reg, "verify", return_value=self.result))
 
     def test_exact_id_only_and_reverted_files_are_not_evidence(self):

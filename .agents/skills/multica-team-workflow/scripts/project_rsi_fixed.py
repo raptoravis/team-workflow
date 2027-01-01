@@ -18,15 +18,6 @@ from resources import save
 from runtime_bundle import _release_files, _version
 
 
-# Registration by a repair candidate alone must not confer automatic recovery.
-RECOVERABLE = {
-    ("v3-post-action-npc-reaction-english-opening", "guest-action-save", "guest"): "guest-action-save",
-    ("v3-objective-route-recap", "chapter-travel-scope", "gameplay"): "chapter-travel",
-    ("guest-trial-save-transfer", "legacy-sqlite-migration", "gameplay"): "legacy-sqlite-migration",
-    ("doki-cli-sdk-authoring", "loopback-asset-origin", "creator"): "loopback-assets",
-}
-
-
 def fixed_case(state, item):
     if (state["repository"], state["branch"]) != qa_paths.DOKI or not scoped(item, state):
         return None
@@ -41,15 +32,14 @@ def fixed_case(state, item):
     if not path or len(features) != 1:
         return None
     fid = features[0]
-    case = RECOVERABLE.get((fid, path["id"], path["profile"]))
     focus = description.partition("**实测路径**：")[2].partition("## 通过条件")[0]
-    if not case:
-        return None
     claim = obj((item.get("metadata") or {}).get("mtw_native_claim"))
     binding = qa_paths.worker_binding(state.get("repo_dir"), item, claim)
+    case = qa_paths.isolated_case(fid, path, [], binding)
+    if not case or qa_paths.dispatch_policy(binding)["recovery"].get(case) != path["profile"]:
+        return None
     if (qa_paths.requirements(fid, path, focus, True, binding)
-            or qa_paths.isolated_case(fid, path, [], binding) != case
-            or isolated_qa.SCOPE.get(case) != (fid, path["id"])):
+            or (not binding and isolated_qa.SCOPE.get(case) != (fid, path["id"]))):
         return None
     return case
 
@@ -91,12 +81,13 @@ def verify(repo, case, sha):
     with contextlib.redirect_stdout(io.StringIO()):
         result = isolated_qa.execute(repo, [case], expected_sha=sha)
     row = result["cases"][case]
-    expected = isolated_qa.FIXED_CASES[case]
+    plan = isolated_qa.case_plan(repo, sha)
+    expected = plan["suites"][case]["expected"] if plan else isolated_qa.FIXED_CASES[case]
     if case == isolated_qa.QUEST_GATES:
         browser = row["browser"]
         require(browser == dict(surface="isolated_npc_action_cards", current="enabled", wrong_node="hidden",
                                 lock_reason_parity=True, console_errors=[], unexpected_http=[]), "浏览器证据不完整")
-    require(len(expected) == {isolated_qa.QUEST_GATES: 2, "chapter-travel": 7, "legacy-sqlite-migration": 8, "loopback-assets": 1, "guest-action-save": 11}[case]
+    require(expected
             and result["passed"] is True and result["environment"] == "isolated"
             and result["version"]["mode"] == "local" and result["version"]["deployed_sha"] == sha
             and row["passed"] is True and row["pytest"] == len(expected)

@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import doki_story as story
 import instructions
@@ -200,6 +201,7 @@ class StoryTests(unittest.TestCase):
         self.assertNotIn("should-never-appear", json.dumps(result))
         self.assertFalse(story.publication(data, {}, "unique")["playability"])
 
+    @with_handbook
     def test_doki_guidance_preserves_real_generation_and_issuebot_handoff(self):
         text = instructions.doki_qa_instructions(self.state, ".", ".")
         for marker in ("freeStoryIssue", "qa.firstStory", "qa.storyEvidence()", "实扣 0", "禁止重放",

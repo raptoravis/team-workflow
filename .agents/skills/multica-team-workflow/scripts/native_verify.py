@@ -28,6 +28,7 @@ from verification_receipt import Receipt, _file_hash
 from native_admission import (GitHubReadUnavailable, comparison_is_ancestor, negative_checks,
                               source_type_blocker, stage_one_blocker)
 import project_checks
+from check_runtime import gate_policy
 from checks import load_checks_spec, select_commands_for_paths
 from native_contract import (
     CATALOG_LABEL,
@@ -373,20 +374,20 @@ class VerifyIO:
         return self._run_cmd(cwd, command, log_file, timeout=timeout)
 
 
-def offline_supplement(repository, branch, claim, meta):
+def offline_supplement(repository, branch, claim, meta, *, repo=None, base=None):
     """A bounded hint for a supplemental check, never a substitute for the verified gate."""
     from qa_paths import DOKI
     rid = meta.get("mtw_native_retry_run")
     if ((repository, branch) != DOKI or not rid or rid not in (claim.get("prior_run_ids") or [])
             or claim.get("stage") != "mtw:verify:stage-1" or claim.get("role") != "verify"):
         return {}
-    return {"offline_supplement": (
-        "仅 Doki 可离线的扩展 pytest（如 test_tool_options_observation.py）用相同隔离条件实测 BASE 和候选。"
-        "头像 POST 超时先隔离后台画像外联。用 git archive 导出两棵完整树，排除 **/.env*、**/*.key、**/*.pem。"
-        "按受管 isolated_qa.clean_env 用临时 HOME、APP_ENV=local、PYTHON_DOTENV_DISABLED=1、项目测试 SQLite 和锁定依赖。"
-        "在各自 backend 用 python -I -B <同版本脚本目录>/isolated_guard.py <隔离根目录> -q --tb=short <原用例> 禁网复测。"
-        "保留原断言、超时和失败证据，禁改环境文件、跳过用例或代替 run-checks、真实联验。BASE 过而候选败报 reject/regression。"
-    )}
+    import project_policy as policy
+    if not repo or not base:
+        return {}
+    recipes = policy.revision(repo, base, policy.RECIPES)
+    if recipes is None or "offline_supplement" not in recipes:
+        return {}
+    return {"offline_supplement": policy.guidance(recipes["offline_supplement"])}
 
 
 class NativeVerifier:
@@ -1219,7 +1220,9 @@ class NativeVerifier:
             from worker_context import recent_threads, recovery_hint
             discussion = recent_threads(self.io.cli, self.issue_id, pinned_comments=ctx["issue"].get("pinned_comments"))
             discussion.update(recovery_hint(claim, meta))
-            discussion.update(offline_supplement(self.repository, self.branch, claim, meta))
+            candidate = parse_candidate(meta.get("mtw_candidate"))
+            discussion.update(offline_supplement(self.repository, self.branch, claim, meta,
+                                                  repo=ctx.get("worktree"), base=(candidate or {}).get("base")))
             import work_handoff
             discussion.update(work_handoff.context(ctx["issue"]))
             discussion.update(work_handoff.guidance("verify"))
@@ -1534,13 +1537,14 @@ class NativeVerifier:
         def run_one(idx, cmd):
             log_file = ev_dir / f"{idx:02d}-check.log"
             if npm_idx is not None and idx == npm_idx and cache and cache.npm_ready():
-                log_file.write_text("npm ci reused after dependency integrity check\n", encoding="utf8")
+                log_file.write_text("Reused dependencies after integrity check\n", encoding="utf8")
                 return dict(index=idx, command=cmd, exit_code=0, passed=True, duration_seconds=0,
                             log_file=str(log_file), tail=[], reused="npm")
             if npm_idx is not None and idx == npm_idx and cache:
                 cache.invalidate("npm.json")
             try:
-                rc, elapsed, tail = self.io.run_cmd(worktree, cmd, str(log_file), timeout=3600)
+                with gate_policy(spec if self.runtime_home else None):
+                    rc, elapsed, tail = self.io.run_cmd(worktree, cmd, str(log_file), timeout=3600)
             except subprocess.TimeoutExpired:
                 return dict(index=idx, command=cmd, exit_code=124, passed=False, duration_seconds=3600,
                             log_file=str(log_file), tail=[], timed_out=True)

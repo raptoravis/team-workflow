@@ -9,6 +9,7 @@ from pathlib import Path
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 from test_native_dispatch import FakeIO, SHA_BASE, SHA_TIP, make_config, nd, scope_digest
 
 import feature_catalog
@@ -531,6 +532,7 @@ class QAPathTests(unittest.TestCase):
         self.assertEqual(rec["retry_at"], 2000 + 86400)
         self.assertEqual(qa_paths.retry_record(rec, "wait_account", "other", 3000)["count"], 1)
 
+    @with_handbook
     def test_policy_and_runtime_agree(self):
         worker = instructions.worker_template("multica-qabot-runner", "qa", doki=True)
         import dispatch_runtime

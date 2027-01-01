@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 import dispatch_runtime
 import instructions
 import qa_history
@@ -107,6 +108,7 @@ class QAProgress(unittest.TestCase):
         self.assertEqual(dispatch(io)["dispatched"], 1)
         self.assertNotEqual(meta["mtw_ticket"], ticket)
 
+    @with_handbook
     def test_guide_uses_verified_claim_and_no_extra_remote_read(self):
         io = catalog([path("account-profile")], fid="account-settings-privacy")
         io.agents[0]["instructions"] += "\n" + "\n".join(
@@ -124,6 +126,9 @@ class QAProgress(unittest.TestCase):
         result = worker_context.context(io.cli, args)
         self.assertEqual(io.calls, calls)
         guide = result.pop("qa_guide")
+        common = result.pop("qa_handbook")
+        self.assertIn('openQA("D:/QA repo"', common)
+        self.assertNotIn("--case account-profile", common)
         self.assertEqual(result, initial)
         self.assertIn('--repo-dir "D:/QA repo" --case account-profile', guide)
         self.assertNotIn("browser-session-exchange", guide)
@@ -134,6 +139,7 @@ class QAProgress(unittest.TestCase):
                 worker_context.context(io.cli, args)
             choose.assert_not_called()
 
+    @with_handbook
     def test_guide_has_closed_keys_and_isolated_paths_require_matching_ticket(self):
         scripts = PurePosixPath("/qa/scripts")
         claim = dict(role="qa", qa_paths=1)
@@ -170,6 +176,7 @@ class QAProgress(unittest.TestCase):
                         self.assertFalse(guide(*k))
         self.assertFalse(guide("legacy", "unknown", extra="--case account-profile"))
 
+    @with_handbook
     def test_installed_prompt_and_one_procedure_are_smaller_than_the_reference_catalog(self):
         scope = dict(repository=qa_paths.DOKI[0], branch=qa_paths.DOKI[1])
         repo, scripts = Path.cwd(), Path.cwd() / "scripts"

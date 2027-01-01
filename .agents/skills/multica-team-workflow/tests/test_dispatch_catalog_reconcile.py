@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+from guide_samples import with_handbook
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import feature_catalog
 import instructions
@@ -30,6 +31,7 @@ class DispatchCatalogReconcile(unittest.TestCase):
                     upgraded['private_backend_qa'] = True
                 self.assertTrue(qa_paths.supplemental_supported(upgraded, case))
 
+    @with_handbook
     def test_qa_instructions_and_featurebot_guard_coexist(self):
         scope = dict(repository=qa_paths.DOKI[0], branch=qa_paths.DOKI[1])
         text = instructions.doki_qa_instructions(scope, Path.cwd(), Path(__file__).resolve().parents[1] / "scripts")

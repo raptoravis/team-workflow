@@ -12,6 +12,7 @@ import time
 from check_runtime import (BACKEND_LANE, BATCH, CheckCache, DevProgress, FRONTEND, FRONTEND_LANE, check_environment,
                            digest, execute as parallel_execute, parallel_plan, transient_install)
 import project_checks
+from check_runtime import gate_policy
 from checks import load_checks_spec, select_commands_for_paths
 from dispatch_runtime import (
     git_changed_paths,
@@ -65,7 +66,7 @@ def _known_scoped_lanes_only(spec):
 def _project_plan(spec, paths, existing, full, safe):
     commands = [cmd for _, cmd in full["steps"]]
     lanes = spec.get("lanes")
-    full.update(project=True, parallel=project_checks.parallel_indices(commands, lanes),
+    full.update(project=True, release_gate=spec.get("release_gate"), parallel=project_checks.parallel_indices(commands, lanes),
                 installer=lanes["frontend"][0] if spec.get("cache") else None)
     focus = spec.get("focus")
     if not safe or not focus or len(paths) > 16:
@@ -315,7 +316,8 @@ def execute(selected, before, evidence, validate, *, run=run_step, cache=None):
             else:
                 if install:
                     cache.invalidate("npm.json")
-                step_rc = run(cwd, cmd, log)
+                with gate_policy(selected):
+                    step_rc = run(cwd, cmd, log)
                 if install and step_rc == 0:
                     cache.remember_npm()
         except subprocess.TimeoutExpired:
