@@ -243,10 +243,12 @@ def cli_regression(repo, plan=None):
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             timeout=plan.get("runner", {}).get("cli_timeout", 240))
     lines = result.stdout.decode("utf8", errors="replace").splitlines()
-    passed = [line for line in lines if re.match(r"^ok \d+ - ", line)]
+    # Node includes both parents and nested tests in the final TAP totals.
+    passed = [line.lstrip() for line in lines if re.match(r"^(?:    )*ok \d+ - ", line)]
+    rejected = any(re.match(r"^\s*not ok\b", line) for line in lines)
     count = len(passed)
     summary = [f"# tests {count}", f"# pass {count}", "# fail 0", "# cancelled 0", "# skipped 0", "# todo 0"]
-    if (result.returncode or count < cli["minimum"] or any(lines.count(row) != 1 for row in summary)
+    if (result.returncode or rejected or count < cli["minimum"] or any(lines.count(row) != 1 for row in summary)
             or any(sum(line.split(" - ", 1)[1].startswith(case) for line in passed) != 1 for case in cli["required"])):
         raise ValueError(f"CLI suite failed or incomplete (exit {result.returncode}, passed {count})")
     return count
