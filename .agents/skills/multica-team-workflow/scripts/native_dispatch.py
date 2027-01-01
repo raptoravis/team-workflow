@@ -7040,6 +7040,7 @@ class NativeDispatcher:
         if catalog_read_identity(self.config, index_path, data, allow_scope_migration=True) is None:
             raise ValueError("Invalid feature catalog identity")
         self._qa_profile_rules = qa_paths.profile_rules(data, lambda name: self._gh_read_file_at_sha(sha, name))
+        self._qa_bindings = qa_paths.case_rules(data, lambda name: self._gh_read_file_at_sha(sha, name))
         self._exploration_policy = exploration_policy.policy_from_catalog(data)
         catalog_scope = data["scope"]
         if data["format"] == "mtw-features-v1":
@@ -7404,7 +7405,8 @@ class NativeDispatcher:
                 if not fid or fid in uncertain:
                     continue
                 try:
-                    paths = qa_paths.paths_for(feat, doki, getattr(self, "_qa_profile_rules", None))
+                    paths = qa_paths.paths_for(feat, doki, getattr(self, "_qa_profile_rules", None),
+                                               getattr(self, "_qa_bindings", None))
                 except ValueError:
                     self._block(self.control_id, "invalid_qa_paths:" + fid)
                     continue
@@ -7413,13 +7415,15 @@ class NativeDispatcher:
                     if exploration_policy.path_archive_reason(policy, fid, path):
                         continue
                     key = (fid, path["id"] if path else None)
-                    requested = qa_paths.isolated_case(fid, path, path["requires"] if path else []) if doki else None
+                    requested = qa_paths.isolated_case(fid, path, path["requires"] if path else [],
+                                                      getattr(self, "_qa_bindings", None)) if doki else None
                     capable = any(qa_paths.runner_supported(w, requested) for w in self._pool_status.get("qa", []))
                     if requested in qa_paths.FIXED_RUNNERS and not capable:
                         missing = ["isolated_qa:" + requested]
                         gaps[f"{fid}/{path['id']}"] = missing
                         continue
-                    sup = qa_paths.supplemental_case(fid, path, path["requires"] if path else []) if doki else None
+                    sup = qa_paths.supplemental_case(fid, path, path["requires"] if path else [],
+                                                      getattr(self, "_qa_bindings", None)) if doki else None
                     sup_capable = any(qa_paths.supplemental_supported(w, sup) for w in self._pool_status.get("qa", [])) if sup else False
                     if sup and not sup_capable:
                         gaps[f"{fid}/{path['id']}"] = ["isolated_qa:" + sup]
@@ -7463,7 +7467,8 @@ class NativeDispatcher:
         reg_line = f"- **回归用例 ID**：`{reg['id']}`（优先级 {reg['priority']}）\n" if isinstance(reg, dict) else ""
         fixed_case = None
         if (self.repository, self.branch) == qa_paths.DOKI:
-            fixed_case = qa_paths.isolated_case(fid, target.get("path"), (target.get("path") or {}).get("requires", []))
+            fixed_case = qa_paths.isolated_case(fid, target.get("path"), (target.get("path") or {}).get("requires", []),
+                                                 getattr(self, "_qa_bindings", None))
         is_backend_path = fixed_case in {"chapter-travel", "legacy-sqlite-migration", "guest-action-save"}
         is_cli_surface = self.config.get("qa_surface") == "cli" or is_backend_path
         default_expected = (
@@ -7650,9 +7655,12 @@ class NativeDispatcher:
         return self.config.get("qa_deploy_precheck") is True and (self.repository, self.branch) == qa_paths.DOKI
 
     def _verified_deployment(self, tip):
-        from testbot_deploy import deployment, github_version
+        from testbot_deploy import deployment, github_version, deploy_spec
         try:
-            live = github_version(deployment(), tip, lambda path: self._read_github("api", f"repos/{self.repo}/{path}"))
+            def remote(path):
+                return self._read_github("api", f"repos/{self.repo}/{path}")
+            spec = deploy_spec(self.config.get("repo_dir"), tip, remote)
+            live = github_version(deployment(spec), tip, remote)
             if live != tip:
                 self._note("catalog_only", tip=tip, deployed=live)
             return live

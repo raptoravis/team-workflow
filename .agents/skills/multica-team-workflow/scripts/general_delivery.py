@@ -10,6 +10,7 @@ from dispatch_runtime import _paths
 from general_quality import ancestry, closed, labels, local_tip, time_of
 from multica_api import load, parallel_reads
 from native_contract import CONTROL_LABEL, parse_candidate, scope_digest, valid_sha
+import project_policy as policy
 from qa_paths import DOKI
 from setup_workflow import git
 
@@ -163,10 +164,12 @@ def live_commit(state, branch, info):
 
 
 def deploy_info(branch, state):
-    host = {"dev": "dev.aimeng.ai", "test": "test.aimeng.ai", "master": "aimeng.ai"}[branch]
+    spec = policy.deployment(state["_deployment"]) if "_deployment" in state else policy.for_summary(state)
+    endpoint = spec["environments"][branch]
+    host = endpoint["host"]
     connection = HTTPSConnection(host, timeout=6)
     try:
-        connection.request("GET", "/api/deploy-info", headers={"Cache-Control": "no-cache"})
+        connection.request("GET", endpoint["path"], headers={"Cache-Control": "no-cache"})
         response = connection.getresponse()
         if response.status != 200:
             return None
@@ -209,7 +212,13 @@ def release_evidence(state, home, now, api=github):
         evidence = {}
         warnings.append("部署回执无效")
     if (state["repository"], state["branch"]) == DOKI:
-        probes = parallel_reads({env: lambda key=env: deploy_info(key, state) for env in ("dev", "test", "master")})
+        try:
+            spec = policy.for_summary(state)
+        except READ_ERRORS:
+            warnings.append("未能核实目标仓库的部署配置")
+            spec = {"environments": {}}
+        state = dict(state, _deployment=spec)
+        probes = parallel_reads({env: lambda key=env: deploy_info(key, state) for env in spec["environments"]})
         for env, tip in probes.items():
             if tip:
                 if evidence.get(env, {}).get("commit") != tip:
@@ -220,7 +229,7 @@ def release_evidence(state, home, now, api=github):
     workflows = {}
     branches = {state["branch"], *evidence}
     if (state["repository"], state["branch"]) == DOKI:
-        branches.update(("test", "master"))
+        branches.update(spec["environments"])
     try:
         runs = api(state, "actions/runs?per_page=100")["workflow_runs"]
         for run in runs:

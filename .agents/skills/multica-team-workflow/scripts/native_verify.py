@@ -1056,7 +1056,8 @@ class NativeVerifier:
         paths = self._stage2_paths(ctx["worktree"], candidate["base"], candidate["tree"]) if ctx["stage"] == "mtw:verify:stage-1" else ()
         return [dict(recipe, ticket=ctx["ticket"], candidate=candidate["raw"],
                      target=target["head"], tree=target["tree"])
-                for recipe in select(self.repository, self.branch, ctx["issue"], ctx["stage"], candidate, paths=paths)]
+                for recipe in select(self.repository, self.branch, ctx["issue"], ctx["stage"], candidate, paths=paths,
+                                     repo=ctx["worktree"])]
 
     def preflight(self, *, auto_report=False):
         ctx = self._load_context()

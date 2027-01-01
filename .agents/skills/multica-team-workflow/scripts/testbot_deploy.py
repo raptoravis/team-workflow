@@ -10,16 +10,24 @@ import subprocess
 import tempfile
 import time
 
+import project_policy as policy
 from runtime_bundle import installed_home
 
 
 DOKI = "github.com/raptoravis/dokiworlds"
-HOST = "dev.aimeng.ai"
+HOST = policy.APPROVED_HOSTS["dev"]
 LOCAL_HOST = "127.0.0.1"
 
 
-def local_mode():
-    return os.environ.get("MTW_DOKI_DEPLOY_TARGET", "local").strip().lower() != "remote"
+def local_mode(spec=None):
+    default = (spec or {}).get("default_mode", "local")
+    return os.environ.get("MTW_DOKI_DEPLOY_TARGET", default).strip().lower() != "remote"
+
+
+def deploy_spec(repo, base, remote=None):
+    return policy.deployment(policy.revision(repo, base, policy.DEPLOY, remote=remote))
+
+
 CASES = {
     "account.spec.ts": (
         "deploy: email login + /api/auth/me",
@@ -63,14 +71,15 @@ def is_dev(repo):
     return state["branch"] == "dev"
 
 
-def deployment():
+def deployment(spec=None):
+    endpoint = policy.environment(spec or policy.deployment())
     last_exc = None
     for attempt in range(2):
         if attempt > 0:
             time.sleep(1.0)
-        conn = HTTPSConnection(HOST, timeout=12)
+        conn = HTTPSConnection(endpoint["host"], timeout=12)
         try:
-            conn.request("GET", "/api/deploy-info", headers={"Cache-Control": "no-cache", "Pragma": "no-cache"})
+            conn.request("GET", endpoint["path"], headers={"Cache-Control": "no-cache", "Pragma": "no-cache"})
             response = conn.getresponse()
             if response.status in (502, 503, 504) and attempt == 0:
                 last_exc = ValueError(f"Deployment lookup HTTP {response.status}")
@@ -130,13 +139,15 @@ def github_version(info, tip, read):
 
 
 def require_version(repo, base, git):
-    if local_mode():
+    spec = deploy_spec(repo, base)
+    ref = "refs/heads/" + spec["target"]
+    if local_mode(spec):
         if not isinstance(base, str) or not re.fullmatch("[0-9a-f]{40}", base):
             raise ValueError("Invalid target base commit")
-        if git(repo, "ls-remote", "--exit-code", "origin", "refs/heads/dev").split() != [base, "refs/heads/dev"]:
+        if git(repo, "ls-remote", "--exit-code", "origin", ref).split() != [base, ref]:
             raise ValueError("origin/dev changed during verification")
         return base
-    commit = _version(deployment(), base)
+    commit = _version(deployment(spec), base)
     live = git(repo, "rev-parse", "--disambiguate=" + commit)
     if not re.fullmatch("[0-9a-f]{40}", live) or not live.startswith(commit):
         raise ValueError("Cannot resolve dev deployment")
@@ -150,7 +161,7 @@ def require_version(repo, base, git):
         if (fields[-1] or len(fields) < 3 or len(fields) % 2 != 1
                 or not all(map(_catalog_path, fields[1::2]))):
             raise ValueError("Wait for dev deployment: non-catalog changes")
-    if git(repo, "ls-remote", "--exit-code", "origin", "refs/heads/dev").split() != [base, "refs/heads/dev"]:
+    if git(repo, "ls-remote", "--exit-code", "origin", ref).split() != [base, ref]:
         raise ValueError("origin/dev changed during verification")
     return commit
 
@@ -161,7 +172,7 @@ def qa_versions(repo):
 
     if repository_id(repo) != DOKI:
         raise ValueError("Unexpected QA origin")
-    ref = "refs/heads/dev"
+    ref = "refs/heads/" + policy.deployment()["target"]
 
     def head():
         sha, branch = git(repo, "ls-remote", "--exit-code", "origin", ref, timeout=20).split()
@@ -169,10 +180,14 @@ def qa_versions(repo):
             raise ValueError("Unexpected QA ref")
         return sha
 
+    def remote(path):
+        return github({"repository": DOKI}, path)
+
     tip = head()
-    if local_mode():
+    spec = deploy_spec(repo, tip, remote=remote)
+    if local_mode(spec):
         return dict(catalog_sha=tip, deployed_sha=tip, mode="local")
-    live = github_version(deployment(), tip, lambda path: github({"repository": DOKI}, path))
+    live = github_version(deployment(spec), tip, remote)
     if head() != tip:
         raise ValueError("origin/dev changed during verification")
     return dict(catalog_sha=tip, deployed_sha=live)
@@ -187,24 +202,24 @@ def _iter_specs(suites):
             yield from _iter_specs(suite["suites"])
 
 
-def validate_results(data):
+def validate_results(data, required=REQUIRED, project="chromium"):
     stats = data["stats"]
-    if (data.get("errors") != [] or stats.get("expected") != len(REQUIRED)
+    if (data.get("errors") != [] or stats.get("expected") != len(required)
             or any(stats.get(key) != 0 for key in ("unexpected", "flaky", "skipped"))):
         raise ValueError("Online E2E failed, skipped, flaky or incomplete")
     seen = set()
     for spec in _iter_specs(data.get("suites")):
         key = (spec["file"], spec["title"])
-        if key not in REQUIRED or key in seen or not spec["ok"] or len(spec["tests"]) != 1:
+        if key not in required or key in seen or not spec["ok"] or len(spec["tests"]) != 1:
             raise ValueError("Unexpected or duplicate online E2E case")
         test = spec["tests"][0]
         results = test["results"]
-        if (test["projectName"] != "chromium" or test["expectedStatus"] != "passed"
+        if (test["projectName"] != project or test["expectedStatus"] != "passed"
                 or test["status"] != "expected" or len(results) != 1
                 or results[0]["status"] != "passed" or results[0]["retry"] != 0):
             raise ValueError("Online E2E requires first-attempt passes")
         seen.add(key)
-    if seen != REQUIRED:
+    if seen != required:
         raise ValueError("Missing mandatory online E2E cases")
 
 
@@ -249,21 +264,44 @@ def _classify_e2e_failure(spec):
     return dict(case=spec.get("title", ""), location=location, kind=kind)
 
 
+def online_policy(repo, base):
+    doc = policy.revision(repo, base, policy.GATES)
+    if doc is None:
+        return "frontend", "tests/playwright/playwright.config.deploy.ts", "chromium", REQUIRED, SUITE_ID
+    cfg = doc.get("online")
+    if (doc.get("format") != "mtw-gates-v1" or not isinstance(cfg, dict)
+            or not policy.component(doc.get("frontend"))
+            or not policy.playwright_config(cfg.get("config")) or cfg.get("project") != "chromium"
+            or not isinstance(cfg.get("cases"), dict)):
+        raise ValueError("Invalid online gates")
+    required = set()
+    for file, titles in cfg["cases"].items():
+        if (not policy.spec_name(file) or not policy.titles(titles)):
+            raise ValueError("Invalid online spec")
+        required.update((file, title) for title in titles)
+    if not REQUIRED <= required or len(required) > 128:
+        raise ValueError("Missing mandatory online test")
+    return doc["frontend"], cfg["config"], cfg["project"], required, policy.digest(doc)
+
+
 def online(repo, base, git):
     before = require_version(repo, base, git)
-    use_local = local_mode()
+    spec = deploy_spec(repo, base)
+    endpoint = policy.environment(spec)
+    use_local = local_mode(spec)
+    frontend, config, project, required, suite_id = online_policy(repo, base)
     server = None
     if use_local:
         import doki_local_server
         server = doki_local_server.ensure(repo, base, holder_pid=os.getpid())
         url = server["origin"]
         host_tag = LOCAL_HOST
-        if doki_local_server.probe_deploy_info(server["frontend_port"], base) is None:
+        if doki_local_server.probe_deploy_info(server["frontend_port"], base, path=server.get("deploy_path", "/api/deploy-info")) is None:
             doki_local_server.release(server["lease_id"])
             raise ValueError("Local DokiWorlds server version mismatch before E2E")
     else:
-        url = "https://" + HOST
-        host_tag = HOST
+        host_tag = endpoint["host"]
+        url = "https://" + host_tag
     try:
         with tempfile.TemporaryDirectory(prefix="mtw-online-") as tmp:
             report = Path(tmp) / "report.json"
@@ -276,23 +314,23 @@ def online(repo, base, git):
                        PLAYWRIGHT_JSON_OUTPUT_FILE=str(report), E2E_POSTHOG_ACCEPTANCE="0", CI="1",
                        NO_PROXY=local_no_proxy, no_proxy=local_no_proxy)
             env.pop("E2E_PACK_ID", None)
-            titles = "(?:" + "|".join(re.escape(title) for _, title in sorted(REQUIRED)) + ")$"
+            titles = "(?:" + "|".join(re.escape(title) for _, title in sorted(required)) + ")$"
             cmd = ["node", "node_modules/@playwright/test/cli.js", "test",
-                   "--config=tests/playwright/playwright.config.deploy.ts", "--project=chromium",
+                   "--config=" + config, "--project=" + project,
                    "--workers=1", "--retries=0", "--reporter=json", "--output", str(Path(tmp) / "out"),
-                   "--grep", titles, *[re.escape(file) + "$" for file in CASES]]
+                   "--grep", titles, *[re.escape(file) + "$" for file in sorted({f for f, _ in required})]]
             # Raw traces and assertion messages may contain session data. Emit only sanitized case summaries.
             for attempt in range(2):
                 report.unlink(missing_ok=True)
-                result = subprocess.run(cmd, cwd=repo / "frontend", env=env, timeout=600,
+                result = subprocess.run(cmd, cwd=policy.directory(repo, frontend), env=env, timeout=600,
                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if not report.is_file():
                     raise ValueError(f"Online E2E report missing (exit {result.returncode})")
                 data = json.loads(report.read_text(encoding="utf8"))
                 failed_specs = [spec for spec in _iter_specs(data.get("suites"))
-                                if not spec["ok"] and (spec["file"], spec["title"]) in REQUIRED]
+                                if not spec["ok"] and (spec["file"], spec["title"]) in required]
                 if not result.returncode and not failed_specs:
-                    validate_results(data)
+                    validate_results(data, required, project)
                     break
                 details = [_classify_e2e_failure(spec) for spec in failed_specs]
                 top_errors = [
@@ -310,12 +348,12 @@ def online(repo, base, git):
                 raise ValueError(f"Online E2E exit {result.returncode}, failed cases: {failed}, diagnostics: {details}")
         if use_local and server is not None:
             import doki_local_server
-            if doki_local_server.probe_deploy_info(server["frontend_port"], base) is None:
+            if doki_local_server.probe_deploy_info(server["frontend_port"], base, path=server.get("deploy_path", "/api/deploy-info")) is None:
                 raise ValueError("Local DokiWorlds server version mismatch after E2E")
         after = require_version(repo, base, git)
         if after != before:
             raise ValueError("Deployment changed during online E2E")
-        return dict(host=host_tag, base=base, version=before, suite=SUITE_ID, passed=len(REQUIRED))
+        return dict(host=host_tag, base=base, version=before, suite=suite_id, passed=len(required))
     finally:
         if server is not None:
             import doki_local_server
@@ -323,9 +361,11 @@ def online(repo, base, git):
 
 
 def verify_receipt(repo, base, proof, git):
-    expected_host = LOCAL_HOST if local_mode() else HOST
+    spec = deploy_spec(repo, base)
+    expected_host = LOCAL_HOST if local_mode(spec) else policy.environment(spec)["host"]
+    _, _, _, required, suite_id = online_policy(repo, base)
     if not isinstance(proof, dict) or proof != dict(
-            host=expected_host, base=base, version=proof.get("version"), suite=SUITE_ID, passed=len(REQUIRED)):
+            host=expected_host, base=base, version=proof.get("version"), suite=suite_id, passed=len(required)):
         raise ValueError("Missing mandatory online E2E evidence")
     if proof["version"] != require_version(repo, base, git):
         raise ValueError("Stale online E2E evidence")

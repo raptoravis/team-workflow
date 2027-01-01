@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 
 import qa_paths
+import project_policy as policy
 from native_contract import valid_sha
 
 PORTRAIT_ISSUE = "01a2c15d-8663-7663-865a-ab804be54ab1"
@@ -60,44 +61,107 @@ ORIGINAL = (
 )
 
 
-def select(repository, branch, issue, stage, candidate, *, paths=()):
-    """Called only after native Verify gates; fixed adapters still reauthorize."""
+H5_STORAGE = (
+    '在原候选的受管隔离环境导入 __SCRIPTS__/h5_storage_matrix.py 的 cases/evaluate，'
+    '用同一份 144 例矩阵对照 BASE 与候选，分别接入旧收件、新私稿和送审实际筛查入口。'
+    'allow 仅代表静态准入，deny_or_review 不得放行；全部执行并一次汇总所有不符项，'
+    '把历次退回样例累计进入产品参数化测试。补禁存储实玩、重开、更新及账号/作品隔离；'
+    '静态矩阵不代替 HTTP 与浏览器验收，也不授权修改发布或隔离策略。')
+
+
+def historical():
+    """Frozen authorizations and offline fallback for candidates predating the manifest."""
+    import isolated_qa as q
+    return dict(format="mtw-verify-recipes-v1", pinned=[
+        dict(name=q.DOKI_315_CASE, identifier="DOKI-315", tree=q.DOKI_315_TREE, test=q.DOKI_315_TEST, stages=["manual"]),
+        dict(name="doki-321-original-play", identifier=q.DOKI_321_IDENTIFIER, issue=q.DOKI_321_ISSUE,
+             base=q.DOKI_321_BASE, tree=q.DOKI_321_TREE, slot=q.DOKI_321_SLOT, save_slot=q.DOKI_321_SAVE_SLOT,
+             title=q.DOKI_321_TITLE, files=list(q.DOKI_321_CHANGED_FILES), stages=[1], instructions=ORIGINAL),
+        dict(name=q.DOKI_330_CASE, identifier=q.DOKI_330_IDENTIFIER, issue=q.DOKI_330_ISSUE,
+             base=q.DOKI_330_BASE, tree=q.DOKI_330_TREE, slot=q.DOKI_330_SLOT, pack=q.DOKI_330_PACK_ID,
+             version=q.DOKI_330_VERSION_ID, stages=[1, 2], instructions=PINNED),
+        dict(name="doki-mobile-portrait", identifier="DOKI-521", issue=PORTRAIT_ISSUE, base=PORTRAIT_BASE,
+             tree=PORTRAIT_TREE, files=list(PORTRAIT_FILES), stages=[1], instructions=PORTRAIT),
+    ], changes=[
+        dict(name="h5-storage-matrix", any=["frontend/internal-worlds/worlds.py",
+             "backend/app/authoring_cli/h5_upload.py", "backend/app/authoring_cli/h5_release.py"], instructions=H5_STORAGE),
+        dict(name="doki-candidate-media", all=["frontend/src/app/ui/playtest-media/route.ts",
+             "frontend/src/lib/playtest-media.ts"], instructions=MEDIA),
+    ])
+
+
+def validate(doc):
+    if not isinstance(doc, dict) or doc.get("format") != "mtw-verify-recipes-v1":
+        raise ValueError("Invalid Verify recipe format")
+    approved = historical()
+    # Repository data cannot retarget a live account, an old ticket or an approved tree.
+    for group in ("pinned", "changes"):
+        rows = doc.get(group)
+        if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
+                or [r.get("name") for r in rows] != [r["name"] for r in approved[group]]):
+            raise ValueError("Invalid Verify recipe registry")
+        for row, prior in zip(rows, approved[group]):
+            if group == "pinned":
+                if policy.digest(row) != policy.digest(prior):
+                    raise ValueError("Changed protected Verify replay")
+            else:
+                field = "any" if "any" in prior else "all"
+                paths = row.get(field)
+                if (not isinstance(paths, list) or not 1 <= len(paths) <= 64
+                        or not all(isinstance(p, str) and re.fullmatch(r"(?:[\w-]+/)+[\w-]+(?:\.[\w-]+)+", p)
+                                   for p in paths)
+                        or not set(prior[field]) <= set(paths) or len(set(paths)) != len(paths)
+                        or row.get("instructions") != prior["instructions"]):
+                    raise ValueError("Unsafe Verify path selector")
+    return doc
+
+
+def registry(repo, revision):
+    doc = policy.revision(repo, revision, policy.RECIPES)
+    if doc is None and repo and (Path(repo) / ".git").exists():
+        # Historical reviewed trees are immutable. Only consult the trusted tracking
+        # branch for their records, and re-check every pinned authorization.
+        from setup_workflow import git
+        try:
+            tip = git(repo, "--no-replace-objects", "rev-parse", "--verify", "refs/remotes/origin/dev^{commit}")
+        except RuntimeError:
+            tip = None
+        if tip and revision in {v for r in historical()["pinned"] for v in (r.get("base"), r["tree"])}:
+            doc = policy.revision(repo, tip, policy.RECIPES)
+    return validate(doc) if doc is not None else historical()
+
+
+def select(repository, branch, issue, stage, candidate, *, paths=(), repo=None):
+    """Read trusted base data only after Verify gates. Adapters independently authorize execution."""
     if ((repository, branch) != qa_paths.DOKI or not isinstance(candidate, dict)
             or not all(valid_sha(candidate.get(k)) for k in ("base", "tree"))):
         return []
-    from isolated_qa import DOKI_321_ISSUE, DOKI_321_BASE, DOKI_321_TREE
-    from isolated_qa import DOKI_330_ISSUE, DOKI_330_BASE, DOKI_330_TREE, DOKI_330_CASE
-
-    identity = (issue.get("id"), candidate["base"], candidate["tree"])
+    data = registry(repo, candidate["base"])
+    number = {"mtw:verify:stage-1": 1, "mtw:verify:stage-2": 2}.get(stage)
     chosen = None
-    if issue.get("id") == PORTRAIT_ISSUE:
-        if stage == "mtw:verify:stage-1" and portrait_candidate(issue, candidate, paths):
-            chosen = ("doki-mobile-portrait", PORTRAIT)
-    elif issue.get("id") == DOKI_330_ISSUE:
-        if (identity == (DOKI_330_ISSUE, DOKI_330_BASE, DOKI_330_TREE)
-                and stage in ("mtw:verify:stage-1", "mtw:verify:stage-2")):
-            chosen = (DOKI_330_CASE, PINNED)
-    elif issue.get("id") == DOKI_321_ISSUE:
-        if identity == (DOKI_321_ISSUE, DOKI_321_BASE, DOKI_321_TREE) and stage == "mtw:verify:stage-1":
-            chosen = ("doki-321-original-play", ORIGINAL)
-    elif stage == "mtw:verify:stage-1":
-        files = set(paths)
-        if files & {"frontend/internal-worlds/worlds.py", "backend/app/authoring_cli/h5_upload.py",
-                    "backend/app/authoring_cli/h5_release.py"}:
-            chosen = ("h5-storage-matrix", (
-                '在原候选的受管隔离环境导入 __SCRIPTS__/h5_storage_matrix.py 的 cases/evaluate，'
-                '用同一份 144 例矩阵对照 BASE 与候选，分别接入旧收件、新私稿和送审实际筛查入口。'
-                'allow 仅代表静态准入，deny_or_review 不得放行；全部执行并一次汇总所有不符项，'
-                '把历次退回样例累计进入产品参数化测试。补禁存储实玩、重开、更新及账号/作品隔离；'
-                '静态矩阵不代替 HTTP 与浏览器验收，也不授权修改发布或隔离策略。'))
-        media = {"frontend/src/app/ui/playtest-media/route.ts", "frontend/src/lib/playtest-media.ts"}
-        if (media <= files and all(p in media or re.fullmatch(
-                r"frontend/(?:src/(?:components|free-roam/ui)|tests/unit)/[\w/-]+(?:\.test)?\.tsx?", p)
-                for p in files)
-                and len(re.findall(r"私有草稿「(QA · [^」\r\n]{1,80})」（槽位 ([123])，稿件指纹前十位 `([a-f0-9]{10})`）",
-                                   issue.get("description") or "")) == 1):
-            chosen = ("doki-candidate-media", MEDIA)
+    for row in data["pinned"]:
+        if not row.get("issue") or row["issue"] != issue.get("id"):
+            continue
+        if (number not in row["stages"] or candidate["base"] != row["base"] or candidate["tree"] != row["tree"]
+                or (row["name"] == "doki-mobile-portrait" and not portrait_candidate(issue, candidate, paths))):
+            return []
+        chosen = row
+        break
+    else:
+        if number == 1:
+            files = set(paths)
+            for row in data["changes"]:
+                if row["name"] == "h5-storage-matrix" and files.intersection(row["any"]):
+                    chosen = row
+                if row["name"] == "doki-candidate-media":
+                    media = set(row["all"])
+                    if (media <= files and all(p in media or re.fullmatch(
+                            r"frontend/(?:src/(?:components|free-roam/ui)|tests/unit)/[\w/-]+(?:\.test)?\.tsx?", p)
+                            for p in files)
+                            and len(re.findall(r"私有草稿「(QA · [^」\r\n]{1,80})」（槽位 ([123])，稿件指纹前十位 `([a-f0-9]{10})`）",
+                                               issue.get("description") or "")) == 1):
+                        chosen = row
     if not chosen:
         return []
-    name, content = chosen
-    return [dict(name=name, version=1, instructions=content.replace("__SCRIPTS__", Path(__file__).resolve().parent.as_posix()))]
+    content = chosen["instructions"].replace("__SCRIPTS__", Path(__file__).resolve().parent.as_posix())
+    return [dict(name=chosen["name"], version=1, instructions=content)]

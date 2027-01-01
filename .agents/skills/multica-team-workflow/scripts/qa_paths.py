@@ -3,6 +3,8 @@
 import json
 import re
 
+import project_policy
+
 from native_contract import issue_meta, parse_json_str, parse_ticket
 
 
@@ -112,7 +114,7 @@ _NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 def catalog_policy():
     return ("保留 focus。多路径功能可补 paths 数组，每项含稳定唯一小写 id、profile、requires、focus、expected。"
-            "保留索引 qa_profiles 引用，按同 SHA .mtw/qa/profiles.json 选择路径和前置条件。"
+            "保留索引 qa_profiles 和 qa_cases 引用，按同 SHA .mtw/qa/profiles.json 选择路径和前置条件。"
             "未声明时普通项目使用 web/api/cli/guest 和空 requires。声明不能授予权限。"
             "有 .mtw/roles/qa.md 时参考其中的项目约定。")
 
@@ -293,10 +295,11 @@ _PREREQUISITES = {
 }
 
 
-def requirements(fid, path, focus, doki):
+def requirements(fid, path, focus, doki, binding=None):
     req = list(path["requires"]) if path else []
     if doki:
-        req.extend(_REQUIRED.get((fid, path["id"] if path else None), ()))
+        required = binding["prerequisites"] if binding is not None else _REQUIRED
+        req.extend(required.get((fid, path["id"] if path else None), ()))
         req.extend(key for key, pattern in _PREREQUISITES.items() if re.search(pattern, focus))
         if path and path["profile"] == "guest" and re.search(r"完成(?:邮箱)?登录|提交验证码|登录成功后", focus):
             req.append("login_flow")
@@ -308,20 +311,20 @@ def requirements(fid, path, focus, doki):
     return list(dict.fromkeys(req))
 
 
-def paths_for(feature, doki, rules=None):
+def paths_for(feature, doki, rules=None, binding=None):
     paths = _catalog_paths(feature, doki, rules)
     if not doki:
         return paths
     fid = feature["id"].strip()
     if paths == [None]:
         focus = feature.get("focus", "")
-        req = requirements(fid, None, focus, doki)
+        req = requirements(fid, None, focus, doki, binding)
         if not req:
             return paths
         return [dict(id="legacy", profile="creator", requires=req, focus=focus, expected=focus)]
     result = []
     for path in paths:
-        req = requirements(fid, path, path["focus"], doki)
+        req = requirements(fid, path, path["focus"], doki, binding)
         result.append(dict(path, requires=req))
         if (fid == _DSH and path["id"] == "disabled-creator" and req == ["fresh_account"]
                 and "草稿空态" in path["expected"] and "embedded=assistant" in path["focus"]
@@ -382,8 +385,10 @@ _ISOLATED = {
 }
 
 
-def isolated_case(fid, path, requirements):
+def isolated_case(fid, path, requirements, binding=None):
     """Select a fixed local suite, never advertise payment or other live access."""
+    if binding is not None:
+        return _bound_case(binding["isolated"], fid, path, requirements)
     if (fid == "v3-post-action-npc-reaction-english-opening" and path
             and path["id"] == "interaction-consent" and path.get("profile") == "gameplay"
             and set(path.get("requires", ())) == set(requirements) == {"story_zh"}):
@@ -430,8 +435,10 @@ _SUPPLEMENTAL = {
 }
 
 
-def supplemental_case(fid, path, requirements):
+def supplemental_case(fid, path, requirements, binding=None):
     """Select a scoped supplemental local suite without altering isolated_case bindings."""
+    if binding is not None:
+        return _bound_case(binding["supplemental"], fid, path, requirements)
     entry = _SUPPLEMENTAL.get((fid, path["id"] if path else None))
     if not entry:
         return None
@@ -439,6 +446,65 @@ def supplemental_case(fid, path, requirements):
     if set(requirements) - allowed:
         return None
     return case
+
+
+def _bound_case(entries, fid, path, requirements):
+    row = entries.get((fid, path["id"] if path else None))
+    if row is None or set(requirements) - row[1]:
+        return None
+    if row[0] == "interaction-consent" and (
+            not path or path.get("profile") != "gameplay"
+            or set(path.get("requires", ())) != {"story_zh"} or set(requirements) != {"story_zh"}):
+        return None
+    return row[0]
+
+
+def case_rules(index, read):
+    """Catalog data may tighten prerequisites but cannot grant an adapter new access."""
+    if "qa_cases" not in index:
+        return None
+    if index["qa_cases"] != project_policy.CASES or (index.get("repository"), index.get("branch")) != DOKI:
+        raise ValueError("Unexpected QA case reference")
+    return case_bindings(read(project_policy.CASES))
+
+
+def case_bindings(doc):
+    if not isinstance(doc, dict) or doc.get("format") != "mtw-qa-cases-v1":
+        raise ValueError("Invalid QA case manifest")
+    approved = {(fid, pid): (runner, allowed) for fid, (runner, ids, allowed) in _ISOLATED.items() for pid in ids}
+    approved[("v3-post-action-npc-reaction-english-opening", "interaction-consent")] = ("interaction-consent", {"story_zh"})
+    approved[(_TRIAL, "legacy-sqlite-migration")] = ("legacy-sqlite-migration", set())
+    result = {}
+    for group, limits in (("isolated", approved), ("supplemental", _SUPPLEMENTAL), ("prerequisites", _REQUIRED)):
+        rows = doc.get(group)
+        if not isinstance(rows, list) or len(rows) > 256:
+            raise ValueError("Invalid QA bindings")
+        entries = result[group] = {}
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("feature"), str) or not _NAME.fullmatch(row["feature"]):
+                raise ValueError("Invalid QA feature")
+            req = row.get("requires")
+            ids = [row.get("path")] if group == "prerequisites" else row.get("paths")
+            if (not isinstance(req, list) or not all(isinstance(r, str) and r in CAPABILITIES | UNAVAILABLE for r in req)
+                    or len(set(req)) != len(req) or not isinstance(ids, list) or not ids):
+                raise ValueError("Invalid QA case conditions")
+            for pid in ids:
+                if pid is not None and (not isinstance(pid, str) or not _NAME.fullmatch(pid)):
+                    raise ValueError("Invalid QA path ID")
+                key = row["feature"], pid
+                if key in entries:
+                    raise ValueError("Duplicate QA case binding")
+                if group == "prerequisites":
+                    if not set(limits.get(key, ())) <= set(req):
+                        raise ValueError("Missing QA prerequisites")
+                    entries[key] = tuple(req)
+                else:
+                    if key not in limits or row.get("runner") != limits[key][0] or not set(req) <= limits[key][1]:
+                        raise ValueError("Unapproved QA runner binding")
+                    entries[key] = (row["runner"], set(req))
+        if not limits.keys() <= entries.keys():
+            raise ValueError("Incomplete QA bindings")
+    return result
 
 
 def supplemental_supported(worker, case):

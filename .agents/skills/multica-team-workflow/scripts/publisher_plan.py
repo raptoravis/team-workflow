@@ -12,7 +12,7 @@ from native_contract import scope_digest, valid_sha
 from publisher_check import require_local
 from qa_paths import DOKI
 from setup_workflow import git
-from testbot_deploy import local_mode, require_version
+from testbot_deploy import deploy_spec, local_mode, require_version
 
 
 def recent_green(repo, tip):
@@ -193,7 +193,7 @@ def plan(state, role, tip):
     repo = state["repo_dir"]
     if not valid_sha(tip) or git(repo, "rev-parse", "HEAD") != tip:
         raise ValueError("HEAD changed")
-    if role == "test" and (state["repository"], state["branch"]) == DOKI and not local_mode():
+    if role == "test" and (state["repository"], state["branch"]) == DOKI and not local_mode(deploy_spec(repo, tip)):
         try:
             require_version(repo, tip, git)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

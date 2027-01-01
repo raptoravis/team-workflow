@@ -114,7 +114,8 @@ def read_quality(state):
         pass  # No usable ledger is different from zero coverage.
     delta = catalog.catalog_delta(state, index["head"], rev)
     rules = qa_paths.profile_rules(index, lambda name: catalog.read_catalog_file(repo, rev, name))
-    return dict(qa_profiles=rules, tip=rev, baseline=index["head"], groups=groups, manifest=manifest, includes=includes,
+    bindings = qa_paths.case_rules(index, lambda name: catalog.read_catalog_file(repo, rev, name))
+    return dict(qa_profiles=rules, qa_cases=bindings, tip=rev, baseline=index["head"], groups=groups, manifest=manifest, includes=includes,
                 catalog_behind=delta == "behind", catalog_delta=delta, exploration=policy_from_catalog(index))
 
 
@@ -177,7 +178,7 @@ def coverage(state, rows, source, now):
                     auto = "unverified"
             area["features"] += 1
             area["automated"] += auto == "covered"
-            paths = [path for path in qa_paths.paths_for(feature, doki, source.get("qa_profiles"))
+            paths = [path for path in qa_paths.paths_for(feature, doki, source.get("qa_profiles"), source.get("qa_cases"))
                      if not path_archive_reason(policy, fid, path)]
             if paths and paths[0] and evidence.get((fid, None)):
                 area["feature_only"] += 1
