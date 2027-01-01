@@ -186,14 +186,15 @@ test('guest QA isolates only the local Google SDK and keeps the guest sign-in gu
   const sha = 'b'.repeat(40)
   const run = '01234567-1234-1234-1234-0123456789ab'
   const localOrigin = 'http://127.0.0.1:35178'
-  const { E2E_GATE_PASSWORD, E2E_AUTH_CODE, MTW_DOKI_QA_ORIGIN } = process.env
+  const { E2E_GATE_PASSWORD, E2E_AUTH_CODE, MTW_DOKI_QA_ORIGIN, MTW_DOKI_QA_PUBLIC_DEV } = process.env
   t.after(() => {
-    for (const [key, value] of Object.entries({ E2E_GATE_PASSWORD, E2E_AUTH_CODE, MTW_DOKI_QA_ORIGIN })) {
+    for (const [key, value] of Object.entries({ E2E_GATE_PASSWORD, E2E_AUTH_CODE, MTW_DOKI_QA_ORIGIN, MTW_DOKI_QA_PUBLIC_DEV })) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
   })
   process.env.E2E_GATE_PASSWORD = 'test-gate'
+  delete process.env.MTW_DOKI_QA_PUBLIC_DEV
   process.env.MTW_DOKI_QA_ORIGIN = localOrigin
   delete process.env.E2E_AUTH_CODE
   const routes = new Map()
@@ -201,6 +202,11 @@ test('guest QA isolates only the local Google SDK and keeps the guest sign-in gu
   const context = {
     addCookies(cookies) {
       const url = new URL(process.env.MTW_DOKI_QA_ORIGIN)
+      if (!process.env.E2E_GATE_PASSWORD && process.env.MTW_DOKI_QA_PUBLIC_DEV === '1') {
+        assert.equal(url.origin, 'https://dev.aimeng.ai')
+        assert.deepEqual(cookies, [])
+        return
+      }
       assert.deepEqual(
         cookies.map(c => [c.domain, c.name, c.value, c.secure]),
         [[url.hostname, 'dokiworlds_pass', 'test-gate', url.protocol === 'https:']],
@@ -268,6 +274,14 @@ test('guest QA isolates only the local Google SDK and keeps the guest sign-in gu
     `const gate = process.env.E2E_GATE_PASSWORD ?? '${randomBytes(8).toString('hex')}'`)
   await assert.rejects(openGuestQA(repo, run, sha), /Missing dev gate configuration/)
   assert.equal(closed, 5)
+  process.env.MTW_DOKI_QA_PUBLIC_DEV = '1'
+  const publicDev = await openGuestQA(repo, run, sha)
+  assert.equal(publicDev.origin, 'https://dev.aimeng.ai')
+  await publicDev.browser.close()
+  assert.equal(closed, 6)
+  process.env.E2E_GATE_PASSWORD = 'invalid gate'
+  await assert.rejects(openGuestQA(repo, run, sha), /Missing dev gate configuration/)
+  assert.equal(closed, 7)
 })
 
 test('ensureLocalServer restricts explicit origin override to loopback or dev host', t => {
