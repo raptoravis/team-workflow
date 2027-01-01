@@ -1,5 +1,7 @@
 """Playwright cases for the disposable DokiWorlds checkout only."""
 from pathlib import Path
+import json
+import re
 
 GUEST = "guest-home-launch.spec.ts"
 ACCOUNT = "account-checkout-return.spec.ts"
@@ -223,7 +225,51 @@ def prepare_encounter(frontend: Path):
         (tests / ("mtw-" + name)).write_text(GUARD + helpers + mode + ENCOUNTER_TEST, encoding="utf8")
 
 
-def prepare(frontend: Path):
+def validate_fixtures(data):
+    try:
+        if (not isinstance(data, dict) or not isinstance(data["routes"], dict)
+                or not isinstance(data["journey"], dict)):
+            raise ValueError
+        expected = {s[5:].replace("/", "_").replace("-", "_")
+                    for s in re.findall(r"'(/api/[\w/-]+)'", JOURNEY)}
+        if (data["routes"].keys() != expected or len(set(data["routes"].values())) != len(expected)
+                or not all(re.fullmatch(r"/api/(?:[\w-]+/)*[\w-]+", p) for p in data["routes"].values())):
+            raise ValueError
+        for key in ("default", "encounter"):
+            routes = data["warmup"][key]
+            if (not isinstance(routes, list) or not 1 <= len(routes) <= 16
+                    or not all(re.fullmatch(r"/(?:[\w-]+/)*[\w-]*(?:\?lang=[\w-]+)?", r) for r in routes)):
+                raise ValueError
+        landing = data["landing"]
+        if (not re.fullmatch(r"/api/lp/[\w-]+", landing["endpoint"])
+                or not re.fullmatch(r"app/lp/[\w-]+\.json", landing["payload"])
+                or sorted(landing["languages"]) != ["en", "zh-TW"]
+                or sorted(data["languages"]) != ["en", "zh-CN", "zh-TW"]):
+            raise ValueError
+        journey = data["journey"]
+        values = [journey[k] for k in ("player", "avatar", "pack")]
+        for step in ("offered", "active"):
+            values.extend(journey[step][key] for key in ("title", "detail"))
+        if not all(isinstance(v, str) and v.isprintable() and 1 <= len(v) <= 200 for v in values):
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Invalid QA fixture data") from exc
+
+
+def journey_script(fixtures):
+    if fixtures is None:
+        return JOURNEY
+    journey = fixtures["journey"]
+    # Substitute JSON literals in one pass. No fixture value is executable source.
+    literals = {"journey-player": journey["player"], "avatar": journey["avatar"], "quota_harbor": journey["pack"],
+                "寻回灯塔机芯": journey["offered"]["title"], "到修灯站询问": journey["offered"]["detail"],
+                "查明停灯真相": journey["active"]["title"], "在档案馆调查": journey["active"]["detail"]}
+    for path in re.findall(r"'(/api/[\w/-]+)'", JOURNEY):
+        literals[path] = fixtures["routes"][path[5:].replace("/", "_").replace("-", "_")]
+    return re.sub(r"'([^'\n]*)'", lambda m: json.dumps(literals[m[1]]) if m[1] in literals else m[0], JOURNEY)
+
+
+def prepare(frontend: Path, *, fixtures=None):
     tests = frontend / "tests/e2e"
     for name in (GUEST, ACCOUNT, HOME, LANDING):
         original = (tests / name).read_text(encoding="utf8")
@@ -247,25 +293,27 @@ def prepare(frontend: Path):
         if name == HOME:
             if "test('journey follows" not in original:
                 raise ValueError(f"Unexpected {HOME} template structure")
-            original = original[:original.index("test('journey follows")] + JOURNEY
+            original = original[:original.index("test('journey follows")] + journey_script(fixtures)
         if name == LANDING:
             original = original.replace("route.abort()", "route.abort('blockedbyclient')")
         (tests / ("mtw-" + name)).write_text(GUARD + original, encoding="utf8")
 
 
-def landing_server(backend):
+def landing_server(backend, *, fixtures=None):
     """Provide only the public LP fields to the Next server, no AI calls or network proxy."""
     import json
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import urlsplit, parse_qs
 
-    payload = json.loads((backend / "app/lp/three-heirs.json").read_text(encoding="utf8"))
+    landing = fixtures["landing"] if fixtures else dict(payload="app/lp/three-heirs.json",
+                                                       endpoint="/api/lp/three-heirs", languages=("zh-TW", "en"))
+    payload = json.loads((backend / landing["payload"]).read_text(encoding="utf8"))
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             url = urlsplit(self.path)
             lang = parse_qs(url.query).get("locale", ["en"])[0]
-            if url.path != "/api/lp/three-heirs" or lang not in ("zh-TW", "en"):
+            if url.path != landing["endpoint"] or lang not in landing["languages"]:
                 self.send_error(404)
                 return
             call = {**payload, **payload["locales"][lang]}

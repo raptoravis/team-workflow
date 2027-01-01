@@ -62,6 +62,7 @@ def deployed_work(state, completed):
         return []
     try:
         local_tip(state)
+        state = dict(state, _deployment=delivery.policy.for_summary(state))
     except delivery.READ_ERRORS:
         return ["当前版本包含情况未核实，无法校验项目仓库。"]
     includes = ancestry(state["repo_dir"])
@@ -79,7 +80,7 @@ def deployed_work(state, completed):
         unknown = f"（{counts[None]} 项未核实）" if counts[None] else ""
         return f"{branch} {counts[True]}/{len(merged_completed)}{unknown}"
 
-    versions = parallel_reads({b: lambda b=b: status(b) for b in ("dev", "test", "master")})
+    versions = parallel_reads({b: lambda b=b: status(b) for b in state["_deployment"]["environments"]})
     return ["当前版本已包含的本期完成单　" + "、".join(versions.values()) + "（按合并提交核对）"]
 
 

@@ -26,6 +26,7 @@ if str(HERE) not in sys.path:
 import isolated_web
 import qa_setup
 import qa_project
+import project_policy as policy
 from setup_workflow import git, repository_id
 from testbot_deploy import DOKI, qa_versions
 from resources import save
@@ -4166,7 +4167,40 @@ def _write_isolated_stdlib_plugin(backend):
     return ISOLATED_STDLIB_PLUGIN
 
 
-def run_backend(case, backend, python, env):
+def case_plan(repo, sha):
+    from qa_paths import case_bindings
+    doc = policy.revision(repo, sha, policy.CASES)
+    if doc is None:
+        return None
+    case_bindings(doc)
+    suites = doc.get("suites")
+    require(isinstance(suites, dict) and suites.keys() == PYTEST.keys(), "incomplete QA matrix")
+    for case, suite in suites.items():
+        require(isinstance(suite, dict) and not set(suite) - {"pytest", "expected", "vitest", "browser"}, "invalid suite")
+        nodes = suite.get("pytest")
+        require(policy.titles(nodes) and set(PYTEST[case]) <= set(nodes) and all(
+            re.fullmatch(r"(?:[\w-]+/)*test_[\w-]+\.py(?:::[\w-]+)*(?:\[[\w-]+\])?", n)
+            for n in nodes), "unapproved backend selection")
+        if case in FIXED_CASES:
+            expected = suite.get("expected")
+            require(policy.titles(expected) and set(FIXED_CASES[case]) <= set(expected), "missing QA evidence")
+        if case in VITEST:
+            unit, browser = suite.get("vitest"), suite.get("browser")
+            require(policy.titles(unit) and set(VITEST[case]) <= set(unit)
+                    and all(re.fullmatch(r"(?:[\w-]+/)*[\w.-]+\.test\.[jt]sx?", f) for f in unit),
+                    "invalid unit selection")
+            required = isolated_web.CASES[case]
+            require(isinstance(browser, dict) and browser.keys() == required.keys()
+                    and all(policy.titles(browser[k]) and set(v) <= set(browser[k]) for k, v in required.items()),
+                    "invalid browser selection")
+    pw = doc.get("playwright")
+    require(isinstance(pw, dict) and policy.playwright_config(pw.get("config")) and pw.get("project") == "desktop"
+            and type(pw.get("timeout_ms")) is int and 0 < pw["timeout_ms"] <= 160000, "invalid browser configuration")
+    isolated_web.validate_fixtures(doc.get("fixtures"))
+    return doc
+
+
+def run_backend(case, backend, python, env, *, suite=None):
     if case == HISTORICAL_REVIEW:
         (backend / "tests/test_mtw_reviewed_history.py").write_text(HISTORICAL_REVIEW_TEST, encoding="utf8")
     if case == DIALOGUE_CONTINUITY:
@@ -4270,7 +4304,8 @@ def run_backend(case, backend, python, env):
             "    monkeypatch.setattr('app.oss_client.presign_url', lambda *a, **kw: 'https://assets.invalid/qa.webp')\n",
             encoding="utf8")
         args.extend(["-p", "mtw_assets"])
-    args.extend("tests/" + node for node in PYTEST[case])
+    nodes = suite["pytest"] if suite else PYTEST[case]
+    args.extend("tests/" + node for node in nodes)
     result = run(args, backend, env)
     tests = ElementTree.parse(report).findall(".//testcase") if report.exists() else []
     names = [t.get("name", "") for t in tests]
@@ -4278,7 +4313,8 @@ def run_backend(case, backend, python, env):
             for k in ("failure", "error", "skipped"))):
         raise BackendCheckError(backend_diagnostics(case, result, tests))
     if case in FIXED_CASES:
-        require(sorted(names) == sorted(FIXED_CASES[case]), "incomplete isolated path evidence")
+        expected = suite["expected"] if suite else FIXED_CASES[case]
+        require(sorted(names) == sorted(expected), "incomplete isolated path evidence")
         details = dict(pytest=len(tests), cases=names, evidence="isolated_backend_contracts",
                        network="denied", subprocess="denied", sqlite="sandbox_only")
         if case == BROWSER_SESSION_EXCHANGE:
@@ -4329,7 +4365,7 @@ def run_backend(case, backend, python, env):
                     "test_reconcile_and_cancel_are_owner_scoped_and_cannot_grant",
                     "test_concurrent_same_reference_checkout_creation_keeps_one_durable_intent"],
         "sessions": ["test_same_key_shares_one_successful_read"],
-    }.get(case, [item.partition("::")[2] for item in PYTEST[case]])
+    }.get(case, [item.partition("::")[2] for item in nodes])
     require(all(any(n.split("[")[0] == x for n in names) for x in expected), "incomplete backend cases")
     details = {"pytest": len(tests)}
     if case == "sessions":
@@ -4346,16 +4382,17 @@ def run_backend(case, backend, python, env):
     return details
 
 
-def run_unit(case, frontend, env):
+def run_unit(case, frontend, env, *, plan=None):
     path = frontend.parent / (case + ".json")
-    files = ["tests/unit/" + f for f in VITEST[case]]
+    files = ["tests/unit/" + f for f in (plan["suites"][case]["vitest"] if plan else VITEST[case])]
     count = run_vitest(frontend, env, files, path)
     if case == "journey":
         labels = set()
-        for lang in ("zh-CN", "zh-TW", "en"):
-            messages = json.loads((frontend / "messages" / (lang + ".json")).read_text(encoding="utf8"))["hub"]
+        languages = plan["fixtures"]["languages"] if plan else ("zh-CN", "zh-TW", "en")
+        for lang in languages:
+            messages = json.loads((frontend / qa_project.layout(frontend.parent)["messages"] / (lang + ".json")).read_text(encoding="utf8"))["hub"]
             labels.update(messages[key].strip() for key in ("homeJourneyGoal", "homeJourneyOffered"))
-        require(len(labels) == 6 and "" not in labels, "missing or conflated quest labels")
+        require(len(labels) == 2 * len(languages) and "" not in labels, "missing or conflated quest labels")
     return {"vitest": count}
 
 
@@ -4509,7 +4546,7 @@ def _stop_process_tree(proc):
 
 
 @contextmanager
-def web_server(frontend, env, *, encounter=False):
+def web_server(frontend, env, *, encounter=False, fixtures=None):
     import threading
     for argv, timeout in qa_setup.commands(frontend.parent, "frontend-assets", "assets", limit=8):
         require(run(argv, frontend, env, timeout=timeout).returncode == 0, "asset build failed")
@@ -4520,7 +4557,8 @@ def web_server(frontend, env, *, encounter=False):
     spec = qa_project.server(frontend.parent)
     cmd = qa_project.command(spec["frontend"], port)
     cmd[3:3] = spec["isolated_frontend_flags"]
-    with isolated_web.landing_server(frontend.parent / qa_project.layout(frontend.parent)["backend"]) as lp:
+    with isolated_web.landing_server(frontend.parent / qa_project.layout(frontend.parent)["backend"],
+                                     fixtures=fixtures) as lp:
         thread = threading.Thread(target=lp.serve_forever, daemon=True)
         thread.start()
         proc = None
@@ -4545,6 +4583,8 @@ def web_server(frontend, env, *, encounter=False):
             routes = ("/v3-orthogonal-preview",) if encounter else (
                 "/", "/scripts/speckled_band_en/info", "/scripts/speckled_band_en", "/home",
                 "/lp/three-heirs?lang=en", "/settings/account")
+            if fixtures:
+                routes = fixtures["warmup"]["encounter" if encounter else "default"]
             for route in routes:
                 conn = HTTPConnection("127.0.0.1", port, timeout=120)
                 try:
@@ -4589,14 +4629,16 @@ def check_browser(data, selected):
     return results
 
 
-def run_browser(case, frontend, env, url, evidence):
-    selected = isolated_web.CASES[case]
+def run_browser(case, frontend, env, url, evidence, *, plan=None):
+    selected = plan["suites"][case]["browser"] if plan else isolated_web.CASES[case]
+    pw = plan["playwright"] if plan else dict(config="tests/playwright/playwright.config.ts",
+                                             project="desktop", timeout_ms=160000)
     titles = [title for titles in selected.values() for title in titles]
     report = frontend.parent / (case + "-browser.json")
     out = frontend.parent / (case + "-out")
     args = ["node", "node_modules/@playwright/test/cli.js", "test",
-            "--config=tests/playwright/playwright.config.ts", "--project=desktop", "--workers=1",
-            "--retries=0", "--timeout=160000", "--reporter=json", "--output", out, "--grep",
+            "--config=" + pw["config"], "--project=" + pw["project"], "--workers=1",
+            "--retries=0", "--timeout=" + str(pw["timeout_ms"]), "--reporter=json", "--output", out, "--grep",
             "(?:" + "|".join(re.escape(t) for t in titles) + ")$",
             *[re.escape("mtw-" + file) + "$" for file in selected]]
     result = run(args, frontend, dict(env, E2E_BASE_URL=url, PLAYWRIGHT_JSON_OUTPUT_FILE=str(report)), timeout=600)
@@ -4891,6 +4933,8 @@ def execute(repo, cases, *, expected_sha=None):
 
 
 def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=None):
+    plan = case_plan(repo, before["deployed_sha"])
+    fixtures = plan["fixtures"] if plan else None
     needs_python = cases != [LOCKED_APP_CLI]
     private_python = cases == ["interaction-consent"] or (len(cases) == 1 and cases[0] in BACKEND_ONLY_MATRICES)
     require(not needs_python or private_python or python.is_file(), "backend test interpreter missing")
@@ -4901,6 +4945,8 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
     web = [c for c in cases if c in VITEST]
     result = dict(suite="mtw-isolated-qa-v1", version=before, environment="isolated", cases={},
                   started_at=datetime.now(timezone.utc).isoformat(), passed=False)
+    if plan:
+        result["case_manifest"] = policy.digest(plan)
     print("evidence", evidence, flush=True)
     with tempfile.TemporaryDirectory(prefix="run-", dir=base) as tmp:
         root = Path(tmp)
@@ -4936,7 +4982,7 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                     row["backend_environment"] = receipt
                     phase = "backend"
                 print("MTW_ISOLATED_PHASE backend-tests", flush=True)
-                row.update(run_backend(case, backend, python, env))
+                row.update(run_backend(case, backend, python, env, suite=plan["suites"][case] if plan else None))
                 if case == LEGACY_NAME:
                     phase = "legacy-name-components"
                     with dependencies(frontend, modules, env):
@@ -5014,21 +5060,21 @@ def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=Non
                 if cases == [ENCOUNTER]:
                     isolated_web.prepare_encounter(frontend)
                 else:
-                    isolated_web.prepare(frontend)
+                    isolated_web.prepare(frontend, fixtures=fixtures)
                 for case in web:
                     try:
-                        result["cases"][case].update(run_unit(case, frontend, env))
+                        result["cases"][case].update(run_unit(case, frontend, env, plan=plan))
                     except Exception as exc:
                         code = "unit:" + type(exc).__name__
                         if isinstance(exc, FrontendCheckError):
                             result["cases"][case]["frontend_diagnostics"] = exc.diagnostics
                         result["cases"][case].setdefault("failure", code)
                         result["cases"][case].setdefault("failures", []).append(code)
-                with web_server(frontend, env, encounter=cases == [ENCOUNTER]) as url:
+                with web_server(frontend, env, encounter=cases == [ENCOUNTER], fixtures=fixtures) as url:
                     for case in web:
                         row = result["cases"][case]
                         try:
-                            row.update(run_browser(case, frontend, env, url, evidence))
+                            row.update(run_browser(case, frontend, env, url, evidence, plan=plan))
                             if case == ENCOUNTER:
                                 row["evidence"] = "isolated_preview_and_http_fixture"
                             row["passed"] = "failure" not in row
@@ -6581,12 +6627,14 @@ def authorize_doki_321_candidate_play(request: dict) -> dict:
 
 def creator_recovery(repo):
     """Run only the reviewed DOKI-315 tree with synthetic identities and loopback."""
+    from verify_recipes import registry
+    recipe, = [row for row in registry(repo, DOKI_315_TREE)["pinned"] if "manual" in row["stages"]]
     python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     require(python.is_file(), "backend test interpreter missing")
     with tempfile.TemporaryDirectory(prefix="mtw-creator-recovery-") as tmp:
         root = Path(tmp).resolve()
         src = root / "src"
-        extract(repo, src, DOKI_315_TREE, False)
+        extract(repo, src, recipe["tree"], False)
         backend = src / "backend"
         fixture = backend / "tests/test_mtw_creator_recovery.py"
         with fixture.open("x", encoding="utf8") as stream:
@@ -6602,10 +6650,10 @@ def creator_recovery(repo):
         result = run([python, "-I", "-B", "-c", launch, HERE, root, report, fixture],
                      backend, env, timeout=90)
         tests = ElementTree.parse(report).findall(".//testcase") if report.exists() else []
-        require(result.returncode == 0 and len(tests) == 1 and tests[0].get("name") == DOKI_315_TEST
+        require(result.returncode == 0 and len(tests) == 1 and tests[0].get("name") == recipe["test"]
                 and not any(tests[0].find(tag) is not None for tag in ("failure", "error", "skipped")),
                 "creator recovery failed or evidence incomplete")
-    return dict(passed=True, tree=DOKI_315_TREE, case=DOKI_315_CASE,
+    return dict(passed=True, tree=recipe["tree"], case=recipe["name"],
                 evidence="isolated_loopback_source_checkpoint_zero_positive_charges_one_private_pack",
                 cleanup="pack_deleted_and_temporary_root_removed")
 

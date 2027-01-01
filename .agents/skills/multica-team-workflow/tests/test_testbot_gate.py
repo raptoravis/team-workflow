@@ -196,6 +196,11 @@ class GateTests(unittest.TestCase):
 
 
 class DeploymentTests(unittest.TestCase):
+    def setUp(self):
+        # These synthetic deployment IDs describe pre-manifest revisions, not
+        # objects from the checkout in which the test runner happens to start.
+        self.enterContext(patch.object(deploy.policy, "revision", return_value=None))
+
     def test_github_catalog_proof_includes_both_sides_of_renames_and_requires_complete_history(self):
         live, tip = "a" * 40, "b" * 40
         info = dict(branch="dev", commit=live)

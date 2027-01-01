@@ -239,7 +239,9 @@ def prerequisite(repo, case, sha):
             isolated_qa.extract(repo, backend.parent, sha, False, setup=True)
             backend = backend.parent / isolated_qa.qa_project.layout(backend.parent)["backend"]
             python = isolated_qa.prepare_matrix_python(backend, root, env)
-            results = isolated_qa.run_backend(case, backend, python, env)
+            plan = isolated_qa.case_plan(repo, sha)
+            results = isolated_qa.run_backend(case, backend, python, env,
+                                              suite=plan["suites"][case] if plan else None)
             require(results.get("supplemental_only") is True and results.get("browser_verified") is False
                     and results.get("playtest_proof") and results.get("network") == "denied"
                     and results.get("subprocess") == "denied" and results.get("sqlite") == "sandbox_only"

@@ -1387,6 +1387,7 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
                     origin=f"http://{HOST}:{existing['frontend_port']}",
                     host=HOST,
                     frontend_port=existing["frontend_port"],
+                    deploy_path=existing.get("deploy", "/api/deploy-info"),
                     backend_port=existing["backend_port"],
                     backend_url=f"http://{HOST}:{existing['backend_port']}",
                     backend_python=existing.get("python_exe"),
@@ -1511,6 +1512,7 @@ def _ensure_once(repo, sha, holder_pid, lease_seconds, root_override):
         return dict(
             sha=sha,
             origin=f"http://{HOST}:{frontend_port}",
+            deploy_path=spec["deploy"],
             host=HOST,
             frontend_port=frontend_port,
             backend_port=backend_port,
@@ -1787,6 +1789,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    endpoint = sub.add_parser("deployment")
+    endpoint.add_argument("--repo", required=True, type=Path)
+    endpoint.add_argument("--sha", required=True)
     p_ensure = sub.add_parser("ensure")
     p_ensure.add_argument("--repo", required=True, type=Path)
     p_ensure.add_argument("--sha", required=True)
@@ -1833,6 +1838,16 @@ def main(argv=None):
                 lease_seconds=args.lease_seconds, root_override=args.root,
                 sandbox_reload_lease=args.sandbox_reload_lease,
             )))
+            return 0
+        if args.cmd == "deployment":
+            from testbot_deploy import DOKI, deploy_spec
+            from general_delivery import github
+            from setup_workflow import repository_id
+            import project_policy
+            if repository_id(args.repo) != DOKI or not SHA_RE.fullmatch(args.sha):
+                raise ValueError("Incorrect QA deployment target")
+            target = deploy_spec(args.repo, args.sha, lambda path: github({"repository": DOKI}, path))
+            print(json.dumps(project_policy.environment(target)))
             return 0
         if args.cmd == "diagnose":
             import qa_read_health

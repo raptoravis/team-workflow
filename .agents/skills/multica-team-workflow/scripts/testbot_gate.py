@@ -20,6 +20,7 @@ from resources import save
 from runtime_bundle import installed_home
 from setup_workflow import repository_id
 import testbot_deploy as deploy
+import project_policy as policy
 
 
 def git(repo, *args):
@@ -147,19 +148,53 @@ def wait_for_port(port):
         time.sleep(2)
 
 
-def smoke(repo):
-    """The two local suites have independent loopback servers and need no deployment."""
-    root = repo / "frontend"
+def gates(repo, base):
+    doc = policy.revision(repo, base, policy.GATES)
+    floors = {"director-transport": 7, "conversation-notice": 17}
+    if doc is None:
+        return dict(frontend="frontend", smoke=[
+            dict(name=n, minimum=m, port=p, config=f"tests/playwright/playwright.{n}.config.ts",
+                 spec=n + ".spec.ts", project=project)
+            for (n, m), p, project in zip(floors.items(), (15191, 15263), (None, "chromium"))],
+            cli=dict(root="packages/doki-cli", tests="tests", minimum=CLI_MINIMUM, required=CLI_CASES))
+    if (doc.get("format") != "mtw-gates-v1" or not policy.component(doc.get("frontend"))
+            or not isinstance(doc.get("smoke"), list) or not 1 <= len(doc["smoke"]) <= 32):
+        raise ValueError("Invalid project test gates")
+    seen = set()
+    for row in doc["smoke"]:
+        if (not isinstance(row, dict) or not policy.component(row.get("name")) or row["name"] in seen
+                or not policy.playwright_config(row.get("config")) or not policy.spec_name(row.get("spec"))
+                or row["spec"] != row["name"] + ".spec.ts" or row.get("project") not in (None, "chromium")
+                or (row["name"] == "conversation-notice" and row.get("project") != "chromium")
+                or type(row.get("port")) is not int or not 1024 <= row["port"] <= 65535
+                or type(row.get("minimum")) is not int or row["minimum"] < floors.get(row["name"], 1)):
+            raise ValueError("Invalid or weakened smoke suite")
+        seen.add(row["name"])
+    cli = doc.get("cli")
+    if (not floors.keys() <= seen or not isinstance(cli, dict)
+            or not isinstance(cli.get("root"), str) or not all(policy.component(p) for p in cli["root"].split("/"))
+            or not policy.component(cli.get("tests")) or type(cli.get("minimum")) is not int
+            or cli["minimum"] < CLI_MINIMUM or not policy.titles(cli.get("required"))
+            or not set(CLI_CASES) <= set(cli["required"])):
+        raise ValueError("Invalid or weakened mandatory test gates")
+    return doc
+
+
+def smoke(repo, plan=None):
+    """Local smoke suites have independent loopback servers and need no deployment."""
+    plan = plan or gates(repo, git(repo, "rev-parse", "HEAD"))
+    root = policy.directory(repo, plan["frontend"])
     total = 0
-    for name, minimum, port in (("director-transport", 7, 15191), ("conversation-notice", 17, 15263)):
+    for row in plan["smoke"]:
+        name, minimum, port = row["name"], row["minimum"], row["port"]
         wait_for_port(port)
         with tempfile.TemporaryDirectory(prefix="mtw-playwright-") as temp:
             report = Path(temp) / "report.json"
             cmd = ["node", "node_modules/@playwright/test/cli.js", "test",
-                   "--config", f"tests/playwright/playwright.{name}.config.ts", f"{name}.spec.ts",
+                   "--config", row["config"], row["spec"],
                    "--retries=0", "--workers=1", "--reporter=json", "--output", str(Path(temp) / "results")]
-            if name == "conversation-notice":
-                cmd.append("--project=chromium")
+            if row.get("project"):
+                cmd.append("--project=" + row["project"])
             local = ",".join(filter(None, [os.getenv("NO_PROXY"), "127.0.0.1", "localhost"]))
             result = subprocess.run(cmd, cwd=root, timeout=360,
                                     env=dict(os.environ, PLAYWRIGHT_JSON_OUTPUT_FILE=str(report), NO_PROXY=local))
@@ -186,10 +221,12 @@ CLI_CASES = (
 )
 
 
-def cli_regression(repo):
+def cli_regression(repo, plan=None):
     """Keep TAP output private, including test fixtures and failure diagnostics."""
-    root = repo / "packages" / "doki-cli"
-    files = sorted(path.relative_to(root).as_posix() for path in (root / "tests").glob("*.test.mjs"))
+    cli = (plan or gates(repo, git(repo, "rev-parse", "HEAD")))["cli"]
+    root = policy.directory(repo, cli["root"])
+    tests = policy.directory(root, cli["tests"])
+    files = sorted(path.relative_to(root).as_posix() for path in tests.glob("*.test.mjs"))
     if not files or not root.resolve().is_relative_to(repo.resolve()):
         raise ValueError("CLI suite unavailable")
     result = subprocess.run(["node", "--test", "--test-reporter=tap", *files], cwd=root,
@@ -198,8 +235,8 @@ def cli_regression(repo):
     passed = [line for line in lines if re.match(r"^ok \d+ - ", line)]
     count = len(passed)
     summary = [f"# tests {count}", f"# pass {count}", "# fail 0", "# cancelled 0", "# skipped 0", "# todo 0"]
-    if (result.returncode or count < CLI_MINIMUM or any(lines.count(row) != 1 for row in summary)
-            or any(sum(line.split(" - ", 1)[1].startswith(case) for line in passed) != 1 for case in CLI_CASES)):
+    if (result.returncode or count < cli["minimum"] or any(lines.count(row) != 1 for row in summary)
+            or any(sum(line.split(" - ", 1)[1].startswith(case) for line in passed) != 1 for case in cli["required"])):
         raise ValueError(f"CLI suite failed or incomplete (exit {result.returncode}, passed {count})")
     return count
 
@@ -301,9 +338,11 @@ def record(repo, base, phase, cwd, command):
                     is_dev_target = deploy.is_dev(repo)
                     if is_dev_target:
                         deploy.require_version(repo, base, git)
-                    state["browser_tests"] = smoke(repo)
+                    plan = gates(repo, base)
+                    state["gates"] = policy.digest(plan)
+                    state["browser_tests"] = smoke(repo, plan)
                     if is_dev_target:
-                        state["cli_tests"] = cli_regression(repo)
+                        state["cli_tests"] = cli_regression(repo, plan)
                         state["online_e2e"] = deploy.online(repo, base, git)
                 elif not command:
                     raise ValueError("A baseline test command is required")
@@ -351,10 +390,13 @@ def require_green(repo, base, committed):
         if not state.get("baseline") or state["checks"] < 2 or state.get("tree") != checked_tree(repo, base, committed=committed):
             raise ValueError("Missing successful verification for this task, base and exact publication tree")
         if repository_id(repo) == deploy.DOKI:
-            if state.get("browser_tests", 0) < 24:
+            plan = gates(repo, base)
+            if "format" in plan and state.get("gates") != policy.digest(plan):
+                raise ValueError("Stale project test gates")
+            if state.get("browser_tests", 0) < sum(row["minimum"] for row in plan["smoke"]):
                 raise ValueError("Missing mandatory local browser regressions")
             if deploy.is_dev(repo):
-                if type(state.get("cli_tests")) is not int or state["cli_tests"] < CLI_MINIMUM:
+                if type(state.get("cli_tests")) is not int or state["cli_tests"] < plan["cli"]["minimum"]:
                     raise ValueError("Missing mandatory CLI regression evidence")
                 deploy.verify_receipt(repo, base, state.get("online_e2e"), git)
         return state["checks"]
