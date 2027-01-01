@@ -26,6 +26,7 @@ D20_MARKER = "MTW_NATIVE_QA_D20_FORMULA 1"
 WORLDBOOK_MARKER = "MTW_NATIVE_QA_CONDITIONAL_WORLDBOOK 1"
 PRIVATE_PLAYTEST_MARKER = "MTW_NATIVE_QA_PRIVATE_PLAYTEST 1"
 CABINET_PUBLIC_CATALOG_MARKER = "MTW_NATIVE_QA_CABINET_PUBLIC_CATALOG 1"
+CREATOR_BOT_SKILLS_MARKER = "MTW_NATIVE_QA_CREATOR_BOT_SKILLS 1"
 DEV_QA_ENV_GATE_MARKER = "MTW_NATIVE_QA_DEV_QA_ENV_GATE 1"
 H5_RELEASE_SOD_MARKER = "MTW_NATIVE_QA_H5_RELEASE_SOD 1"
 H5_ADVISOR_OFFLINE_PLAYTEST_MARKER = "MTW_NATIVE_QA_H5_ADVISOR_OFFLINE_PLAYTEST 1"
@@ -481,6 +482,8 @@ _SUPPLEMENTAL = {
 
 CABINET_PUBLIC_CATALOG = "cabinet-public-catalog"
 _CABINET_PUBLIC_CATALOG_PATH = ("platform-action-cabinet-settings", "public-catalog")
+CREATOR_BOT_SKILLS = "creator-bot-skills"
+_CREATOR_BOT_SKILLS_PATH = ("local-creator-bots-daemon-workbench", "skills-zip-import-and-project-clone")
 
 
 _OFFLINE_ADVISOR_PATH = ("dev-h5-advisor-source-and-playtest", "sandboxed-offline-playtest")
@@ -489,6 +492,10 @@ OFFLINE_ADVISOR_CASE = "h5-advisor-offline-playtest"
 
 def supplemental_case(fid, path, requirements, binding=None):
     """Select a scoped supplemental local suite without altering isolated_case bindings."""
+    if path and (fid, path["id"]) == _CREATOR_BOT_SKILLS_PATH:
+        if path.get("profile") == "creator" and not path.get("requires") and not requirements:
+            return CREATOR_BOT_SKILLS
+        return None
     if path and (fid, path["id"]) == _CABINET_PUBLIC_CATALOG_PATH:
         # DOKI-800 predates this runner in its pinned target manifest.
         # Keep the reviewed anonymous, read-only path available to that ticket.
@@ -700,6 +707,8 @@ def case_bindings(doc):
 
 
 def supplemental_supported(worker, case):
+    if case == CREATOR_BOT_SKILLS:
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("creator_bot_skills_qa"))
     if case == CABINET_PUBLIC_CATALOG:
         return bool(worker.get("private_backend_qa") and worker.get("cabinet_public_catalog_qa"))
     if case in {"v3-room-identity", "historical-reviewed-release", "capacity-migration", "conditional-worldbook", "private-playtest", "dev-qa-env-gate"} and not worker.get("private_backend_qa"):

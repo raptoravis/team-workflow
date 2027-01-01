@@ -376,7 +376,7 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
         f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.H5_ADVISOR_SOURCE_REVIEW_MARKER}\n{qa_paths.H5_ADVISOR_OFFLINE_PLAYTEST_MARKER}\n{qa_paths.H5_RELEASE_SOD_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
-        f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n{qa_paths.CABINET_PUBLIC_CATALOG_MARKER}\n"
+        f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n{qa_paths.CABINET_PUBLIC_CATALOG_MARKER}\n{qa_paths.CREATOR_BOT_SKILLS_MARKER}\n"
         "接单命令按原单路径返回 qa_guide 专项步骤，不能授权。核对原单范围、版本和前提。仅 claim.isolated_case 有值时先运行对应隔离流程，其他专项限本票 qa_guide 或下文明示的入口。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
         "QA 操作说明取自 .mtw/qa/cases.json 的 handbook，接单后阅读 qa_handbook 及本票 qa_guide。"
@@ -477,6 +477,18 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
             '在同 SHA 的受管网页中新开匿名浏览器上下文，进入可匿名游玩的剧本页面并等待动作目录 GET 完成。'
             '记录页面 URL、目录请求状态、未捕获页面异常、console error 及非预期 4xx/5xx。'
             '隔离接口矩阵与实际页面观测都须完成；如做故障注入，单列注入和恢复记录。',
+            repo, scripts_dir, python=python,
+        )
+    if key == qa_paths.CREATOR_BOT_SKILLS and claim.get("supplemental_case") == key:
+        return _render_qa(
+            '先核验本地 catalog_sha 与 deployed_sha 均为同一完整 SHA，再运行\n'
+            'python "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
+            '--case creator-bot-skills --expected-sha DEPLOYED_SHA\n'
+            '核对 cases 与 frontend_cases，记录技能创建、编辑、导入、含 .env 的 ZIP 返回 422、克隆剥离及陌生账号拒绝的实际结果。'
+            '该结果是隔离接口与组件证据。另用同版受管合成身份在创作工作台检查页面与接口，'
+            '分别核对越界 ZIP 返回 422 bot_skill_zip_invalid、合法包与获准导入的文件内容及克隆后的人设和技能。'
+            '记录未捕获异常、console error 和非预期 4xx/5xx；故障注入及恢复单列证据。'
+            '页面夹具不可用时报告缺口，保留未验证项。',
             repo, scripts_dir, python=python,
         )
     procedure = handbook[1].get(key)

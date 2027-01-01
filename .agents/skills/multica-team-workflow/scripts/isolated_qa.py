@@ -72,6 +72,15 @@ CABINET_PUBLIC_CATALOG = "cabinet-public-catalog"
 CABINET_SAMPLES = ("fresh", "legacy", "precreated", "edited")
 CABINET_CASES = tuple(f"test_public_catalog[{sample}]" for sample in CABINET_SAMPLES)
 CABINET_TEST_FILE = "test_mtw_cabinet_public_catalog.py"
+CREATOR_BOT_SKILLS = "creator-bot-skills"
+CREATOR_BOT_SKILLS_BACKEND = (
+    "test_skill_zip_upload_online_edit_and_local_skill_import",
+    "test_redis_hub_cross_worker_fanout_and_collaborator_bot_clone",
+)
+CREATOR_BOT_SKILLS_FRONTEND = (
+    "pre-binds ?packId= from DeckWorkbench and supports Skill ZIP upload + local skill import",
+    "displays multi-machine health, configures project collaborator sharing, and 1-click clones shared bots",
+)
 H5_RELEASE_SOD = "h5-release-sod"
 H5_ADVISOR_OFFLINE_PLAYTEST = "h5-advisor-offline-playtest"
 H5_ADVISOR_SOURCE_REVIEW = "h5-advisor-source-review"
@@ -312,6 +321,7 @@ FIXED_CASES = {
     PRIVATE_PLAYTEST: PRIVATE_PLAYTEST_CASES,
     DEV_QA_ENV_GATE: DEV_QA_ENV_GATE_CASES,
     CABINET_PUBLIC_CATALOG: CABINET_CASES,
+    CREATOR_BOT_SKILLS: CREATOR_BOT_SKILLS_BACKEND,
     H5_RELEASE_SOD: H5_RELEASE_SOD_CASES,
     H5_ADVISOR_OFFLINE_PLAYTEST: H5_ADVISOR_OFFLINE_BACKEND_CASES,
     H5_ADVISOR_SOURCE_REVIEW: H5_ADVISOR_SOURCE_REVIEW_CASES,
@@ -345,6 +355,7 @@ PYTEST = {
     ],
     DEV_QA_ENV_GATE: ["test_dev_qa.py::" + name for name in DEV_QA_ENV_GATE_CASES],
     CABINET_PUBLIC_CATALOG: [CABINET_TEST_FILE],
+    CREATOR_BOT_SKILLS: ["test_authoring_bots.py::" + name for name in CREATOR_BOT_SKILLS_BACKEND],
     H5_RELEASE_SOD: [
         "test_h5_release.py",
         "test_mtw_h5_release_sod.py",
@@ -1059,7 +1070,8 @@ def case_plan(repo, sha):
         qa_matrix.validate(doc)
     else:
         # Before stable IDs were introduced the only coverage authority was the historical test list.
-        require(isinstance(suites, dict) and (PYTEST.keys() - {H5_ADVISOR_OFFLINE_PLAYTEST, CABINET_PUBLIC_CATALOG})
+        require(isinstance(suites, dict) and (
+            PYTEST.keys() - {H5_ADVISOR_OFFLINE_PLAYTEST, CABINET_PUBLIC_CATALOG, CREATOR_BOT_SKILLS})
                 <= suites.keys() <= PYTEST.keys(), "incomplete QA matrix")
         for case, suite in suites.items():
             require(isinstance(suite, dict) and not set(suite) - {"pytest", "expected", "vitest", "browser"}, "invalid suite")
@@ -1246,6 +1258,8 @@ def run_backend(case, backend, python, env, *, suite=None):
             args.extend(["--basetemp", backend.parent / "legacy-name-data"])
         if case == ACCOUNT_PROFILE:
             args.extend(["--basetemp", backend.parent / "account-profile-data"])
+        if case == CREATOR_BOT_SKILLS:
+            args.extend(["--basetemp", backend.parent / "creator-bot-skills-data"])
         if case == DIALOGUE_CONTINUITY:
             proof = backend.parent / "dialogue-continuity-proof.ndjson"
             require(not proof.exists(), "stale dialogue-continuity proof")
@@ -1321,6 +1335,8 @@ def run_backend(case, backend, python, env, *, suite=None):
             details["exchange_proof"] = _validate_browser_session_proof(Path(env["MTW_BROWSER_SESSION_PROOF"]))
         if case == ACCOUNT_PROFILE:
             details["account_profile_proof"] = _validate_account_profile_proof(Path(env["MTW_ACCOUNT_PROFILE_PROOF"]))
+        if case == CREATOR_BOT_SKILLS:
+            details.update(supplemental_only=True, browser_verified=False)
         if case == NPC_PAYOFF_REFRESH:
             details["payoff_proof"] = _validate_npc_payoff_refresh_proof(Path(env["MTW_NPC_PAYOFF_PROOF"]))
         if case == MAP_FARE_EN:
@@ -1987,7 +2003,7 @@ def execute(repo, cases, *, expected_sha=None):
     supplement = len(cases) == 1 and cases[0] in (
         TIME_BINDING, ENCOUNTER, HANDOVER, QUEST_GATES, GUEST_PREVIEW, BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE,
         LOCKED_APP_CLI, NPC_PAYOFF_REFRESH, H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST,
-        H5_RELEASE_SOD, MAP_FARE_EN, *BACKEND_ONLY_MATRICES,
+        H5_RELEASE_SOD, MAP_FARE_EN, CREATOR_BOT_SKILLS, *BACKEND_ONLY_MATRICES,
     )
     project_cases = bool(cases and not set(cases).intersection({*PYTEST, LOCKED_APP_CLI, DOKI_315_CASE}))
     require(supplement or (cases and len(set(cases)) == len(cases)
@@ -1996,6 +2012,10 @@ def execute(repo, cases, *, expected_sha=None):
     before = versions(repo)
     if CABINET_PUBLIC_CATALOG in cases:
         require(before.get("mode") == "local", "cabinet catalog requires a managed local deployment")
+    if CREATOR_BOT_SKILLS in cases:
+        require(before.get("mode") == "local" and before.get("catalog_sha") == expected_sha
+                and before.get("deployed_sha") == expected_sha,
+                "creator bot skills requires matching managed local source and deployment SHAs")
     if before.get("mode") == "project":
         from project_qa import execute as execute_project
         return execute_project(repo, cases, expected_sha, before)
@@ -2054,7 +2074,7 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                     bool(web) or bool({GUEST_PREVIEW, QUEST_GATES, LEGACY_NAME, MOBILE_PKCE_OAUTH,
                                        BROWSER_SESSION_EXCHANGE, ACCOUNT_PROFILE, NPC_PAYOFF_REFRESH,
                                        H5_ADVISOR_SOURCE_REVIEW, H5_ADVISOR_OFFLINE_PLAYTEST, H5_RELEASE_SOD,
-                                       MAP_FARE_EN, "interaction-consent", "loopback-assets"} & set(cases)),
+                                       MAP_FARE_EN, CREATOR_BOT_SKILLS, "interaction-consent", "loopback-assets"} & set(cases)),
                     mobile=MOBILE_PKCE_OAUTH in cases, setup=private_python or bool(web))
         layout = qa_project.layout(src)
         backend = src / layout["backend"]
@@ -2110,6 +2130,13 @@ def _execute_plan(repo, cases, expected_sha, before, python, modules, plan):
                     phase = "h5-advisor-frontend"
                     with dependencies(frontend, modules, env):
                         row.update(run_h5_advisor_source_review_frontend(frontend, env, plan=plan))
+                if case == CREATOR_BOT_SKILLS:
+                    phase = "creator-bot-skills-frontend"
+                    with dependencies(frontend, modules, env):
+                        count = run_vitest(frontend, env, ["tests/unit/authoring/creator-bots.test.tsx"],
+                                           frontend.parent / "creator-bot-skills-frontend.json",
+                                           test_names=CREATOR_BOT_SKILLS_FRONTEND)
+                    row.update(frontend_vitest=count, frontend_cases=list(CREATOR_BOT_SKILLS_FRONTEND))
                 if case == H5_ADVISOR_OFFLINE_PLAYTEST:
                     required_titles = qa_matrix.advisor("unit_titles", H5_ADVISOR_OFFLINE_FRONTEND_CASES, plan)
                     phase = "h5-advisor-offline-vitest"
