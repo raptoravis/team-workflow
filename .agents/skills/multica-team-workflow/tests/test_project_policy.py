@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
 import isolated_qa as qa
 import isolated_web
+import qa_samples
 import project_policy as policy
 import qa_paths
 from setup_workflow import git
@@ -53,19 +54,18 @@ class ProjectPolicy(unittest.TestCase):
             deploy.deploy_spec(self.repo, broken)
 
     def test_mandatory_suites_can_be_extended_but_not_weakened(self):
-        with patch.object(policy, "revision", return_value=None):
-            doc = gate.gates(self.repo, "a" * 40)
-        doc.update(format="mtw-gates-v1", online=dict(config="tests/playwright/playwright.config.deploy.ts",
-                                                      project="chromium", cases=dict(deploy.CASES)))
+        doc = json.loads((Path(__file__).parent / "fixtures/target/.mtw/tests/gates.json").read_text(encoding="utf8"))
+        original_id = policy.digest(doc)
+        required = sum(len(titles) for titles in doc["online"]["cases"].values())
         doc["smoke"][0]["minimum"] += 1
         doc["online"]["cases"]["extra.spec.ts"] = ["new mandatory evidence"]
         sha = self.commit(policy.GATES, doc)
         self.assertEqual(gate.gates(self.repo, sha)["smoke"][0]["minimum"], 8)
         _, _, _, checks, suite = deploy.online_policy(self.repo, sha)
-        self.assertEqual(len(checks), len(deploy.REQUIRED) + 1)
-        self.assertNotEqual(suite, deploy.SUITE_ID)
+        self.assertEqual(len(checks), required + 1)
+        self.assertNotEqual(suite, original_id)
         doc["cli"]["minimum"] = 1
-        doc["online"]["cases"].pop(next(iter(deploy.CASES)))
+        doc["online"]["cases"].pop(next(iter(doc["online"]["cases"])))
         bad = self.commit(policy.GATES, doc)
         with self.assertRaises(ValueError):
             gate.gates(self.repo, bad)
@@ -74,7 +74,7 @@ class ProjectPolicy(unittest.TestCase):
         with patch.object(deploy, "require_version", return_value=sha):
             with self.assertRaisesRegex(ValueError, "mandatory online"):
                 deploy.verify_receipt(self.repo, sha, dict(host=deploy.LOCAL_HOST, base=sha, version=sha,
-                                                         suite=deploy.SUITE_ID, passed=len(deploy.REQUIRED)), git)
+                                                         suite=original_id, passed=required), git)
 
     def test_verify_selection_is_bound_to_base_and_private_replays_cannot_be_redirected(self):
         doc = recipes.historical()
@@ -98,7 +98,7 @@ class ProjectPolicy(unittest.TestCase):
         binding = qa_paths.case_bindings(plan)
         self.assertEqual(qa_paths.isolated_case("v3-objective-route-recap", {"id":"chapter-travel-scope"},
                                                 [], binding), "chapter-travel")
-        rendered = isolated_web.journey_script(plan["fixtures"])
+        rendered = isolated_web.journey_script(plan["fixtures"], qa_samples.sample("journey.ts"))
         self.assertIn('"/api/demo/home"', rendered)
         self.assertIn(json.dumps(spec["fixtures"]["journey"]["offered"]["title"]), rendered)
         spec["isolated"][0]["runner"] = "private-playtest"
@@ -250,7 +250,7 @@ class ProjectPolicy(unittest.TestCase):
         suites = {k: dict(pytest=list(v), expected=qa.FIXED_CASES.get(k), vitest=qa.VITEST.get(k),
                           browser=isolated_web.CASES.get(k)) for k, v in qa.PYTEST.items()}
         routes = {p[5:].replace("/", "_").replace("-", "_"): p
-                  for p in re.findall(r"'(/api/[\w/-]+)'", isolated_web.JOURNEY)}
+                  for p in re.findall(r"'(/api/[\w/-]+)'", qa_samples.sample("journey.ts"))}
         routes["home"] = "/api/demo/home"
         fixtures = dict(routes=routes, languages=["zh-CN", "zh-TW", "en"], warmup=dict(default=["/"], encounter=["/"]),
                         landing=dict(endpoint="/api/lp/demo", payload="app/lp/demo.json", languages=["en", "zh-TW"]),

@@ -330,6 +330,7 @@ class Doki330PinnedReplayTests(unittest.TestCase):
                         iq.execute_doki_330_pinned(request)
 
     def test_replay_extracts_each_authorized_commit_and_reports_its_actual_tree(self):
+        self.enterContext(patch.object(iq.qa_sources, "pinned", return_value="# offline replay"))
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             python = repo / "backend/.venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")

@@ -1,6 +1,5 @@
 """DokiWorlds dev deployment checks for Dispatch, QA and Testbot."""
 import argparse
-import hashlib
 from http.client import HTTPSConnection, HTTPException
 import json
 import os
@@ -15,7 +14,7 @@ from runtime_bundle import installed_home
 
 
 DOKI = policy.LIVE_DOKI[0]
-HOST = policy.APPROVED_HOSTS["dev"]
+HOST = policy.APPROVED_HOSTS[policy.LIVE_DOKI[1]]
 LOCAL_HOST = "127.0.0.1"
 
 
@@ -28,34 +27,22 @@ def deploy_spec(repo, base, remote=None):
     return policy.deployment(policy.revision(repo, base, policy.DEPLOY, remote=remote))
 
 
-CASES = {
-    "account.spec.ts": (
-        "deploy: email login + /api/auth/me",
-        "deploy: guest library starts without account or guest saves",
-        "deploy: account save isolated from guest",
-        "deploy: empty guest import leaves the account save unchanged",
-        "deploy: UI email login with fixed OTP",
-    ),
-    "creator-dsh.spec.ts": (
-        "deploy: creator read APIs work and advanced authoring stays disabled",
-        "deploy: creator + dsh guards reject anonymous requests",
-        "deploy: creator center works without exposing advanced authoring",
-    ),
-    "guest-access.spec.ts": (
-        "guest can browse and play a published V3 story without sign-in",
-        "guest login becomes interactive on hydration without waiting for the feed",
-        "guest sees the selected world and its poster before hydration",
-        "guest opening Creator is sent to sign in with a return target",
-    ),
-    "entry-reads.spec.ts": ("samples dev entry slot reads for transient HTTP failures",),
-    "smoke.spec.ts": ("launch promotion exposes guest allowance and server clock",),
-    "surfaces.spec.ts": (
-        "guest is asked to sign in before settings and ops (zh-TW)",
-        "guest is asked to sign in before settings and ops (en)",
-    ),
-}
-REQUIRED = frozenset((file, title) for file, titles in CASES.items() for title in titles)
-SUITE_ID = hashlib.sha256(json.dumps(sorted(REQUIRED)).encode()).hexdigest()
+# Approval covers required scenario IDs and minimums only. Display names, files,
+# ports and higher coverage are owned by the target's immutable gate manifest.
+APPROVED_COVERAGE = "f1ae0e0402d2213b12f91e3c280ee90b85d88fb723f1c92d642d2f9bc5771ecb"
+
+
+def coverage(doc):
+    contract = doc.get("contract") if isinstance(doc, dict) else None
+    if not isinstance(contract, dict) or policy.digest(contract) != APPROVED_COVERAGE:
+        raise ValueError("Missing or unapproved gate coverage")
+    return contract
+
+
+def check_ids(ids, required, count):
+    if (not isinstance(ids, list) or len(ids) != count or not all(policy.component(k) for k in ids)
+            or len(set(ids)) != count or not set(required) <= set(ids)):
+        raise ValueError("Missing or duplicate mandatory case ID")
 
 
 def is_dev(repo):
@@ -97,11 +84,11 @@ def deployment(spec=None):
     raise last_exc or ValueError("Unable to read dev deployment")
 
 
-def _version(info, tip):
+def _version(info, tip, branch=policy.LIVE_DOKI[1]):
     commit = info.get("commit") if isinstance(info, dict) else None
     if (not isinstance(tip, str) or not re.fullmatch("[0-9a-f]{40}", tip)
             or not isinstance(commit, str) or not re.fullmatch("[0-9a-f]{12,40}", commit)
-            or info.get("branch") != "dev" or info.get("available", True) is not True):
+            or info.get("branch") != branch or info.get("available", True) is not True):
         raise ValueError("Invalid dev deployment or target")
     return commit
 
@@ -145,9 +132,9 @@ def require_version(repo, base, git):
         if not isinstance(base, str) or not re.fullmatch("[0-9a-f]{40}", base):
             raise ValueError("Invalid target base commit")
         if git(repo, "ls-remote", "--exit-code", "origin", ref).split() != [base, ref]:
-            raise ValueError("origin/dev changed during verification")
+            raise ValueError("Target branch changed during verification")
         return base
-    commit = _version(deployment(spec), base)
+    commit = _version(deployment(spec), base, spec["target"])
     live = git(repo, "rev-parse", "--disambiguate=" + commit)
     if not re.fullmatch("[0-9a-f]{40}", live) or not live.startswith(commit):
         raise ValueError("Cannot resolve dev deployment")
@@ -162,7 +149,7 @@ def require_version(repo, base, git):
                 or not all(map(_catalog_path, fields[1::2]))):
             raise ValueError("Wait for dev deployment: non-catalog changes")
     if git(repo, "ls-remote", "--exit-code", "origin", ref).split() != [base, ref]:
-        raise ValueError("origin/dev changed during verification")
+        raise ValueError("Target branch changed during verification")
     return commit
 
 
@@ -172,7 +159,7 @@ def qa_versions(repo):
 
     if repository_id(repo) != DOKI:
         raise ValueError("Unexpected QA origin")
-    ref = "refs/heads/" + policy.deployment()["target"]
+    ref = "refs/heads/" + policy.LIVE_DOKI[1]
 
     def head():
         sha, branch = git(repo, "ls-remote", "--exit-code", "origin", ref, timeout=20).split()
@@ -189,7 +176,7 @@ def qa_versions(repo):
         return dict(catalog_sha=tip, deployed_sha=tip, mode="local")
     live = github_version(deployment(spec), tip, remote)
     if head() != tip:
-        raise ValueError("origin/dev changed during verification")
+        raise ValueError("Target branch changed during verification")
     return dict(catalog_sha=tip, deployed_sha=live)
 
 
@@ -202,7 +189,7 @@ def _iter_specs(suites):
             yield from _iter_specs(suite["suites"])
 
 
-def validate_results(data, required=REQUIRED, project="chromium"):
+def validate_results(data, required, project):
     stats = data["stats"]
     if (data.get("errors") != [] or stats.get("expected") != len(required)
             or any(stats.get(key) != 0 for key in ("unexpected", "flaky", "skipped"))):
@@ -266,20 +253,27 @@ def _classify_e2e_failure(spec):
 
 def online_policy(repo, base):
     doc = policy.revision(repo, base, policy.GATES)
-    if doc is None:
-        return "frontend", "tests/playwright/playwright.config.deploy.ts", "chromium", REQUIRED, SUITE_ID
+    contract = coverage(doc)
     cfg = doc.get("online")
     if (doc.get("format") != "mtw-gates-v1" or not isinstance(cfg, dict)
             or not policy.component(doc.get("frontend"))
-            or not policy.playwright_config(cfg.get("config")) or cfg.get("project") != "chromium"
+            or not policy.playwright_config(cfg.get("config")) or not policy.component(cfg.get("project"))
             or not isinstance(cfg.get("cases"), dict)):
         raise ValueError("Invalid online gates")
     required = set()
+    mapping = cfg.get("ids")
+    if not isinstance(mapping, dict) or not mapping.keys() <= cfg["cases"].keys():
+        raise ValueError("Invalid online test IDs")
+    ids = []
     for file, titles in cfg["cases"].items():
         if (not policy.spec_name(file) or not policy.titles(titles)):
             raise ValueError("Invalid online spec")
+        if file in mapping:
+            check_ids(mapping[file], (), len(titles))
+            ids.extend(mapping[file])
         required.update((file, title) for title in titles)
-    if not REQUIRED <= required or len(required) > 128:
+    check_ids(ids, contract["online_ids"], len(ids))
+    if len(required) > 128:
         raise ValueError("Missing mandatory online test")
     return doc["frontend"], cfg["config"], cfg["project"], required, policy.digest(doc)
 

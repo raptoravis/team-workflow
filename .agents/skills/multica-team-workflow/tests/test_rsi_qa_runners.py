@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import qa_samples
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import isolated_qa as runner
 import project_rsi_cases as cases
@@ -77,6 +78,7 @@ class FixedRunners(unittest.TestCase):
         meta[qa_paths.REPAIR_KEY] = '[]'
         self.assertFalse(dispatcher._qa_repair_pending(item))
 
+    @qa_samples.with_samples
     def test_incomplete_backend_evidence_is_rejected(self):
         for case in ("chapter-travel", "legacy-sqlite-migration", "loopback-assets", "guest-action-save"):
             with tempfile.TemporaryDirectory() as directory:

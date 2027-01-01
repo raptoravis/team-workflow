@@ -6,6 +6,9 @@ Install profiles are ordered attempts, asset generators all run in order.
 """
 
 import json
+import os
+import shutil
+import sys
 import re
 
 
@@ -32,6 +35,18 @@ def _validate(argv, kind):
     if kind == "assets":
         return (len(argv) == 2 and argv[0] == "node"
                 and re.fullmatch(r"scripts/[A-Za-z0-9_-]+\.mjs", argv[1]))
+    if kind in ("frontend", "isolated-frontend"):
+        if argv[:2] == ["pnpm", "install"]:
+            flags = argv[2:]
+            return (len(flags) == len(set(flags)) and "--frozen-lockfile" in flags
+                    and set(flags) <= {"--frozen-lockfile", "--offline", "--prefer-offline", "--ignore-scripts"}
+                    and (kind == "frontend" or "--ignore-scripts" in flags))
+        kind = "npm" if kind == "frontend" else "isolated-npm"
+    if kind in ("backend", "isolated-backend"):
+        if argv[:2] == ["pip", "install"]:
+            return (len(argv) == 7 and argv[2:6] == ["--require-hashes", "--no-deps", "--only-binary=:all:", "-r"]
+                    and re.fullmatch(r"requirements[\w.-]*\.txt", argv[6]))
+        kind = "uv" if kind == "backend" else "isolated-uv"
     if kind in ("npm", "isolated-npm"):
         flags = argv[2:]
         return (argv[:2] == ["npm", "ci"] and len(set(flags)) == len(flags)
@@ -65,7 +80,7 @@ def commands(snapshot, profile, kind, *, limit=1, max_timeout=240):
                 or data["format"] != FORMAT or not isinstance(data["profiles"], dict)):
             raise ValueError("invalid format")
         steps = data["profiles"].get(profile)
-        if not isinstance(steps, list) or not 1 <= len(steps) <= limit:
+        if not isinstance(steps, list) or not (0 if kind == "assets" else 1) <= len(steps) <= limit:
             raise ValueError("missing or invalid profile")
         result = []
         for step in steps:
@@ -77,6 +92,43 @@ def commands(snapshot, profile, kind, *, limit=1, max_timeout=240):
                     or not _validate(argv, kind)):
                 raise ValueError("unsupported command or timeout")
             result.append((argv, timeout))
+        if len({argv[0] for argv, _ in result}) > 1:
+            raise ValueError("mixed installers")
         return result
     except (OSError, ValueError, RuntimeError) as exc:
         raise SetupError(f"Missing or invalid {PATH} profile {profile}") from exc
+
+
+def backend_install(argv, backend, lock, venv, env, run, timeout):
+    """Both installers write only to a private environment. The caller checks its interpreter."""
+    if argv[0] == "uv":
+        uv = shutil.which("uv")
+        if not uv:
+            raise SetupError("uv unavailable for QA setup")
+        return run([uv, *argv[1:]], backend, env, timeout=timeout)
+    if (not _validate(argv, "backend") or argv[-1] != lock.name or not lock.is_file()
+            or lock.resolve() != lock.absolute() or venv.resolve() != venv.absolute()):
+        raise SetupError("Invalid locked requirements")
+    # Only a complete, hashed wheel list. Reject nested requirements, indexes,
+    # VCS URLs, editable installs, local paths and embedded pip options.
+    lines = lock.read_text(encoding="utf8").replace("\\\n", " ").splitlines()
+    rows = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+    if not rows or not all(re.fullmatch(r"[\w.-]+==[\w.+!-]+(?:\s+--hash=sha256:[a-f0-9]{64})+", row)
+                           for row in rows):
+        raise SetupError("QA requirements must contain only pinned hashes")
+    create = run([sys.executable, "-I", "-m", "venv", str(venv)], backend, env, timeout=min(60, timeout))
+    if create.returncode:
+        return create
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    return run([str(python), "-I", "-m", "pip", "--isolated", *argv[1:]], backend, env, timeout=timeout)
+
+
+def frontend_install(argv, npm):
+    if argv[0] == "npm":
+        return npm(argv[1:])
+    if not _validate(argv, "frontend"):
+        raise SetupError("Invalid frontend installer")
+    exe = shutil.which("pnpm.cmd" if os.name == "nt" else "pnpm")
+    if not exe:
+        raise SetupError("pnpm unavailable for QA setup")
+    return [exe, *argv[1:]]

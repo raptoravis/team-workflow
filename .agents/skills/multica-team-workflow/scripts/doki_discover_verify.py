@@ -104,6 +104,8 @@ def config_preflight(evidence, managed):
 
 
 def run_mode(stack, repo, evidence, managed):
+    import qa_project
+    frontend = repo / qa_project.layout(repo)["frontend"]
     evidence.mkdir()
     check_host(evidence)
     spawn = stack._spawn_background
@@ -117,10 +119,10 @@ def run_mode(stack, repo, evidence, managed):
                 command = [*command[:-1], str(Path(__file__).resolve()), "--serve", command[-1], str(evidence)]
             elif kwargs["log_path"] == state / "frontend.log":
                 env = kwargs["env"] = dict(kwargs["env"])
-                env["NODE_PATH"] = str(repo / "frontend/node_modules")
+                env["NODE_PATH"] = str(frontend / "node_modules")
                 env["DOKI_BUILD_TARGET"] = "dev" if managed else "test"
                 env["DOKI_DISCOVER_VERIFY_MODE"] = "managed" if managed else "unmanaged"
-                env["DOKI_DISCOVER_VERIFY_FRONTEND"] = str(repo / "frontend")
+                env["DOKI_DISCOVER_VERIFY_FRONTEND"] = str(frontend)
                 env["DOKI_DISCOVER_VERIFY_EVIDENCE"] = str(evidence)
                 preload = Path(__file__).with_name("doki_discover_preload.mjs").resolve().as_uri()
                 env["NODE_OPTIONS"] = env.get("NODE_OPTIONS", "") + f' --import="{preload}"'
@@ -135,7 +137,7 @@ def run_mode(stack, repo, evidence, managed):
                 raise RuntimeError("Unhealthy verification stack")
             config_preflight(evidence, managed)
             subprocess.run(["node", str(Path(__file__).with_suffix(".mjs")), result["stack"]["frontend_url"],
-                            str(evidence), "managed" if managed else "unmanaged"], cwd=repo / "frontend",
+                            str(evidence), "managed" if managed else "unmanaged"], cwd=frontend,
                            check=True, timeout=300)
         except Exception as error:
             failures = [json.loads(path.read_text("utf8")) for path in evidence.glob("config-*.json")]

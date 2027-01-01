@@ -50,7 +50,7 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
       throw Error('Prepared fixtures require SHA-pinned loopback workers')
     }
   }
-  const { chromium, request } = qaPlaywright(repo, {frontendPackage: resolve(server.root, 'snapshot/frontend/package.json')})
+  const { chromium, request } = qaPlaywright(repo, {frontendPackage: server.frontend_package})
   const account = await acquireAccount({ runId, waitMs: 30000, pollMs: 2000 })
   let browser, loginClient
   try {
@@ -150,7 +150,7 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
         if (cookie) headers.Cookie = cookie
         const identity = await preparation.get(origin + '/api/auth/me', { headers })
         if (!identity.ok() || (await identity.json()).id !== next.user.id) throw Error('Second synthetic identity unavailable')
-        await other.goto(origin + '/api/deploy-info')
+        await other.goto(origin + server.deploy)
         // Queue reads across the short cookie/storage transition; old-account reads
         // are cancelled rather than sent with the second identity's cookies.
         let unlock

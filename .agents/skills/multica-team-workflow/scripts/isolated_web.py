@@ -3,6 +3,8 @@ from pathlib import Path
 import json
 import re
 
+import qa_sources
+
 GUEST = "guest-home-launch.spec.ts"
 ACCOUNT = "account-checkout-return.spec.ts"
 HOME = "home-journey-save.spec.ts"
@@ -59,147 +61,6 @@ test.afterEach(async ({ page }, info) => {
 })
 """
 
-HANDOFF = r"""
-test('MTW call locale handoff retains campaign through email login', async ({page}) => {
-  test.setTimeout(160000)
-  const fixture = await mockLaunch(page, {packId:'three_heirs_en'})
-  await page.route('**/api/lp/three-heirs/reply', route => {
-    const body = route.request().postDataJSON()
-    expect(body.locale).toBe('en')
-    return route.fulfill({contentType:'text/event-stream',body:'data: {"delta":"reply '+body.history.length+'"}\n\ndata: {"done":true}\n\n'})
-  })
-  const campaign = '/lp/three-heirs?utm_source=mtw&gclid=fixture&lang='
-  await page.goto(campaign + 'zh-TW')
-  await expect(page.getByRole('button', {name:'接聽'})).toBeVisible()
-  await page.goto(campaign + 'en')
-  await page.getByRole('button', {name:'Accept Call'}).click()
-  await expect(page.getByRole('log')).toBeVisible()
-  for (let index=0; index<3; index++) {
-    await page.locator('#call-reply').fill('QA '+index)
-    await page.locator('#call-reply').press('Enter')
-    await expect(page.getByRole('log')).toContainText('reply '+index)
-  }
-  const story = page.locator('dialog[open] a[href^="/scripts/three_heirs_en"]').first()
-  await expect(story).toBeVisible()
-  const url = new URL((await story.getAttribute('href'))!,page.url())
-  expect(Object.fromEntries(url.searchParams)).toMatchObject({lang:'en',from_lp:'three-heirs',utm_source:'mtw',gclid:'fixture'})
-  await story.click()
-  await expect(page).toHaveURL(/\/scripts\/three_heirs_en\?/)
-  await settleOpening(page)
-  await page.getByRole('button', {name:'Sign in to save your story'}).click()
-  await signIn(page)
-  await expect(page).toHaveURL(/\/scripts\/three_heirs_en\?.*saveSlot=2.*resume=1/)
-  await expect.poll(() => fixture.requests.some(r => r.signedIn && r.slot === '2')).toBe(true)
-  await fixture.check('lp_accepted', {locale:'en'})
-  await fixture.check('lp_story_clicked', {locale:'en'})
-  expect(fixture.captured.some(e => e.properties.utm_source === 'mtw')).toBe(true)
-  expect(fixture.unreadable).toEqual([])
-})
-"""
-
-JOURNEY = r"""
-test('MTW offered quest switches to an active goal and survives refresh', async ({page, baseURL}, info) => {
-  await page.context().addCookies([{name:'NEXT_LOCALE', value:'zh-TW', url:baseURL!}])
-  const user = {id:'journey-player', display_name:'QA', permissions:[]}
-  const avatar = {id:'avatar', displayName:'QA', level:1, xp:0, nextLevelXp:50}
-  const offered = {title:'寻回灯塔机芯', detail:'到修灯站询问'}
-  const active = {title:'查明停灯真相', detail:'在档案馆调查'}
-  let accepted = false
-  await page.route('**/api/**', route => {
-    const path = new URL(route.request().url()).pathname
-    const json = (value: unknown) => route.fulfill({json:value})
-    if (path === '/api/auth/me') return json(user)
-    if (path === '/api/home') return json({avatarCount:1,defaultAvatarId:'avatar',player:avatar,avatars:[avatar],tasks:[],stats:{worldsPlayed:1}})
-    if (path === '/api/home/character-access') return json({avatarCount:1})
-    if (path === '/api/game/slots') return json({quota:null, slots:[{
-      packId:'quota_harbor', packTitle:'Harbor QA', roomName:'Harbor', slot:1, status:'ready',
-      savedAt:'2026-11-20T12:00:00Z', isCurrentJourney:true,
-      currentObjective:accepted ? active.title : null,
-      currentObjectiveDetail:accepted ? active.detail : null,
-      offeredObjective:accepted ? null : offered, activeObjectives:accepted ? {quest_1:active} : {},
-      defaultTrackedQuest:accepted ? 'quest_1' : null
-    }]})
-    if (path === '/api/home/interests') return json({audience:'all',genres:[],tags:[]})
-    if (path === '/api/home/recommendations') return json({surface:'home',matchCount:0,items:[]})
-    if (path === '/api/plaza') return json({market:[],concepts:[]})
-    if (path === '/api/worlds/catalog') return json({worlds:[]})
-    if (path === '/api/game/packs') return json([])
-    return json({})
-  })
-  await mockAccount(page,user)
-  await page.goto('/home')
-  const card = page.getByTestId('home-journey')
-  await expect(card.getByText(zh.hub.homeJourneyOffered, {exact:true})).toBeVisible()
-  await expect(card.getByText(offered.title,{exact:true})).toBeVisible()
-  await expect(card).not.toContainText(zh.hub.homeJourneyGoal)
-  await card.screenshot({path:info.outputPath('offered.png')})
-  accepted = true
-  await page.reload()
-  await expect(card.getByText(zh.hub.homeJourneyGoal,{exact:true})).toBeVisible()
-  await expect(card.getByText(active.title,{exact:true})).toBeVisible()
-  await expect(card).not.toContainText(offered.title)
-  await expect(card).not.toContainText(zh.hub.homeJourneyOffered)
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-  await card.screenshot({path:info.outputPath('active.png')})
-})
-"""
-
-
-ENCOUNTER_TEST = r"""
-  test.use({hasTouch:touch})
-  test('MTW compact encounter ' + (touch ? 'touch' : 'desktop'), async ({page, baseURL}, info) => {
-    const user = {id:'encounter-player', display_name:'QA', permissions:[]}
-    await page.setViewportSize(touch ? {width:390,height:844} : {width:1024,height:520})
-    async function select(target: ReturnType<Page['locator']>) {
-      if (touch) await target.tap()
-      else await target.click()
-    }
-    await page.context().addCookies([{name:'NEXT_LOCALE',value:'zh-TW',url:baseURL!}])
-    await page.route('**/api/**', route => {
-      const path = new URL(route.request().url()).pathname
-      return route.fulfill({json:path === '/api/auth/me' ? user : {}})
-    })
-    await mockAccount(page,user)
-    const toolbar = page.getByTestId('v3-preview-toolbar')
-    const drawer = page.getByTestId('npc-actions-all-drawer')
-    const meter = page.getByTestId('v3-encounter-meter-value')
-    const action = (i:number) => drawer.getByTestId('npc-drawer-action-'+i)
-    async function openDrawer() {
-      if (!await drawer.isVisible()) {
-        await select(page.getByTestId(touch ? 'npc-compact-actions-toggle' : 'npc-actions-expand-all'))
-      }
-      await expect(drawer).toBeVisible()
-    }
-    await page.goto('/v3-orthogonal-preview')
-    await select(toolbar.getByText('捷径',{exact:true}))
-    await select(toolbar.getByText('质证（顾管家对话）',{exact:true}))
-    await select(toolbar.getByText('收起',{exact:true}))
-    await expect(meter.first()).toHaveText('4 / 4')
-    for (const [index,expected] of [[0,2],[1,1],[2,0]]) {
-      await openDrawer()
-      const tokens = await drawer.locator('[data-proposal-token]').evaluateAll(
-        els => els.map(e => e.getAttribute('data-proposal-token')))
-      expect(tokens).toEqual([index ? 'prop_enc_counter_k_watch_oil' : 'prop_enc_counter_k_ledger_gap',
-        'prop_enc_press','prop_enc_retreat'])
-      const buttons = drawer.getByRole('button',{name:/玩法[說说]明/})
-      await expect(buttons).toHaveCount(3)
-      for (const i of [0,1,2,0]) {
-        const button = buttons.nth(i)
-        const title = (await button.getAttribute('aria-label'))!.split(' · ')[1]
-        await expect(action(i)).toContainText(title)
-        await select(button)
-        await expect(button, 'step '+index+', detail '+i).toHaveAttribute('aria-pressed','true')
-        await expect(drawer.locator('[aria-pressed=true]')).toHaveCount(1)
-        await expect(drawer.getByTestId('npc-drawer-detail')).toContainText(title)
-      }
-      if (index === 0) await page.screenshot({path:info.outputPath('active.png')})
-      await select(action(index))
-      if (expected) await expect(meter.first()).toHaveText(expected + ' / 4')
-      else await expect(meter).toHaveCount(0)
-    }
-  })
-"""
-
 
 def prepare_encounter(frontend: Path):
     """Supply the missing story context in the disposable preview, never change game components."""
@@ -222,7 +83,7 @@ def prepare_encounter(frontend: Path):
         raise ValueError("Missing isolated account fixture")
     for name in (ENCOUNTER, TOUCH):
         mode = "const touch = " + ("true" if name == TOUCH else "false") + "\n"
-        (tests / ("mtw-" + name)).write_text(GUARD + helpers + mode + ENCOUNTER_TEST, encoding="utf8")
+        (tests / ("mtw-" + name)).write_text(GUARD + helpers + mode + qa_sources.text(frontend.parent, "encounter-test.ts"), encoding="utf8")
 
 
 def validate_fixtures(data):
@@ -230,8 +91,8 @@ def validate_fixtures(data):
         if (not isinstance(data, dict) or not isinstance(data["routes"], dict)
                 or not isinstance(data["journey"], dict)):
             raise ValueError
-        expected = {s[5:].replace("/", "_").replace("-", "_")
-                    for s in re.findall(r"'(/api/[\w/-]+)'", JOURNEY)}
+        expected = {"auth_me", "game_packs", "game_slots", "home", "home_character_access",
+                    "home_interests", "home_recommendations", "plaza", "worlds_catalog"}
         if (data["routes"].keys() != expected or len(set(data["routes"].values())) != len(expected)
                 or not all(re.fullmatch(r"/api/(?:[\w-]+/)*[\w-]+", p) for p in data["routes"].values())):
             raise ValueError
@@ -256,17 +117,17 @@ def validate_fixtures(data):
         raise ValueError("Invalid QA fixture data") from exc
 
 
-def journey_script(fixtures):
+def journey_script(fixtures, template):
     if fixtures is None:
-        return JOURNEY
+        return template
     journey = fixtures["journey"]
     # Substitute JSON literals in one pass. No fixture value is executable source.
     literals = {"journey-player": journey["player"], "avatar": journey["avatar"], "quota_harbor": journey["pack"],
                 "寻回灯塔机芯": journey["offered"]["title"], "到修灯站询问": journey["offered"]["detail"],
                 "查明停灯真相": journey["active"]["title"], "在档案馆调查": journey["active"]["detail"]}
-    for path in re.findall(r"'(/api/[\w/-]+)'", JOURNEY):
+    for path in re.findall(r"'(/api/[\w/-]+)'", template):
         literals[path] = fixtures["routes"][path[5:].replace("/", "_").replace("-", "_")]
-    return re.sub(r"'([^'\n]*)'", lambda m: json.dumps(literals[m[1]]) if m[1] in literals else m[0], JOURNEY)
+    return re.sub(r"'([^'\n]*)'", lambda m: json.dumps(literals[m[1]]) if m[1] in literals else m[0], template)
 
 
 def prepare(frontend: Path, *, fixtures=None):
@@ -287,13 +148,13 @@ def prepare(frontend: Path, *, fixtures=None):
   await page.route('**/api/public-runtime-config.js', r => r.fulfill({contentType:'application/javascript', body:'window.__DOKI_PUBLIC_CONFIG__ = {cdnBaseUrl: location.origin}'}))""")
             original = original.replace("diamonds: 60, status:", "diamonds: 60, grants: paid ? [{itemId:'diamond',quantity:60,delivered:true}] : [], status:")
         if name == GUEST:
-            original += HANDOFF
+            original += qa_sources.text(frontend.parent, "handoff.ts")
             original = original.replace("if (await skip.isVisible()) await skip.click()",
                                         "if (await skip.isVisible()) await skip.press('Enter')")
         if name == HOME:
             if "test('journey follows" not in original:
                 raise ValueError(f"Unexpected {HOME} template structure")
-            original = original[:original.index("test('journey follows")] + journey_script(fixtures)
+            original = original[:original.index("test('journey follows")] + journey_script(fixtures, qa_sources.text(frontend.parent, "journey.ts"))
         if name == LANDING:
             original = original.replace("route.abort()", "route.abort('blockedbyclient')")
         (tests / ("mtw-" + name)).write_text(GUARD + original, encoding="utf8")

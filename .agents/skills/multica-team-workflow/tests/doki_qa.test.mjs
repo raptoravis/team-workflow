@@ -291,7 +291,7 @@ test('ensureLocalServer restricts explicit origin override to loopback or dev ho
     else process.env.MTW_DOKI_QA_ORIGIN = prev
   })
   process.env.MTW_DOKI_QA_ORIGIN = 'http://127.0.0.1:35179'
-  assert.equal(ensureLocalServer('.', 'a'.repeat(40)).origin, 'http://127.0.0.1:35179')
+  assert.equal(ensureLocalServer(tmpdir(), 'a'.repeat(40)).origin, 'http://127.0.0.1:35179')
   assert.equal(
     rtcHandshake(new URL('https://webrtc2-ap-web-1.agora.io/api/v2/transpond/webrtc?v=2'), 'POST',
       { origin: 'http://127.0.0.1:35179' }, 'http://127.0.0.1:35179'),
@@ -997,7 +997,7 @@ test('acquireAccount waits briefly and acquires a slot released within waitMs', 
   try {
     await assert.rejects(
       () => acquireAccount({ waitMs: 0, lockPath }),
-      /All three dedicated dev QA account slots are busy/,
+      /All dedicated dev QA account slots are busy/,
     )
     setTimeout(() => held[1].release(), 60)
     const acquired = await acquireAccount({ waitMs: 800, pollMs: 25, lockPath })

@@ -95,7 +95,7 @@ def healthy(state):
             if meta.get("head_sha") != state["sha"] or meta.get("run_id") != state["run_id"]:
                 return False
             seen.append(meta["pid"])
-        return len(set(seen)) == 2 and get(state["origin"] + "/api/health").get("ok") is True
+        return len(set(seen)) == 2 and get(state["origin"] + state["health"]).get("ok") is True
     except (OSError, ValueError, KeyError):
         return False
 
@@ -162,7 +162,9 @@ def supervise(repo, sha):
     for start in spec["fixture_start_ports"]:
         ports.append(verify._pick_free_port(start, exclude=set(ports)))
     a, b, front = ports
-    state = dict(sha=sha, run_id="fixture-" + sha[:12], root=str(root), repo=str(repo),
+    state = dict(health=spec["health"], deploy=spec["deploy"],
+                 frontend_package=str(snapshot / layout["frontend"] / layout["frontend_manifest"]),
+                 sha=sha, run_id="fixture-" + sha[:12], root=str(root), repo=str(repo),
                  origin=f"http://127.0.0.1:{front}", backend_a=f"http://127.0.0.1:{a}",
                  backend_b=f"http://127.0.0.1:{b}", supervisor_pid=os.getpid(), last_used=time.time())
     processes = []
@@ -190,7 +192,7 @@ def supervise(repo, sha):
                 if proc.poll() is not None:
                     raise ValueError("Fixture worker " + name + " exited; inspect its private log")
                 try:
-                    if get(f"http://127.0.0.1:{port}/api/health").get("ok"):
+                    if get(f"http://127.0.0.1:{port}" + spec["health"]).get("ok"):
                         break
                 except (OSError, ValueError):
                     time.sleep(1)

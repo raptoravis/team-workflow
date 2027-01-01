@@ -8,7 +8,8 @@ import sys
 
 def prepare(root, backend):
     root, backend = Path(root).resolve(), Path(backend).resolve()
-    folder = backend.parent / 'frontend/internal-worlds'
+    import qa_project
+    folder = backend.parent / qa_project.layout(backend.parent)['frontend'] / 'internal-worlds'
     script = folder / 'candidates.py'
     if not script.is_file() or script.resolve() != script or not script.is_relative_to(root):
         raise ValueError('missing sandbox inbox script')

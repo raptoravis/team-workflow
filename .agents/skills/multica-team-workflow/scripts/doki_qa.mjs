@@ -91,15 +91,14 @@ export function ensureLocalServer(repo, sha, { sandboxReload = false, mobileFeed
     const isLocal = parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1' && parsed.port
     const isDev = parsed.origin === DEFAULT_REMOTE_ORIGIN
     if (!isLocal && !isDev) throw Error('Unsupported QA origin override')
-    let deployPath = '/api/deploy-info'
-    if (isDev && existsSync(join(repo, '.git'))) {
-      const endpoint = JSON.parse(runLocalServerCli(['deployment', '--repo', resolve(repo), '--sha', sha]))
-      if ('https://' + endpoint.host !== parsed.origin || !/^\/api\/(?:[a-z0-9_-]+\/)*deploy-info$/.test(endpoint.path)) {
+    let settings
+    if (existsSync(join(repo, '.git'))) {
+      settings = JSON.parse(runLocalServerCli(['deployment', '--repo', resolve(repo), '--sha', sha]))
+      if ((isDev && settings.origin !== parsed.origin) || !/^(?:\/[a-zA-Z0-9_-]+)+$/.test(settings.path)) {
         throw Error('Unsupported QA deployment endpoint')
       }
-      deployPath = endpoint.path
     }
-    return { origin: parsed.origin, deployPath, leaseId: null, release: () => {} }
+    return { origin: parsed.origin, deployPath: settings?.path ?? '/api/deploy-info', settings, leaseId: null, release: () => {} }
   }
   const leaseStarted = Date.now()
   const raw = runLocalServerCli([
@@ -116,13 +115,14 @@ export function ensureLocalServer(repo, sha, { sandboxReload = false, mobileFeed
   if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1' || !parsed.port || info.sha !== sha) {
     throw Error('Unexpected local DokiWorlds server endpoint')
   }
-  if (info.deploy_path !== undefined && !/^\/api\/(?:[a-z0-9_-]+\/)*deploy-info$/.test(info.deploy_path)) {
+  if (info.deploy_path !== undefined && !/^(?:\/[a-zA-Z0-9_-]+)+$/.test(info.deploy_path)) {
     throw Error('Unexpected local deployment endpoint')
   }
   const leaseId = info.lease_id ?? null
   let released = false
   return {
     origin: parsed.origin,
+    settings: info.settings,
     deployPath: info.deploy_path ?? '/api/deploy-info',
     leaseId,
     backendPython: info.backend_python,
@@ -143,7 +143,7 @@ export function ensureLocalServer(repo, sha, { sandboxReload = false, mobileFeed
 
 export function qaPlaywright(repo, server) {
   // The prepared snapshot owns lock-pinned dev dependencies; the read-only checkout need not install them.
-  return createRequire(server?.frontendPackage || resolve(repo, 'frontend/package.json'))('playwright')
+  return createRequire(server?.frontendPackage || resolve(repo, server?.settings?.frontend ?? 'frontend', server?.settings?.manifest ?? 'package.json'))('playwright')
 }
 
 export function freeReceipt(receipt) {
@@ -155,14 +155,16 @@ export function freeReceipt(receipt) {
 // Stable per QA machine. Neither Run IDs nor exhausted benefits create identities.
 const machine = createHash('sha256').update(hostname().toLowerCase()).digest('hex').slice(0, 12)
 const qaSlots = [1, 2, 3]
-function requireSlot(slot) {
-  if (!qaSlots.includes(slot)) throw Error('Unknown QA account')
+function requireSlot(slot, profile) {
+  if (!qaSlots.includes(slot) || (profile && !profile.slots.includes(slot))) throw Error('Unknown QA account')
   return slot
 }
 
-export function qaEmail(slot) {
-  requireSlot(slot)
-  return 'qa-mtw-dev-' + machine + '-' + slot + '@e2e.dokiworlds.local'
+export function qaEmail(slot, profile) {
+  requireSlot(slot, profile)
+  const template = profile?.email ?? 'qa-mtw-dev-{machine}-{slot}@e2e.dokiworlds.local'
+  if (template !== 'qa-mtw-dev-{machine}-{slot}@e2e.dokiworlds.local') throw Error('Unknown QA identity')
+  return template.replace('{machine}', machine).replace('{slot}', String(slot))
 }
 
 export function posixLockDir({ baseTmp = tmpdir(), fallbackTmp = '/tmp', maxBytes = 96 } = {}) {
@@ -270,8 +272,10 @@ async function tryAcquireUnixStale(path) {
 // false EADDRINUSE, while the OS still releases the lock on process exit.
 // Scope: Windows pipes are machine-wide; POSIX sockets live in a per-uid 0700 directory, so slots are
 // exclusive per OS user (not across users). QA accounts are per machine, so run QA under one OS user.
-export async function acquireAccount({ slot: requestedSlot, waitMs = 0, pollMs = 2000, lockPath, runId, issue } = {}) {
-  const candidates = requestedSlot === undefined ? qaSlots : [requireSlot(requestedSlot)]
+export async function acquireAccount({ slot: requestedSlot, waitMs = 0, pollMs = 2000, lockPath, runId, issue, profile } = {}) {
+  const candidates = requestedSlot === undefined
+    ? (profile?.slots ?? qaSlots).map(slot => requireSlot(slot, profile))
+    : [requireSlot(requestedSlot, profile)]
   const deadline = Date.now() + Math.max(0, Number(waitMs) || 0)
   const stepMs = Math.max(50, Number(pollMs) || 2000)
   while (true) {
@@ -290,7 +294,7 @@ export async function acquireAccount({ slot: requestedSlot, waitMs = 0, pollMs =
         let released = false
         return {
           slot,
-          email: qaEmail(slot),
+          email: qaEmail(slot, profile),
           active: () => !released && lock.listening,
           async withStoryRequest(request, invoke) {
             if (released || lock.storyProof || request.slot !== slot || request.pid !== process.pid ||
@@ -320,29 +324,41 @@ export async function acquireAccount({ slot: requestedSlot, waitMs = 0, pollMs =
     await new Promise(r => setTimeout(r, Math.min(stepMs, remaining)))
   }
   if (requestedSlot !== undefined) throw Error('Dedicated dev QA account slot ' + requestedSlot + ' is busy')
-  throw Error('All three dedicated dev QA account slots are busy')
+  throw Error('All dedicated dev QA account slots are busy')
 }
 
-function fixedCode(repo) {
-  // Same dev E2E fixtures as prepare-qa-identities.mjs. Never load the .env into process.env.
-  const code = process.env.E2E_AUTH_CODE ??
-    readFileSync(resolve(repo, 'backend/.env'), 'utf8').match(/^AUTH_E2E_FIXED_CODE=(\d{6})$/m)?.[1]
+function fixedCode(repo, server) {
+  const login = server?.settings?.accounts?.login
+  const source = login?.code_env ?? 'E2E_AUTH_CODE'
+  if (!['E2E_AUTH_CODE', 'MTW_QA_AUTH_CODE'].includes(source)) throw Error('Invalid QA code source')
+  let code = process.env[source]
+  if (code === undefined && (!login || login.dotenv_key === 'AUTH_E2E_FIXED_CODE')) {
+    const backend = server?.settings?.backend ?? 'backend'
+    if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(backend)) throw Error('Invalid backend root')
+    const root = resolve(repo, backend)
+    const path = join(root, '.env')
+    if (lstatSync(root).isSymbolicLink() || !lstatSync(path).isFile()) throw Error('Invalid QA code source')
+    code = readFileSync(path, 'utf8').match(/^AUTH_E2E_FIXED_CODE=(\d{6})$/m)?.[1]
+  }
   if (!/^\d{6}$/.test(code)) throw Error('Missing dev E2E login configuration')
   return code
 }
 
-function gateCookies(targetOrigin) {
+function gateCookies(targetOrigin, server) {
   const parsed = new URL(targetOrigin)
-  const gate = process.env.E2E_GATE_PASSWORD
+  const login = server?.settings?.accounts?.login
+  const key = login?.gate_env ?? 'E2E_GATE_PASSWORD'
+  if (!['E2E_GATE_PASSWORD', 'MTW_QA_GATE_PASSWORD'].includes(key)) throw Error('Invalid QA gate source')
+  const gate = process.env[key]
   if (!gate || /[;\s]/.test(gate)) {
     if (parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1') return []
     // A verified public DEV deployment needs no gate cookie. This explicit
     // opt-in never supplies a fallback password or bypasses server-side auth.
-    if (!gate && parsed.origin === DEFAULT_REMOTE_ORIGIN && process.env.MTW_DOKI_QA_PUBLIC_DEV === '1') return []
+    if (!gate && parsed.origin === (server?.settings?.origin ?? DEFAULT_REMOTE_ORIGIN) && process.env.MTW_DOKI_QA_PUBLIC_DEV === '1') return []
     throw Error('Missing dev gate configuration')
   }
   return [{
-    name: 'dokiworlds_pass', value: gate, domain: parsed.hostname, path: '/',
+    name: login?.cookie ?? 'dokiworlds_pass', value: gate, domain: parsed.hostname, path: '/',
     secure: parsed.protocol === 'https:', httpOnly: false, sameSite: 'Lax', expires: -1,
   }]
 }
@@ -496,8 +512,8 @@ export function importValidationBody(manifest, assets) {
   return { data: Buffer.concat(parts), headers: { 'Content-Type': 'multipart/form-data; boundary=' + boundary } }
 }
 
-export function verifyDeployment(deploy, sha) {
-  if (deploy.branch !== 'dev' || !/^[0-9a-f]{40}$/.test(sha) ||
+export function verifyDeployment(deploy, sha, branch = 'dev') {
+  if (deploy.branch !== branch || !/^[0-9a-f]{40}$/.test(sha) ||
       !/^[0-9a-f]{12,40}$/.test(deploy.commit) || !sha.startsWith(deploy.commit)) {
     throw Error('dev deployment does not match verified SHA')
   }
@@ -1021,6 +1037,7 @@ async function guestBrowser(repo, runId, sha, { mobileFeedFixture } = {}) {
   requireRun(runId)
   const server = ensureLocalServer(repo, sha, { mobileFeedFixture })
   const targetOrigin = server.origin
+  const profile = server.settings?.accounts
   let browser
   try {
     const { chromium } = qaPlaywright(repo, server)
@@ -1030,11 +1047,12 @@ async function guestBrowser(repo, runId, sha, { mobileFeedFixture } = {}) {
       try { return await rawClose(...args) } finally { server.release() }
     }
     browser.once?.('disconnected', () => server.release())
-    const context = await browser.newContext({ baseURL: targetOrigin, locale: 'zh-TW', serviceWorkers: 'block',
-      extraHTTPHeaders: { 'Accept-Language': 'zh-TW,en;q=0.9' } })
-    const cookies = gateCookies(targetOrigin)
+    const guestLocale = profile?.guest_locale ?? 'zh-TW'
+    const context = await browser.newContext({ baseURL: targetOrigin, locale: guestLocale, serviceWorkers: 'block',
+      extraHTTPHeaders: { 'Accept-Language': guestLocale + ',en;q=0.9' } })
+    const cookies = gateCookies(targetOrigin, server)
     if (cookies.length) await context.addCookies(cookies)
-    const check = async () => verifyDeployment(await json(context.request, server.deployPath, {}, targetOrigin), sha)
+    const check = async () => verifyDeployment(await json(context.request, server.deployPath, {}, targetOrigin), sha, server.settings?.branch)
     await check()
     // Local ports are outside Google's allowed origins. These checks only exercise email login.
     if (isLoopbackHttp(targetOrigin)) {
@@ -1048,7 +1066,7 @@ async function guestBrowser(repo, runId, sha, { mobileFeedFixture } = {}) {
           })
         })
     }
-    return { browser, context, page: await context.newPage(), check, origin: targetOrigin }
+    return { browser, context, page: await context.newPage(), check, origin: targetOrigin, settings: server.settings }
   } catch (error) {
     if (browser) await browser.close()
     else server.release()
@@ -1070,7 +1088,8 @@ export async function openGuestQA(repo, runId, sha, { mobileFeedFixture } = {}) 
 
 // A pre-authenticated openQA page would skip the login dialog and its navigation callback.
 export async function verifyHeaderCreateLogin(repo, runId, sha) {
-  const { browser, context, page, check, origin: targetOrigin } = await guestBrowser(repo, runId, sha)
+  const { browser, context, page, check, origin: targetOrigin, settings } = await guestBrowser(repo, runId, sha)
+  const profile = settings?.accounts
   let account
   try {
     const errors = []
@@ -1086,7 +1105,7 @@ export async function verifyHeaderCreateLogin(repo, runId, sha) {
     page.on('framenavigated', frame => {
       if (frame === page.mainFrame() && new URL(frame.url()).pathname.startsWith('/scripts/')) errors.push('play')
     })
-    const home = await page.goto('/', { waitUntil: 'domcontentloaded' })
+    const home = await page.goto(profile?.resources.guest_entry ?? '/', { waitUntil: 'domcontentloaded' })
     if (!home?.ok() || page.url() !== targetOrigin + '/') throw Error('dev guest homepage unavailable')
     const create = page.getByRole('button', { name: '創作', exact: true })
     await create.waitFor()
@@ -1101,8 +1120,8 @@ export async function verifyHeaderCreateLogin(repo, runId, sha) {
     const dialog = page.getByRole('dialog', { name: '登入', exact: true })
     await dialog.waitFor()
     await check()
-    const code = fixedCode(repo)
-    account = await acquireAccount({ waitMs: 30000, pollMs: 2000 })
+    const code = fixedCode(repo, { settings })
+    account = await acquireAccount({ profile, waitMs: profile?.wait_ms ?? 30000, pollMs: profile?.poll_ms ?? 2000 })
     let session
     try {
       if (new URL(page.url()).origin !== targetOrigin) throw Error()
@@ -1497,15 +1516,29 @@ export function stageSandboxReloadCli(repo, sha, tempRoot = tmpdir()) {
     cwd: resolve(repo), stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000, windowsHide: true,
   })
   let listing
+  let cliRoot
   try {
     if (git('cat-file', '-t', sha).toString().trim() !== 'commit') throw Error()
-    listing = git('ls-tree', '-r', '-z', sha, '--', 'packages/doki-cli/src', 'packages/doki-cli/package.json')
+    const layoutEntry = git('ls-tree', '-l', sha, '--', '.mtw/qa/layout.json').toString().trim()
+    cliRoot = 'packages/doki-cli'
+    if (layoutEntry) {
+      const parts = layoutEntry.split(/\s+/)
+      if (parts[0] !== '100644' || parts[1] !== 'blob' || Number(parts[3]) > 16384) throw Error()
+      const doc = JSON.parse(git('cat-file', 'blob', parts[2]).toString())
+      const safe = v => typeof v === 'string' && /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,79}$/.test(v) && !v.endsWith('.')
+      if (doc.format !== 'mtw-qa-layout-v1' || !safe(doc.packages) || !safe(doc.legacy_cli)) throw Error()
+      cliRoot = doc.packages + '/' + doc.legacy_cli
+    }
+    listing = git('ls-tree', '-r', '-z', sha, '--', cliRoot + '/src', cliRoot + '/package.json')
   } catch {
     throw Error('QA CLI deployment commit is unavailable')
   }
   const files = new Map()
   for (const entry of listing.toString().split('\0').slice(0, -1)) {
-    const match = /^100(?:644|755) blob ([a-f0-9]{40})\tpackages\/doki-cli\/(package\.json|src\/[a-z0-9][a-z0-9-]*\.mjs)$/.exec(entry)
+    const [header, path] = entry.split('\t')
+    if (!path?.startsWith(cliRoot + '/') || entry.split('\t').length !== 2) throw Error('Unexpected QA CLI source path')
+    const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(package\.json|src\/[a-z0-9][a-z0-9-]*\.mjs)$/.exec(
+      header + '\t' + path.slice(cliRoot.length + 1))
     if (!match || files.has(match[2]) || /^src\/(?:con|prn|aux|nul|com[0-9]|lpt[0-9])\./.test(match[2])) {
       throw Error('Unexpected file in QA CLI source tree')
     }
@@ -1982,7 +2015,7 @@ export async function testReadService(kind, owner, api) {
     [entry, listing].every(v => v?.packId === id && v.sourcePackId === draft.packId && v.versionId === versionId)
 }
 
-export async function openQA(repo, runId, sha, { creator = false, locale = 'en', entryPath = '/', resumeSlot, reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue, readProbe } = {}) {
+export async function openQA(repo, runId, sha, { creator = false, locale, entryPath = '/', resumeSlot, reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue, readProbe } = {}) {
   requireRun(runId)
   if (!['/', '/create/h5'].includes(entryPath) || (entryPath !== '/' && (creator ||
       [reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue, readProbe]
@@ -2066,6 +2099,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
   if (sandboxReload) verifyReloadClaim()
   const server = ensureLocalServer(repo, sha, { sandboxReload: sandboxReload === 'DOKI-207' })
   const targetOrigin = server.origin
+  const profile = server.settings?.accounts
   const reads = !readProbe && !creator && !reviewed && !publishedStory && !reconnect && !originalSaveIssue && server.leaseId
     ? qaReadCounters(targetOrigin) : null
   let client, browser, account, sandbox
@@ -2075,11 +2109,12 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       throw Error('Managed QA sandbox lease unavailable')
     }
     const { chromium, request } = qaPlaywright(repo, server)
-    const code = fixedCode(repo)
-    client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(targetOrigin) } })
-    verifyDeployment(await json(client, server.deployPath, {}, targetOrigin), sha)
-    account = await acquireAccount({ slot: requestedSlot, waitMs: reviewed ? 180000 : 30000,
-      pollMs: 2000, runId, issue: freeStoryIssue })
+    const code = fixedCode(repo, server)
+    client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(targetOrigin, server) } })
+    verifyDeployment(await json(client, server.deployPath, {}, targetOrigin), sha, server.settings?.branch)
+    account = await acquireAccount({ slot: requestedSlot, profile,
+      waitMs: reviewed ? profile?.review_wait_ms ?? 180000 : profile?.wait_ms ?? 30000,
+      pollMs: profile?.poll_ms ?? 2000, runId, issue: freeStoryIssue })
     const { email, slot } = account
     await json(client, '/api/auth/email/send-code', { method: 'POST', data: { email } }, targetOrigin)
     const session = await json(client, '/api/auth/email/verify', {
@@ -2137,9 +2172,9 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       if (!sandbox) return releaseAll()
       void sandbox.close().catch(() => {}).finally(releaseAll)
     })
-    const context = await browser.newContext({ storageState: state, locale, serviceWorkers: 'block' })
+    const context = await browser.newContext({ storageState: state, locale: locale ?? profile?.locale ?? 'en', serviceWorkers: 'block' })
     const verifyAccount = async reviewPack => {
-      verifyDeployment(await json(context.request, server.deployPath, {}, targetOrigin), sha)
+      verifyDeployment(await json(context.request, server.deployPath, {}, targetOrigin), sha, server.settings?.branch)
       return checkAccount(context.request, session, email, reviewPack, targetOrigin)
     }
     if (sandboxReload) {
@@ -2152,7 +2187,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
         live: () => owned() && browser.isConnected(),
         verify: async () => {
           verifyReloadClaim()
-          verifyDeployment(await json(sandboxClient, server.deployPath, {}, targetOrigin), sha)
+          verifyDeployment(await json(sandboxClient, server.deployPath, {}, targetOrigin), sha, server.settings?.branch)
           return checkAccount(sandboxClient, session, email, undefined, targetOrigin)
         },
       })
@@ -2398,6 +2433,8 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
       })
     }
     const runtimeEvidence = sandbox && sandboxRuntimeEvidence(page, targetOrigin, sandbox.boundPlayUrl)
+    if (entryPath === '/' && !creator && [reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture,
+        candidate, originalSaveIssue, readProbe].every(v => v === undefined)) entryPath = profile?.resources.entry ?? '/'
     const home = await page.goto(targetOrigin + (entryPath === '/' ? '' : entryPath), { waitUntil: 'domcontentloaded' })
     if (!home?.ok() || new URL(page.url()).origin !== targetOrigin || page.url().includes('/gate.html')) {
       throw Error('dev homepage gate failed')
@@ -2476,6 +2513,9 @@ export async function openQA(repo, runId, sha, { creator = false, locale = 'en',
     }
     const pending = new Map()
     const story = (language, { existingOnly = false } = {}) => {
+      if (profile && !profile.resources.story_locales.includes(language === 'zh' ? 'zh-TW' : language)) {
+        throw Error('Unavailable QA story language')
+      }
       const key = JSON.stringify([language, existingOnly])
       if (!pending.has(key)) pending.set(key, prepare(language, existingOnly).finally(() => pending.delete(key)))
       return pending.get(key)
@@ -2582,6 +2622,7 @@ export async function verifyDoki330PinnedDraft(repo, runId, sha, overrides) {
   const { issue, slot: pinnedSlot, packId, versionId, baseSha, tree } = DOKI_330_PINNED
   const server = ensureLocalServer(repo, sha)
   const targetOrigin = server.origin
+  const profile = server.settings?.accounts
   let client, browser, account
   try {
     if (!server.active?.() || !/^[a-f0-9]{32}$/.test(server.leaseId) ||
@@ -2589,10 +2630,10 @@ export async function verifyDoki330PinnedDraft(repo, runId, sha, overrides) {
       throw Error('Managed local server lease unavailable for DOKI-330 pinned verification')
     }
     const { chromium, request } = qaPlaywright(repo, server)
-    const code = fixedCode(repo)
-    client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(targetOrigin) } })
-    verifyDeployment(await json(client, server.deployPath, {}, targetOrigin), sha)
-    account = await acquireAccount({ slot: pinnedSlot, waitMs: 180000, pollMs: 2000, runId, issue })
+    const code = fixedCode(repo, server)
+    client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(targetOrigin, server) } })
+    verifyDeployment(await json(client, server.deployPath, {}, targetOrigin), sha, server.settings?.branch)
+    account = await acquireAccount({ slot: pinnedSlot, profile, waitMs: profile?.review_wait_ms ?? 180000, pollMs: profile?.poll_ms ?? 2000, runId, issue })
     if (account.slot !== pinnedSlot) throw Error('Expected exclusive QA slot 1')
     const { email } = account
     await json(client, '/api/auth/email/send-code', { method: 'POST', data: { email } }, targetOrigin)
@@ -2906,6 +2947,7 @@ export async function openDoki321CandidatePlay(repo, runId, sha, stateDir, overr
   const resolvedStateDir = resolve(stateDir)
   const server = ensureLocalServer(resolvedRepo, sha)
   const managedOrigin = server.origin
+  const profile = server.settings?.accounts
   let client, browser, account
   try {
     if (!server.active?.() || !/^[a-f0-9]{32}$/.test(server.leaseId) ||
@@ -2913,10 +2955,10 @@ export async function openDoki321CandidatePlay(repo, runId, sha, stateDir, overr
       throw Error('Managed local server lease unavailable for DOKI-321 candidate play')
     }
     const { chromium, request } = qaPlaywright(resolvedRepo, server)
-    const code = fixedCode(resolvedRepo)
-    client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(managedOrigin) } })
-    verifyDeployment(await json(client, server.deployPath, {}, managedOrigin), sha)
-    account = await acquireAccount({ slot: pinnedSlot, waitMs: 180000, pollMs: 2000, runId, issue })
+    const code = fixedCode(resolvedRepo, server)
+    client = await request.newContext({ storageState: { origins: [], cookies: gateCookies(managedOrigin, server) } })
+    verifyDeployment(await json(client, server.deployPath, {}, managedOrigin), sha, server.settings?.branch)
+    account = await acquireAccount({ slot: pinnedSlot, profile, waitMs: profile?.review_wait_ms ?? 180000, pollMs: profile?.poll_ms ?? 2000, runId, issue })
     if (account.slot !== pinnedSlot) throw Error('Expected exclusive QA slot 2')
     const { email } = account
     await json(client, '/api/auth/email/send-code', { method: 'POST', data: { email } }, managedOrigin)
@@ -3007,7 +3049,7 @@ export async function openDoki321CandidatePlay(repo, runId, sha, stateDir, overr
     }
 
     const check = async () => {
-      verifyDeployment(await json(client, server.deployPath, {}, managedOrigin), sha)
+      verifyDeployment(await json(client, server.deployPath, {}, managedOrigin), sha, server.settings?.branch)
       await checkAccount(client, session, email, undefined, managedOrigin)
       const freshAuth = await authorizeLive()
       if (freshAuth.origin !== candidateOrigin || freshAuth.tree !== tree ||

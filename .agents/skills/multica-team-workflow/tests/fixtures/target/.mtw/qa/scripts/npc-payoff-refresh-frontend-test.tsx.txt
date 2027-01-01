@@ -1,0 +1,150 @@
+// MTW isolated npc-payoff-refresh card face, drawer, detail panel, and refresh parity verification.
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { NextIntlClientProvider } from 'next-intl'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import english from '../../../../messages/en.json'
+import rawPack from '../../../fixtures/content/greystone.pack.json'
+import { createContentRegistry, createInitialFreeRoamState, createPlayerFromProfession } from '@/free-roam'
+import type { CompiledContentPack, ContentAction, ToolProposalOption } from '@/free-roam/types'
+import { actionDisplayCopy } from '@/free-roam/ui/extensions/conversation/english-proposal-copy'
+import { ConversationActionCards } from '@/free-roam/ui/extensions/conversation/ConversationActionCards'
+import { NpcActionColumn } from '@/free-roam/ui/extensions/conversation/NpcActionColumn'
+import { resolveHudTheme } from '@/free-roam/ui/hud-themes'
+
+type ScenarioRecord = {
+  before: ToolProposalOption
+  after: ToolProposalOption
+  expected: string | null
+}
+
+const cardsPath = resolve(__dirname, '../../../../../npc-payoff-refresh-cards.json')
+const scenarios: Record<string, ScenarioRecord> = JSON.parse(readFileSync(cardsPath, 'utf8'))
+
+function buildFixture() {
+  const pack = structuredClone(rawPack) as unknown as CompiledContentPack
+  pack.manifest.language = 'en'
+  const registry = createContentRegistry(pack)
+  const state = createInitialFreeRoamState(registry, createPlayerFromProfession(registry, 'profession_scout'), 7)
+  const npc = registry.all('npc')[0]
+  return { registry, state, npc }
+}
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+describe('mtw npc-payoff-refresh card face and detail parity', () => {
+  const names = [
+    'exact_240',
+    'over_240_payoff',
+    'indivisible_authored',
+    'indivisible_rule_grounded',
+    'indivisible_omit',
+  ] as const
+
+  for (const name of names) {
+    it(`renders consistent card face, drawer, and detail hint before and after refresh (${name})`, () => {
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const record = scenarios[name]
+      expect(record).toBeDefined()
+      const { registry, state, npc } = buildFixture()
+
+      for (const phase of ['before', 'after'] as const) {
+        cleanup()
+        const card = record[phase]
+        const resolved = actionDisplayCopy(card, card, 'en', [])
+        if (record.expected === null) {
+          expect(card.futureHint ?? null).toBeNull()
+          expect(card.detail?.futureHint ?? null).toBeNull()
+          expect(resolved.futureHint ?? null).toBeNull()
+        } else {
+          expect(card.futureHint).toBe(record.expected)
+          expect(card.detail?.futureHint).toBe(record.expected)
+          expect(resolved.futureHint).toBe(record.expected)
+        }
+
+        // 1. Verify NPC card face and expanded drawer via NpcActionColumn.
+        render(
+          <NextIntlClientProvider locale="en" timeZone="UTC" messages={english}>
+            <NpcActionColumn
+              entity={npc}
+              registry={registry}
+              state={state}
+              hudTheme={resolveHudTheme('obsidian_gold')}
+              busy={false}
+              reducedMotion
+              relationshipScore={0}
+              questCuePhase="idle"
+              questSweep={0}
+              activeSides={[]}
+              matchingEncounter={null}
+              handoffChoices={[]}
+              npcQuests={[]}
+              npcDeliveries={[]}
+              offeredCommissions={[]}
+              trackedQuests={[]}
+              questPreview={null}
+              onSelectQuestPreview={vi.fn()}
+              onPerformCommission={vi.fn()}
+              onExecuteHandoff={vi.fn()}
+              onExecuteProposal={vi.fn()}
+              proposals={[card]}
+              lockedActions={[{ toolId: 'mtw_locked_placeholder', shortTitle: 'Locked', unlockHint: 'Locked', costLabel: '', payoffLabel: '' }]}
+            />
+          </NextIntlClientProvider>,
+        )
+        expect(screen.getByTestId('conversation-option-0')).toBeTruthy()
+        fireEvent.click(screen.getByTestId('npc-actions-expand-all'))
+        const drawerCard = screen.getByTestId('npc-drawer-action-0')
+        expect(drawerCard).toBeTruthy()
+        if (record.expected === null) {
+          expect(drawerCard.textContent).not.toContain('Aftermath')
+        } else {
+          expect(drawerCard.textContent).toContain(resolved.title)
+        }
+
+        // 2. Verify conversation card face and detail panel parity via ConversationActionCards.
+        cleanup()
+        const choiceAction = {
+          id: 'action_tool_proposal',
+          label: card.displayText,
+          target_id: npc.id,
+        } as unknown as ContentAction
+        render(
+          <NextIntlClientProvider locale="en" timeZone="UTC" messages={english}>
+            <ConversationActionCards
+              choices={[{
+                action: choiceAction,
+                text: card.displayText,
+                option: { id: `opt-${name}-${phase}`, label: card.displayText, toolProposal: card },
+              }]}
+              state={state}
+              registry={registry}
+              targetId={npc.id}
+              onChoose={vi.fn()}
+              busy={false}
+            />
+          </NextIntlClientProvider>,
+        )
+
+        const option = screen.getByTestId('conversation-option-0')
+        expect(option.textContent).toContain(resolved.title)
+        fireEvent.pointerMove(option, { pointerType: 'mouse', buttons: 0, clientX: 50, clientY: 80 })
+        const panel = screen.getByTestId('tool-proposal-detail-panel')
+        const aftermathBox = panel.querySelector('.border-l-2')
+        if (record.expected === null) {
+          expect(aftermathBox).toBeNull()
+        } else {
+          expect(aftermathBox).not.toBeNull()
+          expect(aftermathBox?.textContent).toContain(record.expected)
+          expect(panel.textContent).toContain(record.expected)
+        }
+      }
+
+      expect(consoleError).not.toHaveBeenCalled()
+    })
+  }
+})

@@ -9,6 +9,7 @@ import sys
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import qa_samples
 import test_qa_paths as f
 import native_dispatch as nd
 import qa_paths
@@ -143,6 +144,7 @@ class Sandbox(unittest.TestCase):
             proof.write_text("",encoding="utf8")
             with self.assertRaises(ValueError):execute(names)
 
+    @qa_samples.with_samples
     def test_encounter_supplement_is_version_bound_and_uses_only_the_preview_shell(self):
         sha = "a" * 40
         with tempfile.TemporaryDirectory() as tmp:

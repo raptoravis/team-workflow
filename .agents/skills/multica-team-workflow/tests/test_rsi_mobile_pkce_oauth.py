@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import qa_samples
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
 import isolated_qa
@@ -87,6 +88,7 @@ class MobilePkceOAuthIsolation(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "incomplete"):
                     isolated_qa.run_backend(case, backend, Path(sys.executable), {})
 
+    @qa_samples.with_samples
     def test_frontend_bridge_helper_writes_isolated_test_and_enforces_complete_count(self):
         with tempfile.TemporaryDirectory() as tmp:
             frontend = Path(tmp) / "src/frontend"
@@ -115,6 +117,7 @@ class MobilePkceOAuthIsolation(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "incomplete mobile PKCE frontend"):
                     isolated_qa.run_mobile_pkce_frontend(frontend, {})
 
+    @qa_samples.with_samples
     def test_mobile_client_helper_requires_exact_checks(self):
         with tempfile.TemporaryDirectory() as tmp:
             mobile = Path(tmp) / "src/mobile"

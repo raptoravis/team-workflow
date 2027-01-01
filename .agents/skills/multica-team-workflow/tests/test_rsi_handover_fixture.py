@@ -8,11 +8,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import qa_samples
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import isolated_qa as runner
 
 
 class HandoverFixture(unittest.TestCase):
+    @qa_samples.with_samples
     def test_guarded_fixture_requires_the_full_matrix(self):
         with tempfile.TemporaryDirectory() as directory:
             backend = Path(directory) / "src/backend"

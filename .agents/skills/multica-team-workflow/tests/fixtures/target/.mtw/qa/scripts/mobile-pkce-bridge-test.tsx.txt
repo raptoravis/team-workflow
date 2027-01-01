@@ -1,0 +1,129 @@
+// MTW isolated /auth/mobile bridge page verification.
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { NextIntlClientProvider } from 'next-intl'
+import { afterEach, expect, it, vi } from 'vitest'
+import MobileAuthPage from '@/app/auth/mobile/page'
+import english from '../../../messages/en.json'
+
+let currentParams = new URLSearchParams()
+const mocks = vi.hoisted(() => ({ loadGoogle: vi.fn(async () => {}) }))
+
+vi.mock('next/navigation', () => ({ useSearchParams: () => currentParams }))
+vi.mock('@/auth/google', async importOriginal => ({
+  ...await importOriginal<typeof import('@/auth/google')>(),
+  loadGoogleIdentity: mocks.loadGoogle,
+}))
+
+afterEach(() => {
+  cleanup()
+  vi.clearAllMocks()
+  vi.restoreAllMocks()
+  delete window.google
+  currentParams = new URLSearchParams()
+})
+
+function renderBridge() {
+  return render(
+    <NextIntlClientProvider locale="en" messages={english}>
+      <MobileAuthPage />
+    </NextIntlClientProvider>,
+  )
+}
+
+it('shows missing-ticket error link without calling bind for malformed ticket', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+  currentParams = new URLSearchParams({ ticket: 'short' })
+
+  renderBridge()
+
+  expect(await screen.findByText(english.mobileAuth.missingTicket)).toBeTruthy()
+  const link = screen.getByRole('link', { name: english.mobileAuth.returnToApp })
+  expect(link.getAttribute('href')).toBe('dokiworlds://auth-callback?error=missing_ticket')
+  expect(fetchSpy).not.toHaveBeenCalled()
+  expect(consoleError).not.toHaveBeenCalled()
+})
+
+it('binds valid ticket, mounts GIS redirect button, and uses returned exp:// callback', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const initialize = vi.fn()
+  const renderButton = vi.fn()
+  window.google = { accounts: { id: { initialize, renderButton, prompt: vi.fn() } } }
+  const expoReturn = 'exp://127.0.0.1:8081/--/auth-callback'
+  const ticket = 'mtw_valid_ticket_1234567890abcdef'
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+    new Response(JSON.stringify({ ok: true, returnUrl: expoReturn }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  )
+  currentParams = new URLSearchParams({ ticket })
+
+  renderBridge()
+
+  await waitFor(() => expect(renderButton).toHaveBeenCalledOnce())
+  expect(fetchSpy).toHaveBeenCalledWith(
+    '/api/auth/mobile/oauth/bind',
+    expect.objectContaining({
+      method: 'POST',
+      credentials: 'same-origin',
+      body: JSON.stringify({ ticket }),
+    }),
+  )
+  expect(initialize).toHaveBeenCalledWith(
+    expect.objectContaining({
+      ux_mode: 'redirect',
+      login_uri: `${window.location.origin}/api/auth/mobile/google/callback`,
+    }),
+  )
+  expect(renderButton.mock.calls[0][1]).not.toHaveProperty('state')
+  const cancel = screen.getByRole('link', { name: english.mobileAuth.cancelAndReturn })
+  expect(cancel.getAttribute('href')).toBe(`${expoReturn}?error=cancelled`)
+  expect(consoleError).not.toHaveBeenCalled()
+})
+
+it('shows expired-ticket link when bind rejects with 400', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const ticket = 'mtw_expired_ticket_1234567890abcd'
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+    new Response(JSON.stringify({ detail: 'expired' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    }),
+  )
+  currentParams = new URLSearchParams({ ticket })
+
+  renderBridge()
+
+  expect(await screen.findByText(english.mobileAuth.missingTicket)).toBeTruthy()
+  const link = screen.getByRole('link', { name: english.mobileAuth.returnToApp })
+  expect(link.getAttribute('href')).toBe('dokiworlds://auth-callback?error=expired_ticket')
+  expect(consoleError).not.toHaveBeenCalled()
+})
+
+it('shows failure state on injected 500 bind error and recovers on retry', async () => {
+  const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const initialize = vi.fn()
+  const renderButton = vi.fn()
+  window.google = { accounts: { id: { initialize, renderButton, prompt: vi.fn() } } }
+  const ticket = 'mtw_retry_ticket_1234567890abcdef'
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(new Response('server error', { status: 500 }))
+    .mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, returnUrl: 'dokiworlds://auth-callback' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+  currentParams = new URLSearchParams({ ticket })
+
+  renderBridge()
+
+  expect(await screen.findByText(english.mobileAuth.googleLoadFailed)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: english.mobileAuth.retry }))
+
+  await waitFor(() => expect(renderButton).toHaveBeenCalledOnce())
+  expect(fetchSpy).toHaveBeenCalledTimes(2)
+  expect(screen.queryByText(english.mobileAuth.googleLoadFailed)).toBeNull()
+  expect(consoleError).not.toHaveBeenCalled()
+})

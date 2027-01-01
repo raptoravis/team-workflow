@@ -1,0 +1,140 @@
+{
+  "format": "mtw-gates-v1",
+  "frontend": "frontend",
+  "smoke": [
+    {
+      "name": "director-transport",
+      "minimum": 7,
+      "port": 15191,
+      "config": "tests/playwright/playwright.director-transport.config.ts",
+      "spec": "director-transport.spec.ts",
+      "project": null
+    },
+    {
+      "name": "conversation-notice",
+      "minimum": 17,
+      "port": 15263,
+      "config": "tests/playwright/playwright.conversation-notice.config.ts",
+      "spec": "conversation-notice.spec.ts",
+      "project": "chromium"
+    }
+  ],
+  "cli": {
+    "root": "packages/doki-cli",
+    "tests": "tests",
+    "minimum": 64,
+    "required": [
+      "full CLI workflow:",
+      "asset transaction preserves the previous tree and can retry after last digest mismatch",
+      "asset transaction preserves the previous tree and can retry after partial staging write",
+      "asset transaction preserves the previous tree and can retry after project rename"
+    ],
+    "ids": [
+      "cli-lifecycle",
+      "digest-mismatch",
+      "staging-write",
+      "project-rename"
+    ]
+  },
+  "online": {
+    "config": "tests/playwright/playwright.config.deploy.ts",
+    "project": "chromium",
+    "cases": {
+      "account.spec.ts": [
+        "deploy: email login + /api/auth/me",
+        "deploy: guest library starts without account or guest saves",
+        "deploy: account save isolated from guest",
+        "deploy: empty guest import leaves the account save unchanged",
+        "deploy: UI email login with fixed OTP"
+      ],
+      "creator-dsh.spec.ts": [
+        "deploy: creator read APIs work and advanced authoring stays disabled",
+        "deploy: creator + dsh guards reject anonymous requests",
+        "deploy: creator center works without exposing advanced authoring"
+      ],
+      "guest-access.spec.ts": [
+        "guest can browse and play a published V3 story without sign-in",
+        "guest login becomes interactive on hydration without waiting for the feed",
+        "guest sees the selected world and its poster before hydration",
+        "guest opening Creator is sent to sign in with a return target"
+      ],
+      "entry-reads.spec.ts": [
+        "samples dev entry slot reads for transient HTTP failures"
+      ],
+      "smoke.spec.ts": [
+        "launch promotion exposes guest allowance and server clock"
+      ],
+      "surfaces.spec.ts": [
+        "guest is asked to sign in before settings and ops (zh-TW)",
+        "guest is asked to sign in before settings and ops (en)"
+      ]
+    },
+    "ids": {
+      "account.spec.ts": [
+        "email-auth",
+        "guest-library",
+        "account-isolation",
+        "guest-import",
+        "login-ui"
+      ],
+      "creator-dsh.spec.ts": [
+        "creator-read",
+        "creator-guards",
+        "creator-ui"
+      ],
+      "guest-access.spec.ts": [
+        "guest-play",
+        "guest-hydration",
+        "guest-poster",
+        "creator-redirect"
+      ],
+      "entry-reads.spec.ts": [
+        "entry-reads"
+      ],
+      "smoke.spec.ts": [
+        "promotion"
+      ],
+      "surfaces.spec.ts": [
+        "locale-zh",
+        "locale-en"
+      ]
+    }
+  },
+  "contract": {
+    "smoke": {
+      "director-transport": {
+        "minimum": 7,
+        "project": null
+      },
+      "conversation-notice": {
+        "minimum": 17,
+        "project": "chromium"
+      }
+    },
+    "cli": 64,
+    "cli_ids": [
+      "cli-lifecycle",
+      "digest-mismatch",
+      "staging-write",
+      "project-rename"
+    ],
+    "online_ids": [
+      "email-auth",
+      "guest-library",
+      "account-isolation",
+      "guest-import",
+      "login-ui",
+      "creator-read",
+      "creator-guards",
+      "creator-ui",
+      "guest-play",
+      "guest-hydration",
+      "guest-poster",
+      "creator-redirect",
+      "entry-reads",
+      "promotion",
+      "locale-zh",
+      "locale-en"
+    ]
+  }
+}

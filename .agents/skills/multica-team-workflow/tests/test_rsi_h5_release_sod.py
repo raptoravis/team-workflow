@@ -10,6 +10,7 @@ from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import env_isolation  # noqa: E402,F401
+import qa_samples
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
 import isolated_qa
@@ -137,6 +138,7 @@ class H5ReleaseSodIsolation(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     isolated_qa._validate_h5_release_sod_proof(proof_path)
 
+    @qa_samples.with_samples
     def test_whole_file_includes_new_nodes_and_rejects_missing_duplicate_or_changed_evidence(self):
         for fault in (None, 'missing', 'duplicate', 'changed_collection', 'skipped', 'failed_collection'):
             with self.subTest(fault=fault):

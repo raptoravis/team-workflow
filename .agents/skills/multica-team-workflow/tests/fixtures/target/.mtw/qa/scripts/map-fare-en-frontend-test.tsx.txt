@@ -1,0 +1,122 @@
+// MTW isolated map-fare-en MapDrawer / JourneyMap English fare & locked-route verification.
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { NextIntlClientProvider } from 'next-intl'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import en from '../../../../messages/en.json'
+import { createContentRegistry } from '@/free-roam'
+import type { CompiledContentPack, FreeRoamStateV5 } from '@/free-roam/types'
+import { MapDrawer } from '@/free-roam/ui/extensions/scene/MapDrawer'
+import { gameMapView } from '@/free-roam/ui/extensions/scene/game-map-view'
+
+type FixturePayload = {
+  pack: CompiledContentPack
+  richState: FreeRoamStateV5
+  lowFundsState: FreeRoamStateV5
+  ids: {
+    startRoom: string
+    freeRoom: string
+    paidRoom: string
+    lockedRoom: string
+    freeTravel: string
+    paidTravel: string
+    lockedTravel: string
+    lockedReason: string
+    expectedFare: string
+  }
+}
+
+const fixturePath = resolve(__dirname, '../../../../../map-fare-en-fixture.json')
+const fixture: FixturePayload = JSON.parse(readFileSync(fixturePath, 'utf8'))
+const scrollToDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo')
+
+beforeEach(() => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value: vi.fn() })
+})
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  if (scrollToDescriptor) Object.defineProperty(HTMLElement.prototype, 'scrollTo', scrollToDescriptor)
+  else Reflect.deleteProperty(HTMLElement.prototype, 'scrollTo')
+})
+
+function readFareValue() {
+  const details = within(screen.getByTestId('map-place-details'))
+  const label = details.getByText(en.systemPanels.map.fee, { selector: 'dt' })
+  return label.nextElementSibling?.textContent ?? ''
+}
+
+describe('mtw map-fare-en English map drawer fare and locked routes', () => {
+  it('renders Free for reachable free route, 5 coins without duplicate Fare: prefix for paid route, and lock reason for locked route', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const registry = createContentRegistry(structuredClone(fixture.pack))
+    const mapView = gameMapView(fixture.richState, registry)
+    const paidNode = mapView.graph.nodes.find(node => node.id === fixture.ids.paidRoom)
+    expect(paidNode?.route?.available).toBe(true)
+    expect(paidNode?.route?.fare).toEqual({ amount: 5, name: 'coins' })
+
+    const onPerform = vi.fn()
+    render(
+      <NextIntlClientProvider locale="en" timeZone="UTC" messages={en}>
+        <MapDrawer state={fixture.richState} registry={registry} onOpenCard={vi.fn()} onPerform={onPerform} />
+      </NextIntlClientProvider>,
+    )
+
+    // 1. Reachable free destination: Fare value is strictly "Free" with no "Fare:" prefix.
+    fireEvent.click(screen.getByRole('button', { name: 'View Free Pier' }))
+    const freeFare = readFareValue()
+    expect(freeFare).toBe('Free')
+    expect(freeFare).not.toContain('Fare:')
+    const freeTravelBtn = screen.getByRole('button', { name: 'Travel to Free Pier' })
+    expect(freeTravelBtn).toBeEnabled()
+
+    // 2. Reachable paid destination: Fare value is strictly "5 coins" with no "Fare:" prefix.
+    fireEvent.click(screen.getByRole('button', { name: 'View Ferry Dock' }))
+    const paidFare = readFareValue()
+    expect(paidFare).toBe(fixture.ids.expectedFare)
+    expect(paidFare).not.toContain('Fare:')
+    const paidTravelBtn = screen.getByRole('button', { name: 'Travel to Ferry Dock' })
+    expect(paidTravelBtn).toBeEnabled()
+
+    // 3. Restricted unreachable destination: Fare value is "—", travel disabled, and authored lock reason visible.
+    fireEvent.click(screen.getByRole('button', { name: 'View Sealed Vault' }))
+    const lockedFare = readFareValue()
+    expect(lockedFare).toBe('—')
+    expect(lockedFare).not.toContain('Fare:')
+    const lockedTravelBtn = screen.getByRole('button', { name: 'Travel to Sealed Vault' })
+    expect(lockedTravelBtn).toBeDisabled()
+    expect(screen.getByTestId('map-place-details')).toHaveTextContent(fixture.ids.lockedReason)
+
+    // Selecting locations never triggers travel automatically; clicking Travel on paid route invokes onPerform once.
+    expect(onPerform).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'View Ferry Dock' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Travel to Ferry Dock' }))
+    expect(onPerform).toHaveBeenCalledTimes(1)
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+
+  it('shows unavailable fare, disabled travel button, and clear lock explanation when coins are insufficient', () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const registry = createContentRegistry(structuredClone(fixture.pack))
+    const onPerform = vi.fn()
+    render(
+      <NextIntlClientProvider locale="en" timeZone="UTC" messages={en}>
+        <MapDrawer state={fixture.lowFundsState} registry={registry} onOpenCard={vi.fn()} onPerform={onPerform} />
+      </NextIntlClientProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'View Ferry Dock' }))
+    const lowFare = readFareValue()
+    expect(lowFare).toBe('—')
+    expect(lowFare).not.toContain('Fare:')
+    const travelBtn = screen.getByRole('button', { name: 'Travel to Ferry Dock' })
+    expect(travelBtn).toBeDisabled()
+    expect(screen.getByTestId('map-place-details').textContent?.toLowerCase()).toContain('coins')
+    expect(onPerform).not.toHaveBeenCalled()
+    expect(consoleError).not.toHaveBeenCalled()
+  })
+})
