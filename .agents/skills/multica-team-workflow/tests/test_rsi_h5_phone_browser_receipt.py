@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 import tempfile
+import shutil
+import subprocess
 import unittest
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -13,6 +15,32 @@ import isolated_qa as runner
 
 
 class PhoneLobbyReceiptTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), 'Node.js required to exercise browser observer')
+    def test_permission_denials_are_bound_to_actor_endpoint_action_status_and_code(self):
+        function = 'function mtwBoundaryDenial(' + runner.H5_PHONE_BROWSER_OBSERVER.split(
+            'function mtwBoundaryDenial(', 1)[1].split('\nasync function mtwObserve', 1)[0]
+        code = function + """
+const assert = require('node:assert/strict')
+const qa = {kind: 'qa'}, outsider = {kind: 'user', uid: 107}, audience = {kind: 'user', uid: 103}
+const manage = '/api/authoring/v1/h5/manage', release = '/api/authoring/v1/h5/release'
+assert.equal(mtwBoundaryDenial(qa, manage, 'POST', 'list', 403, 'H5_FORBIDDEN'), 'permission_denied_403')
+assert.equal(mtwBoundaryDenial(outsider, manage, 'POST', 'list', 403, 'H5_FORBIDDEN'), 'permission_denied_403')
+assert.equal(mtwBoundaryDenial(qa, release, 'POST', 'delegations', 403, 'H5_FORBIDDEN'), 'permission_denied_403')
+for (const path of ['/api/home', '/api/creator/packs/generations']) {
+  assert.equal(mtwBoundaryDenial(qa, path, 'GET', '', 403, 'auth_origin_forbidden'), 'scoped_session_denied_403')
+  assert.equal(mtwBoundaryDenial(audience, path, 'GET', '', 403, 'auth_origin_forbidden'), '')
+}
+for (const actor of [audience, {kind: 'user', uid: 105}]) {
+  assert.equal(mtwBoundaryDenial(actor, manage, 'POST', 'list', 403, 'H5_FORBIDDEN'), '')
+}
+for (const [path, method, action, status, error] of [
+  [manage, 'POST', 'write', 403, 'H5_FORBIDDEN'], [manage, 'GET', 'list', 403, 'H5_FORBIDDEN'],
+  [manage, 'POST', 'list', 500, 'H5_FORBIDDEN'], [manage, 'POST', 'list', 403, 'other'],
+  [release, 'POST', 'queue', 403, 'H5_FORBIDDEN'], ['/api/other', 'GET', '', 403, 'auth_origin_forbidden'],
+]) assert.equal(mtwBoundaryDenial(qa, path, method, action, status, error), '')
+"""
+        subprocess.run(['node', '-e', code], check=True, capture_output=True)
+
     def test_whole_file_failure_has_safe_id_and_status_difference(self):
         testcase = ElementTree.Element("testcase", classname="tests.test_h5_release",
                                        name="test_new_case[private-fixture-value]")
@@ -79,8 +107,10 @@ class PhoneLobbyReceiptTests(unittest.TestCase):
     def test_only_clean_observations_can_certify_browser_coverage(self):
         report = self.browser_report()
         self.assertTrue(runner.h5_phone_browser_receipt(report, 0)["browser_verified"])
+        self.assertTrue(runner.h5_phone_browser_receipt(self.browser_report(extra=dict(
+            permission_denied_403=2, scoped_session_denied_403=2)), 0)["browser_verified"])
         self.assertFalse(runner.h5_phone_browser_receipt(report, 1)["browser_verified"])
-        for change in (dict(page_error=1), dict(console_error=1), dict(unexpected_http_other_api_403=1),
+        for change in (dict(page_error=1), dict(console_error=1), dict(unexpected_service_worker=1), dict(unexpected_http_other_api_403=1),
                        dict(unexpected_external=1), dict(raw_secret="private-fixture-value")):
             with self.subTest(change=change):
                 receipt = runner.h5_phone_browser_receipt(self.browser_report(extra=change), 0)

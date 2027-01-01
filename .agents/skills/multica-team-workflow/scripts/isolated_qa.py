@@ -1248,7 +1248,26 @@ test.afterEach(async () => {
   console.log('MTW_PHONE_EVENTS ' + JSON.stringify(mtwCounts))
 })
 
-async function mtwObserve(context: BrowserContext, origin: string, audience: boolean) {
+function mtwBoundaryDenial(actor, pathname, method, action, status, code) {
+  // These synthetic identities intentionally lack authoring or general account access.
+  // A different actor, operation, endpoint or machine-readable error remains unexpected.
+  if (status !== 403) return ''
+  if (code === 'H5_FORBIDDEN' && method === 'POST' && (
+      pathname === '/api/authoring/v1/h5/manage' && action === 'list' &&
+        (actor.kind === 'qa' || actor.kind === 'user' && actor.uid === 107) ||
+      pathname === '/api/authoring/v1/h5/release' && action === 'delegations' && actor.kind === 'qa')) {
+    return 'permission_denied_403'
+  }
+  if (actor.kind === 'qa' && code === 'auth_origin_forbidden' && method === 'GET' &&
+      ['/api/home', '/api/creator/packs/generations'].includes(pathname)) return 'scoped_session_denied_403'
+  return ''
+}
+
+async function mtwObserve(context: BrowserContext, origin: string, actor: { kind: 'user'; uid: number } | { kind: 'qa' }) {
+  const audience = actor.kind === 'user' && actor.uid === 103
+  // Playwright's block init script touches navigator.serviceWorker in opaque frames.
+  // Observe actual worker creation instead; any worker still fails this isolated path.
+  context.on('serviceworker', () => mtwCount('unexpected_service_worker'))
   await context.route('**/*', (route) => {
     const url = new URL(route.request().url())
     if (url.origin === origin || ['blob:', 'data:'].includes(url.protocol)) return route.fallback()
@@ -1279,7 +1298,8 @@ async function mtwObserve(context: BrowserContext, origin: string, audience: boo
     const release = url.origin === origin && url.pathname === '/api/authoring/v1/h5/release' && request.method() === 'POST'
     let action = ''
     let channel = ''
-    if (release) {
+    const manage = url.origin === origin && url.pathname === '/api/authoring/v1/h5/manage' && request.method() === 'POST'
+    if (release || manage) {
       try {
         const data = request.postDataJSON()
         action = data?.action
@@ -1297,12 +1317,17 @@ async function mtwObserve(context: BrowserContext, origin: string, audience: boo
     const revocation = mtwRevocation
     mtwPending.push((async () => {
       let expected = false
+      const body = await response.json().catch(() => null)
+      const code = body?.detail?.code
+      const denial = url.origin === origin && mtwBoundaryDenial(actor, url.pathname, request.method(), action, status, code)
       if (release && action === 'queue' && mtwInjected.has(request) && [401, 403, 503].includes(status)) {
         mtwCount('injected_' + status)
         expected = true
+      } else if (denial) {
+        mtwCount(denial)
+        expected = true
       } else if (release && audience && revocation && channel === 'phone' &&
                  (action === 'lease' || action === 'bundle')) {
-        const body = await response.json().catch(() => null)
         expected = (revocation === 'unlist' && status === 403 && body?.detail?.code === 'H5_FORBIDDEN') ||
           (revocation === 'reviewer' && status === 409 && body?.detail?.code === 'APPROVAL_INVALID')
         if (expected) mtwCount('revoked_' + status)
@@ -1330,14 +1355,12 @@ def instrument_h5_phone_browser(source):
     # Patch only the CI fixture in the disposable snapshot. Require each hook exactly once.
     anchors = {
         "async function openActorContext(": H5_PHONE_BROWSER_OBSERVER + "\nasync function openActorContext(",
-        "    baseURL: origin,\n    locale: 'en',":
-            "    baseURL: origin,\n    serviceWorkers: 'block',\n    locale: 'en',",
         "  await context.addCookies([{ url: origin,":
-            "  await mtwObserve(context, origin, actor.kind === 'user' && actor.uid === 103)\n"
+            "  await mtwObserve(context, origin, actor)\n"
             "  await context.addCookies([{ url: origin,",
         "  await context.addInitScript((snap: SessionPayload) => {\n":
             "  await context.addInitScript((snap: SessionPayload) => {\n"
-            "    if (window !== window.top && window.origin === 'null') {\n"
+            "    if (window.origin === 'null') {\n"
             "      console.debug('MTW_PHONE_OPAQUE_FIXTURE')\n"
             "      return\n"
             "    }\n",
@@ -1353,6 +1376,11 @@ def instrument_h5_phone_browser(source):
             "    simulatedFailure = null\n    await qaReviewer.page.getByRole('button', { name: rel.refresh }).click()\n"
             "    await expect(qaReviewer.page.getByRole('heading', { name: 'Star counter · v1.0.0' })).toBeVisible()\n"
             "    mtwCount('injection_recovery')",
+        "    expect(logoutRes).toBe(204)":
+            "    expect(logoutRes).toBe(204)\n"
+            "    await qaReviewer.page.close()",
+        "  } finally {\n    await Promise.all([\n      author.context.close(),":
+            "  } finally {\n    await Promise.all(mtwPending)\n    await Promise.all([\n      author.context.close(),",
     }
     for anchor, replacement in anchors.items():
         require(source.count(anchor) == 1, "phone browser fixture hook changed")
@@ -1368,7 +1396,8 @@ def h5_phone_browser_receipt(data, exit_code):
     passed &= stats.get("expected") == len(expected) and all(stats.get(k) == 0 for k in ("unexpected", "flaky", "skipped"))
     allowed = re.compile(
         r"(?:phone_200|lobby_200|queue_200|lease_200|bundle_200|external_fixture|opaque_fixture_init|"
-        r"page_error|console_error|unexpected_external|injected_(?:401|403|503)|injection_recovery|revoked_(?:403|409)|"
+        r"page_error|console_error|unexpected_external|unexpected_service_worker|permission_denied_403|scoped_session_denied_403|"
+        r"injected_(?:401|403|503)|injection_recovery|revoked_(?:403|409)|"
         r"unexpected_http_(?:lease|bundle|lobby|queue|status|release|play|other_api|other_resource)_[45]\d{2})"
     )
 
@@ -1459,9 +1488,10 @@ def run_h5_phone_lobby_browser(frontend, python, env):
                         encoding="utf8")
     config = frontend / "tests/playwright/mtw-h5-phone.config.ts"
     with config.open("x", encoding="utf8") as target:
+        # The first desktop flow also cold-compiles the borrowed Webpack dependency tree.
         target.write(
             f"import base from './playwright.{stem}.config'\n"
-            f"export default {{ ...base, testMatch: 'mtw-{stem}.spec.ts', retries: 0, workers: 1, "
+            f"export default {{ ...base, testMatch: 'mtw-{stem}.spec.ts', retries: 0, workers: 1, timeout: 180_000, "
             "use: { ...base.use, trace: 'off', screenshot: 'off', video: 'off' } }\n"
         )
     root = frontend.parent.parent
