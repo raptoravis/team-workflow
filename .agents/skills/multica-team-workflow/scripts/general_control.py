@@ -172,12 +172,18 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False, rework=No
                                                 and item["assignee_id"] in {tech, creator})),
             "非当前可解阻工单，或仍有依赖、交接、PR、他人认领")
     flags = [lab["id"] for lab in item["labels"] if lab["name"] == "mtw:need-human"]
-    from rsi_queue import PENDING, pending
+    claim = json.loads(meta.get("mtw_native_claim") or "{}")
+    from rsi_queue import PENDING, PROTECTED, pending
     queued = pending(item) if rsi and (not evidence or reviewed_qa) else None
+    if not queued and evidence and not flags and claim.get("role") == "qa":
+        # A reported-human QA handoff can be owned by RSI instead of need-human.
+        # Use the same administrator/evidence checks and release its exact queue record last.
+        candidate = pending(item)
+        if candidate and candidate["reason"] == "qa_reported_human" and not PROTECTED.intersection(meta):
+            queued = candidate
     if not queued:
         require(len(flags) == 1 and flags[0], "需要唯一的人工介入标签")
     ticket = meta.get("mtw_ticket")
-    claim = json.loads(meta.get("mtw_native_claim") or "{}")
     parts = parse_ticket(ticket)
     require(parts and ticket == meta.get("mtw_consumed") == claim.get("ticket")
             and claim.get("run_id")
@@ -509,7 +515,8 @@ def main():
     parser.add_argument("--state-dir", required=True)
     actions = parser.add_mutually_exclusive_group(required=True)
     for option in ("unblock", "limit", "restore"):
-        actions.add_argument("--" + option)
+        actions.add_argument("--" + option, help=(
+            "恢复原单交接；含已转 RSI 的 qa_reported_human QA，须配合 --evidence" if option == "unblock" else None))
     actions.add_argument("--recover", choices=("dev", "qa", "qa_handoff"))
     parser.add_argument("--slots", type=int)
     parser.add_argument("--minutes", type=int, default=60)

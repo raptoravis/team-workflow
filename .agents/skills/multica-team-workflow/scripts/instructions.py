@@ -562,11 +562,13 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
             '\npython "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
             '--case h5-phone-lobby --expected-sha DEPLOYED_SHA\n'
             '记录后端与两个前端文件的用例结果，以及四类合成身份、续租、技术授权吊销、初审角色撤销和重授、运营下架。'
+            '分别判读三阶段回执；后端读取 pytest、collected，浏览器读取 browser_collected 与逐场景 status、last_stage。'
             '读取同 SHA 浏览器回执，核对桌面与手机顶层大厅、phone 试玩壳、未捕获页面异常、console error 与非预期 4xx/5xx。'
-            '区分测试初始化、故障注入与撤权响应，记录注入后恢复。浏览器回执缺失或未通过时，记录未完成项，'
+            '区分测试初始化、故障注入与撤权响应，记录注入后恢复。'
             'permission_denied_403 与 scoped_session_denied_403 仅表示指定合成身份的已核对权限拒绝；'
             '其他 HTTP 错误、页面异常或新建 Service Worker 均不可视为通过。'
-            '并读取 browser_diagnostics 的 execution、exit_code、report_state、collected、reasons 与 missing_scenarios；'
+            'browser 为空不代表零异常；失败时读取 browser_diagnostics 的 execution、exit_code、report_state、collected、reasons 与 missing_scenarios，'
+            '区分启动失败、报告缺失和场景失败，再记录未完成项。'
             '后端失败读取 failed_cases 的 file、line、category、actual 与 expected（若有）。'
             'Windows 合成夹具使用短临时目录名，浏览器隔离启动器使用 Webpack 解析树外受管依赖。',
             repo, scripts_dir, python=python,
