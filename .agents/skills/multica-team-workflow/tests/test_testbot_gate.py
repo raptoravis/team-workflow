@@ -63,7 +63,11 @@ class GateTests(unittest.TestCase):
             self.assertEqual(gate.cli_regression(self.repo), 64)
             self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
             self.assertEqual(run.call_args.kwargs["stdout"], subprocess.PIPE)
-            for code, text in ((1, tap), (0, tap.replace("# skipped 0", "# skipped 1")),
+            nested = tap.replace(rows[0], "    ok 1 - child\n" + rows[0]).replace("# tests 64", "# tests 65").replace("# pass 64", "# pass 65")
+            run.return_value = subprocess.CompletedProcess([], 0, nested.encode())
+            self.assertEqual(gate.cli_regression(self.repo), 65)
+            for code, text in ((0, nested.replace("    ok 1", "    not ok 1")), (0, nested.replace("# pass 65", "# pass 64")),
+                               (1, tap), (0, tap.replace("# skipped 0", "# skipped 1")),
                                (0, tap.replace(titles[0], "private-fixture")), (0, tap.replace(rows[1], ""))):
                 run.return_value = subprocess.CompletedProcess([], code, text.encode())
                 with self.assertRaises(ValueError) as err:

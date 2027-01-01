@@ -159,17 +159,21 @@ def bind(host, doc, *, platform=None):
             # A plan merged with additional host gates is serial by default.
             return plan
         paired = dict(zip(lanes, (g["commands"] for g in groups)))
-        if len(paired["backend"]) != 2 or len(paired["frontend"]) != 3:
+        if not all(1 <= len(commands) <= 32 for commands in paired.values()):
             raise ValueError("Unexpected lane size")
         plan["lanes"] = paired
     if "focus" in doc:
-        plan["focus"] = _focus(doc["focus"], plan.get("lanes"))
+        plan["focus"] = _focus(doc["focus"], plan.get("lanes"), host.get("allowed_commands", []))
     if "cache" in doc:
-        plan["cache"] = _cache(doc["cache"], plan.get("focus"))
+        cache = _cache(doc["cache"], plan.get("focus"))
+        # The existing dependency fingerprint only proves an npm ci install.
+        if plan["lanes"]["frontend"][0] in ([tool, "--prefix", plan["focus"]["frontend"]["root"], "ci"]
+                                          for tool in ("npm", "npm.cmd")):
+            plan["cache"] = cache
     return plan
 
 
-def _focus(focus, lanes):
+def _focus(focus, lanes, approved=()):
     if not lanes or not isinstance(focus, dict):
         raise ValueError("Invalid focused checks")
     for key in ("backend", "frontend"):
@@ -181,23 +185,39 @@ def _focus(focus, lanes):
         _paths([row.get("tests"), *row["sources"]])
     _paths(focus.get("packages"))
     be, fe = focus["backend"], focus["frontend"]
-    sync = lanes["backend"][0]
-    if (be["root"] == fe["root"] or len(sync) != 7 or sync[:4] != ["uv", "sync", "--project", be["root"]]
-            or sync[4] != "--python" or not re.fullmatch(r"3\.\d{1,2}", sync[5]) or sync[6] != "--locked"
-            or be.get("argv") != ["uv", "run", "--locked", "--python", sync[5], "python", "-m", "pytest",
-                                   "-q", "--tb=short", "--"]
-            or lanes["frontend"][0] != ["npm.cmd", "--prefix", fe["root"], "ci"]
-            or lanes["frontend"][-1] != ["npm.cmd", "--prefix", fe["root"], "run", "build"]
-            or fe.get("argv") != ["npm.cmd", "test", "--"]):
+    if be["root"] == fe["root"]:
+        raise ValueError("Overlapping focused roots")
+    # Lane commands were checked against the host before reaching this point.
+    # A focused command may replace only a matching gate, never a setup or unrelated check.
+    sync, gate = lanes["backend"][0], lanes["backend"][-1]
+    backend = be.get("argv")
+    legacy = (len(sync) == 7 and sync[:4] == ["uv", "sync", "--project", be["root"]]
+              and sync[4] == "--python" and re.fullmatch(r"3\.\d{1,2}", sync[5]) and sync[6] == "--locked"
+              and backend == ["uv", "run", "--locked", "--python", sync[5], "python", "-m", "pytest",
+                              "-q", "--tb=short", "--"]
+              and gate[:3] == ["powershell", "-NoProfile", "-Command"] and len(gate) == 4
+              and re.fullmatch(r"Set-Location " + re.escape(be["root"]) + r"; uv run --python "
+                               + re.escape(sync[5]) + r" --locked python scripts/[\w-]+\.py; exit \$LASTEXITCODE",
+                               gate[3]))
+    direct = (backend in approved and backend in
+              ([exe, "-m", "pytest", "-q", "--"] for exe in ("python", "python3"))
+              and gate == [*backend[:-1], be["root"]])
+    node_backend = (be.get("runner") == "node" and backend == ["node", "--test"] and backend in approved
+                    and gate == [*backend, be["root"] + "/" + be["tests"].rstrip("/")])
+    if not node_backend and (be.get("runner", "pytest") != "pytest" or not (legacy or direct)):
         raise ValueError("Unsafe focused test command")
-    # Only the reviewed test gate may be replaced by focused pytest.
-    gate = lanes["backend"][-1]
-    if (gate[:3] != ["powershell", "-NoProfile", "-Command"] or len(gate) != 4
-            or not re.fullmatch(r"Set-Location " + re.escape(be["root"]) + r"; uv run --python "
-                                + re.escape(sync[5]) + r" --locked python scripts/[\w-]+\.py; exit \$LASTEXITCODE",
-                                gate[3])):
-        raise ValueError("Invalid backend release check")
-    return focus
+    runner, argv = fe.get("runner", "npm"), fe.get("argv")
+    last = lanes["frontend"][-1]
+    if runner in ("npm", "pnpm") and argv in ([tool, "test", "--"] for tool in (runner, runner + ".cmd")):
+        tools = ("npm", "npm.cmd", "pnpm", "pnpm.cmd")
+        prefixes = [[tool, "--prefix" if tool.startswith("npm") else "--dir", fe["root"]] for tool in tools]
+        if (last in [prefix + ["run", "build"] for prefix in prefixes]
+                and (argv[0] == last[0] or argv in approved)):
+            return focus
+    elif (runner == "node" and argv == ["node", "--test"] and argv in approved
+          and last == ["node", "--test", fe["root"] + "/" + fe["tests"].rstrip("/")]):
+        return focus
+    raise ValueError("Unsafe focused test command")
 
 
 def _paths(paths):

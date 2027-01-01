@@ -163,9 +163,10 @@ def portable_gates(repo, base):
 
 def gates(repo, base, *, portable=False):
     doc = policy.revision(repo, base, policy.GATES)
+    policy.test_runner(doc or {})
     contract = {} if portable else deploy.coverage(doc)
     floors = contract.get("smoke", {})
-    if portable and (not doc or set(doc) - {"format", "frontend", "smoke", "cli"}):
+    if portable and (not doc or set(doc) - {"format", "frontend", "smoke", "cli", "runner"}):
         raise ValueError("Portable test gates require a local project plan")
     if (doc.get("format") != "mtw-gates-v1" or not policy.component(doc.get("frontend"))
             or not isinstance(doc.get("smoke"), list) or not (0 if portable else 1) <= len(doc["smoke"]) <= 32):
@@ -203,13 +204,14 @@ def smoke(repo, plan=None):
         wait_for_port(port)
         with tempfile.TemporaryDirectory(prefix="mtw-playwright-") as temp:
             report = Path(temp) / "report.json"
-            cmd = ["node", "node_modules/@playwright/test/cli.js", "test",
+            binary, workers = policy.test_runner(plan)
+            cmd = ["node", binary, "test",
                    "--config", row["config"], row["spec"],
-                   "--retries=0", "--workers=1", "--reporter=json", "--output", str(Path(temp) / "results")]
+                   "--retries=0", f"--workers={workers}", "--reporter=json", "--output", str(Path(temp) / "results")]
             if row.get("project"):
                 cmd.append("--project=" + row["project"])
             local = ",".join(filter(None, [os.getenv("NO_PROXY"), "127.0.0.1", "localhost"]))
-            result = subprocess.run(cmd, cwd=root, timeout=360,
+            result = subprocess.run(cmd, cwd=root, timeout=plan.get("runner", {}).get("smoke_timeout", 360),
                                     env=dict(os.environ, PLAYWRIGHT_JSON_OUTPUT_FILE=str(report), NO_PROXY=local))
             if not report.is_file():
                 raise ValueError(f"{name} report missing, exit {result.returncode}")
@@ -228,19 +230,25 @@ def smoke(repo, plan=None):
 
 def cli_regression(repo, plan=None):
     """Keep TAP output private, including test fixtures and failure diagnostics."""
-    cli = (plan or gates(repo, git(repo, "rev-parse", "HEAD")))["cli"]
+    plan = plan or gates(repo, git(repo, "rev-parse", "HEAD"))
+    policy.test_runner(plan)
+    cli = plan["cli"]
     root = policy.directory(repo, cli["root"])
     tests = policy.directory(root, cli["tests"])
-    files = sorted(path.relative_to(root).as_posix() for path in tests.glob("*.test.mjs"))
-    if not files or not root.resolve().is_relative_to(repo.resolve()):
+    files = sorted(path.relative_to(root).as_posix() for path in tests.glob(plan.get("runner", {}).get("cli_pattern", "*.test.mjs")))
+    if (not files or not root.resolve().is_relative_to(repo.resolve())
+            or any(not policy.relative(name) or (root / name).resolve() != root.resolve() / name for name in files)):
         raise ValueError("CLI suite unavailable")
     result = subprocess.run(["node", "--test", "--test-reporter=tap", *files], cwd=root,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=240)
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=plan.get("runner", {}).get("cli_timeout", 240))
     lines = result.stdout.decode("utf8", errors="replace").splitlines()
-    passed = [line for line in lines if re.match(r"^ok \d+ - ", line)]
+    # Node includes both parents and nested tests in the final TAP totals.
+    passed = [line.lstrip() for line in lines if re.match(r"^(?:    )*ok \d+ - ", line)]
+    rejected = any(re.match(r"^\s*not ok\b", line) for line in lines)
     count = len(passed)
     summary = [f"# tests {count}", f"# pass {count}", "# fail 0", "# cancelled 0", "# skipped 0", "# todo 0"]
-    if (result.returncode or count < cli["minimum"] or any(lines.count(row) != 1 for row in summary)
+    if (result.returncode or rejected or count < cli["minimum"] or any(lines.count(row) != 1 for row in summary)
             or any(sum(line.split(" - ", 1)[1].startswith(case) for line in passed) != 1 for case in cli["required"])):
         raise ValueError(f"CLI suite failed or incomplete (exit {result.returncode}, passed {count})")
     return count

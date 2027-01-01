@@ -363,6 +363,14 @@ def render_worker_text(scope, role, name, path, limit, repo, home, scripts_dir, 
     ))
     if doki_web:
         content += _doki_guidance(scope, repo, scripts_dir)
+    elif role == "qa":
+        content += (
+            "\n若目标版本的 .mtw/qa/adapter.json 声明 project，按本票指引选取已登记 CASE。"
+            "仅运行安装端 checks.json 的 allowed_commands 逐项批准的命令。"
+            f'先用 python "{scripts_dir / "testbot_deploy.py"}" --qa-repo "{repo}" 读取当前完整 SHA，'
+            f'再用 python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha SHA。'
+            "此结果仅证明临时源码副本中的项目检查，不代表线上实测。\n"
+        )
     if role == "verify" and (scope["repository"], scope["branch"]) == qa_paths.DOKI:
         content += (
             "\n涉及手机发现页访客进入 V3 故事并退出时，在候选工作树根目录执行专项浏览器验收 "

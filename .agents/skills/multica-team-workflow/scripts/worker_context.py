@@ -273,7 +273,7 @@ def context(cli, args):
                   truncated=len(description) > 2400, ticket=claim["ticket"],
                   claim={k: claim[k] for k in ("agent", "role", "stage", "state", "run_id", "input",
                          "ci_mode", "ci_origin_key", "workspace_mode", "delivery_mode",
-                         "isolated_case", "supplemental_case", "qa_paths", "qa_restart", "drain", "control_issue",
+                         "isolated_case", "supplemental_case", "qa_paths", "qa_restart", "qa_restart_reason", "drain", "control_issue",
                          "exploration_archive") if k in claim})
     if claim.get("exploration_archive"):
         result["exploration_guidance"] = "本票的 exploration_archive 命中范围已归档，跳过相关自动探索、优化和补测试，不恢复已归档链路；过时草案记 skipped。"

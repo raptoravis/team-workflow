@@ -51,7 +51,8 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
     }
   }
   const { chromium, request } = qaPlaywright(repo, {frontendPackage: server.frontend_package})
-  const account = await acquireAccount({ runId, waitMs: 30000, pollMs: 2000 })
+  const profile = server.accounts
+  const account = await acquireAccount({ runId, profile, waitMs: profile?.wait_ms ?? 30000, pollMs: profile?.poll_ms ?? 2000 })
   let browser, loginClient
   try {
     loginClient = await request.newContext()
@@ -68,7 +69,7 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
       { name: 'dokiworlds:user', value: JSON.stringify(session.user) },
     ] }]
     browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] })
-    const context = await browser.newContext({ storageState: storage, locale: 'en', serviceWorkers: 'block' })
+    const context = await browser.newContext({ storageState: storage, locale: profile?.locale ?? 'en', serviceWorkers: 'block' })
     const origin = server.origin
     const endpoints = { A: server.backend_a, B: server.backend_b }
     const packId = session.creator_pack
@@ -207,7 +208,7 @@ export async function openFixtureQA(repo, runId, sha, fixture) {
       if (!response.ok()) throw Error('Fixture save operation refused ' + response.status())
       return response.json()
     }) : undefined
-    return { slot: account.slot, origin, browser, context, page, check, ensureSaveSpace,
+    return { slot: account.slot, origin, browser, context, page, check, ensureSaveSpace, saveLocales: server.save_locales,
       fixture: { kind: fixture, sha, creatorPack: packId, workers: endpoints, handover, switchAccount, d20Formula, travelPreview }, fixtureApi: api }
   } catch (error) {
     if (browser) await browser.close()

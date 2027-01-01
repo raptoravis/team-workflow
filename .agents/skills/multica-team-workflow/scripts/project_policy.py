@@ -10,6 +10,9 @@ from qa_setup import _unique
 
 
 PROJECT = ".mtw/project.json"
+ADAPTER = ".mtw/qa/adapter.json"
+STORIES = ".mtw/qa/stories.json"
+CLI = ".mtw/tests/cli.json"
 ACCOUNTS = ".mtw/qa/accounts.json"
 RESOURCES = ".mtw/qa/resources.json"
 LAYOUT = ".mtw/qa/layout.json"
@@ -47,7 +50,7 @@ def revision(repo, sha, path, *, remote=None):
     """None denotes a pre-policy tree. A bad file or read error is never a fallback."""
     if not repo or not (Path(repo) / ".git").exists():
         return None
-    if path not in (ACCOUNTS, RESOURCES, LAYOUT, SERVER, PROJECT, RSI_GUIDE, CLEANUP, REPORT, DEPLOY, GATES, REGRESSION, CASES, RECIPES) or not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha):
+    if path not in (ADAPTER, STORIES, CLI, ACCOUNTS, RESOURCES, LAYOUT, SERVER, PROJECT, RSI_GUIDE, CLEANUP, REPORT, DEPLOY, GATES, REGRESSION, CASES, RECIPES) or not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{40}", sha):
         raise ValueError("Invalid project policy reference")
 
     def git(*args):
@@ -76,6 +79,59 @@ def revision(repo, sha, path, *, remote=None):
             raise ValueError("Invalid RSI guidance")
         return body.decode("utf8").strip()
     return _decode(body, path)
+
+
+def adapter(repo, sha, repository, branch, *, remote=None):
+    doc = revision(repo, sha, ADAPTER, remote=remote)
+    if doc is None and (repository, branch) == LIVE_DOKI:
+        return dict(adapter="doki", legacy=True)
+    if (not isinstance(doc, dict) or doc.get("format") != "mtw-qa-adapter-v1"
+            or doc.get("repository") != repository or doc.get("branch") != branch
+            or doc.get("mode") != "managed"):
+        raise ValueError("Missing or mismatched QA adapter")
+    keys = {"format", "repository", "branch", "adapter", "mode"}
+    if (repository, branch) == LIVE_DOKI:
+        if (set(doc) != keys | {"stories", "cli"} or doc.get("adapter") != "doki"
+                or doc["stories"] != STORIES or doc["cli"] != CLI):
+            raise ValueError("Invalid live QA adapter")
+    elif (set(doc) != keys | {"cases"} or doc.get("adapter") != "project"
+          or not isinstance(doc["cases"], dict) or not 1 <= len(doc["cases"]) <= 128):
+        raise ValueError("Unapproved QA adapter")
+    return doc
+
+
+def relative(value, suffix=None):
+    if (not isinstance(value, str) or len(value) > 200
+            or not all(re.fullmatch(r"[a-zA-Z0-9_][\w.-]*", part) and not part.endswith(".")
+                       and not re.fullmatch(r"(?i)(con|nul|prn|aux|lpt\d|com\d)(?:\..*)?", part)
+                       for part in value.split("/"))):
+        return False
+    return suffix is None or value.endswith(suffix)
+
+
+def test_runner(doc):
+    if not isinstance(doc, dict):
+        raise ValueError("Invalid test plan")
+    runner = doc.get("runner", {})
+    if not isinstance(runner, dict):
+        raise ValueError("Invalid test runner")
+    binary = runner.get("playwright", runner.get("runner", "node_modules/@playwright/test/cli.js"))
+    workers = runner.get("workers", 1)
+    limits = {"unit_workers": 8, "smoke_timeout": 360, "cli_timeout": 240, "browser_timeout": 600}
+    for key, maximum in limits.items():
+        value = runner.get(key, maximum)
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError("Invalid test runner limit")
+    if (binary not in ("node_modules/@playwright/test/cli.js", "node_modules/playwright/cli.js")
+            or type(workers) is not int or not 1 <= workers <= 8
+            or runner.get("cli_pattern", "*.test.mjs") not in
+            ("*.test.mjs", "*.test.js", "*.test.cjs", "**/*.test.mjs", "**/*.test.js", "**/*.test.cjs")
+            or runner.get("unit_runner", "node_modules/vitest/vitest.mjs") not in
+            ("node_modules/vitest/vitest.mjs", "node_modules/vitest/dist/cli.js")
+            or ("runner" in runner and "playwright" in runner)
+            or set(runner) - {*limits, "runner", "playwright", "unit_runner", "workers", "cli_pattern"}):
+        raise ValueError("Unapproved test runner")
+    return binary, workers
 
 
 def guidance(value):
@@ -183,11 +239,11 @@ def component(name):
 
 
 def spec_name(name):
-    return isinstance(name, str) and re.fullmatch(r"[\w-]+\.spec\.ts", name)
+    return relative(name) and "/" not in name and re.fullmatch(r"[\w.-]+\.spec\.[cm]?[jt]sx?", name)
 
 
 def playwright_config(path):
-    return isinstance(path, str) and re.fullmatch(r"tests/playwright/playwright(?:\.[\w-]+)+\.ts", path)
+    return relative(path) and re.fullmatch(r"(?:[\w-]+/)*playwright(?:\.[\w-]+)*\.config(?:\.[\w-]+)*\.[cm]?[jt]s", path)
 
 
 def titles(values):

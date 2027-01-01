@@ -685,7 +685,13 @@ export function parseCreatorUiArtifactClear(rawUrl, method, headers, body, sessi
   return { packId: match[1], versionId: body.versionId }
 }
 
-export function isMutableDraftForUiClear(summary, packId, versionId) {
+function storySource(catalog, group, language) {
+  const pair = catalog ? catalog[group]?.[language] : (group === 'gameplay' ? stories : reviewSources).get(language)
+  if (!['en', 'zh'].includes(language) || !Array.isArray(pair) || pair.length !== 2) throw Error('Unknown QA story source')
+  return pair
+}
+
+export function isMutableDraftForUiClear(summary, packId, versionId, catalog) {
   const rows = summary?.packs ?? summary
   if (!Array.isArray(rows)) return false
   const matches = rows.filter(row => row?.packId === packId)
@@ -695,20 +701,21 @@ export function isMutableDraftForUiClear(summary, packId, versionId) {
       row.canEdit === false || (row.draftVersionId ?? row.versionId) !== versionId) {
     return false
   }
-  return typeof row.title === 'string' && row.title.trim().length > 0 && !protectedBaselineTitles.has(row.title)
+  return typeof row.title === 'string' && row.title.trim().length > 0 && !protectedBaselineTitles.has(row.title) &&
+    !Object.values(catalog?.gameplay ?? {}).some(([, title]) => row.title === 'QA · ' + title)
 }
 
-export async function ensureStory(language, owner, api, { existingOnly = false } = {}) {
+export async function ensureStory(language, owner, api, { existingOnly = false, catalog } = {}) {
   if (!stories.has(language) || !owner) throw Error('Unknown QA story or owner')
   if (typeof existingOnly !== 'boolean') throw Error('Invalid QA story lookup')
-  return privateFork(language, owner, api, stories.get(language), 'QA · ', undefined, existingOnly)
+  return privateFork(language, owner, api, storySource(catalog, "gameplay", language), 'QA · ', undefined, existingOnly)
 }
 
 // The Manhattan giver leaves after chapter one. Use a separate copy from the editable review fixture.
-export async function ensureRouteRecap(language, owner, api, check) {
+export async function ensureRouteRecap(language, owner, api, check, catalog) {
   if (!stories.has(language) || !owner) throw Error('Unknown QA recap language or owner')
   await check()
-  const source = language === 'en' ? reviewSources.get('en') : stories.get(language)
+  const source = storySource(catalog, language === 'en' ? 'review' : 'gameplay', language)
   const draft = await privateFork(language, owner, api, source, 'QA · ', check)
   return routeRecapEntry(draft, api)
 }
@@ -792,9 +799,9 @@ function chainFixture(language, frame) {
     tools: [...tools, start, finish], lootPools: [...lootPools, pool] } }
 }
 
-export async function ensureReviewDraft(language, owner, api, check) {
+export async function ensureReviewDraft(language, owner, api, check, catalog) {
   if (!reviewSources.has(language) || !owner) throw Error('Unknown QA review source or owner')
-  const draft = await privateFork(language, owner, api, reviewSources.get(language), 'QA V3 · ', check)
+  const draft = await privateFork(language, owner, api, storySource(catalog, 'review', language), 'QA V3 · ', check)
   if (!/^proj_[a-f0-9]{16}$/.test(draft.packId)) throw Error('Unexpected QA fork ID')
   const path = '/api/creator/packs/' + draft.packId + '/v3-framework'
   let writeError
@@ -841,11 +848,11 @@ const fallbackChecks = new Map([
   ['ellipsis', { fallbackText: fallbackAction + '...' }],
 ])
 
-export async function ensureFallbackDraft(scenario, owner, api, check) {
+export async function ensureFallbackDraft(scenario, owner, api, check, catalog) {
   const copy = fallbackChecks.get(scenario)
   if (!copy || !owner || typeof check !== 'function') throw Error('Unknown fallback QA scenario or owner')
   await check()
-  const draft = await privateFork('en', owner, api, reviewSources.get('en'), 'QA DOKI-343 ' + scenario + ' · ', check)
+  const draft = await privateFork('en', owner, api, storySource(catalog, 'review', 'en'), 'QA DOKI-343 ' + scenario + ' · ', check)
   if (!/^proj_[a-f0-9]{16}$/.test(draft.packId)) throw Error('Unexpected fallback QA fork ID')
 
   const path = '/api/creator/packs/' + draft.packId
@@ -1993,10 +2000,10 @@ export function qaReadCounters(origin) {
 
 // A local capacity check cannot create a fork, load a prior player's save or
 // issue gameplay writes. Only a boolean crosses the managed session boundary.
-export async function testReadService(kind, owner, api) {
+export async function testReadService(kind, owner, api, catalog) {
   if (!owner) throw Error('Missing QA identity')
   if (kind === 'save_read') {
-    const [pack] = reviewSources.get('en')
+    const [pack] = storySource(catalog, 'review', 'en')
     const all = await api('/api/game/slots?allWorlds=true&includeOtherLanguageSaves=true')
     if (!Array.isArray(all?.slots) || !Array.isArray(all.otherLanguageSaves) ||
         !Number.isInteger(all.quota?.limit) || !Number.isInteger(all.quota?.used)) return false
@@ -2004,7 +2011,7 @@ export async function testReadService(kind, owner, api) {
     return Array.isArray(listing?.slots) && listing.slots.some(row => row?.packId === pack)
   }
   if (kind !== 'story_load') throw Error('Unknown QA read service')
-  const draft = await ensureStory('zh', owner, api, { existingOnly: true }).catch(() => null)
+  const draft = await ensureStory('zh', owner, api, { existingOnly: true, catalog }).catch(() => null)
   if (!draft || !/^proj_[a-f0-9]{16}$/.test(draft.packId)) return false
   const { versionId, published } = await api('/api/game/owner-playtest?packId=' + draft.packId)
   if (published !== false || !/^(?:pv_)?[a-f0-9]{32}$/.test(versionId)) return false
@@ -2098,6 +2105,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale, entryP
   }
   if (sandboxReload) verifyReloadClaim()
   const server = ensureLocalServer(repo, sha, { sandboxReload: sandboxReload === 'DOKI-207' })
+  const catalog = server.settings?.stories
   const targetOrigin = server.origin
   const profile = server.settings?.accounts
   const reads = !readProbe && !creator && !reviewed && !publishedStory && !reconnect && !originalSaveIssue && server.leaseId
@@ -2245,7 +2253,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale, entryP
           return accountApi(path, { method: 'GET' })
         }
         await check()
-        const ok = await testReadService(readProbe, session.user.id, readOnly)
+        const ok = await testReadService(readProbe, session.user.id, readOnly, catalog)
         await check()
         return { ok, kind: readProbe, sha }
       } finally {
@@ -2397,7 +2405,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale, entryP
             const target = parseCreatorUiArtifactClear(req.url(), req.method(), req.headers(), body, session.session_id)
             if (!target) throw new GuardDenial('Outside dev QA creator/studio write scope')
             const summary = await accountApi('/api/creator/packs/summary')
-            if (!isMutableDraftForUiClear(summary, target.packId, target.versionId)) {
+            if (!isMutableDraftForUiClear(summary, target.packId, target.versionId, catalog)) {
               throw new GuardDenial('Outside dev QA creator/studio write scope')
             }
           }
@@ -2509,7 +2517,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale, entryP
     const ensureSaveSpace = saveSpaceGuard(check, accountApi)
     const prepare = async (language, existingOnly) => {
       await check()
-      return ensureStory(language, session.user.id, accountApi, { existingOnly })
+      return ensureStory(language, session.user.id, accountApi, { existingOnly, catalog })
     }
     const pending = new Map()
     const story = (language, { existingOnly = false } = {}) => {
@@ -2526,7 +2534,7 @@ export async function openQA(repo, runId, sha, { creator = false, locale, entryP
         reviews.set(
           language,
           check()
-            .then(() => ensureReviewDraft(language, session.user.id, accountApi, check))
+            .then(() => ensureReviewDraft(language, session.user.id, accountApi, check, catalog))
             .finally(() => reviews.delete(language)),
         )
       }
@@ -2546,10 +2554,10 @@ export async function openQA(repo, runId, sha, { creator = false, locale, entryP
         }
         await check()
       }
-      fallbackPending = ensureFallbackDraft(scenario, session.user.id, accountApi, checkLease)
+      fallbackPending = ensureFallbackDraft(scenario, session.user.id, accountApi, checkLease, catalog)
       try { return await fallbackPending } finally { fallbackPending = undefined }
     }
-    const routeRecap = language => ensureRouteRecap(language, session.user.id, accountApi, check)
+    const routeRecap = language => ensureRouteRecap(language, session.user.id, accountApi, check, catalog)
     const skipPrologue = async () => {
       if (!creator || !new URL(page.url()).pathname.startsWith('/create/playtest/') ||
           new URL(page.url()).origin !== targetOrigin) throw Error('Expected private playtest')

@@ -357,6 +357,66 @@ class ProjectPolicy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runtime._dependencies(folder, {})
 
+    def test_routing_uses_explicit_requirements_and_narrows_restart_paths(self):
+        inventory = dict(id="inventory-gifts", profile="gameplay", requires=["story_zh"])
+        spec = self.cases()
+        spec["routing"] = dict(text_prerequisites="legacy-only", restart={}, retest=[], save_locales=["en", "zh-TW"])
+        spec["dispatch"] = dict(qa_paths.LEGACY_DISPATCH, fixture_retry=[])
+        binding = qa_paths.case_bindings(spec)
+        self.assertEqual(qa_paths.requirements("inventory-gifts", inventory, "库存扣减", True, binding), ["story_zh"])
+        self.assertEqual(qa_paths.requirements("legacy", None, "库存扣减", True, binding), ["paid"])
+        self.assertNotIn(qa_paths._OFFLINE_ADVISOR_PATH, binding["supplemental"])
+        self.assertEqual(binding["dispatch"]["fixture_retry"], [])
+        path = dict(id="save-language", profile="gameplay", requires=[])
+        item = dict(description="- 功能 ID：`save-resume`\n" + qa_paths.marker(path) +
+                    qa_paths.policy_marker("a"*40, binding))
+        self.assertEqual(qa_paths.restart_reason(item, qa_paths._RESTART), "save_read")
+        reason = qa_paths.restart_reason(item, binding["routing"]["restart"])
+        self.assertIsNone(reason)
+        item["metadata"] = dict(mtw_native_claim=json.dumps(
+            dict(qa_restart_reason=reason, qa_policy=dict(sha="a"*40, digest=binding["digest"]))))
+        self.assertIsNone(qa_paths.portable_reason(item))
+        spec["routing"]["restart"] = {"save_read": dict(qa_paths._RESTART["save_read"], paths=["new"])}
+        with self.assertRaises(ValueError):
+            qa_paths.case_bindings(spec)
+
+    def test_browser_project_and_runner_paths_are_bounded(self):
+        spec = self.cases()
+        spec["playwright"].update(project="chromium", config="playwright.config.ts")
+        sha = self.commit(policy.CASES, spec)
+        self.assertEqual(qa.case_plan(self.repo, sha)["playwright"]["project"], "chromium")
+        for path in ("../playwright.config.ts", "--config.ts", "/tmp/playwright.config.ts"):
+            self.assertFalse(policy.playwright_config(path))
+        self.assertEqual(policy.test_runner(dict(runner=dict(playwright="node_modules/playwright/cli.js", workers=3))),
+                         ("node_modules/playwright/cli.js", 3))
+        for row in (dict(workers=True), dict(workers=99), dict(playwright="../other.js"),
+                    dict(browser_timeout=601), dict(cli_pattern="../*.js")):
+            with self.assertRaises(ValueError):
+                policy.test_runner(dict(runner=row))
+
+    def test_project_focus_supports_pnpm_and_direct_pytest_with_an_extra_step(self):
+        import project_checks
+        import dev_checks
+        direct = ["python", "-m", "pytest", "-q", "--"]
+        focus = dict(backend=dict(root="service", sources=["src/"], tests="tests/", runner="pytest", argv=direct),
+                     frontend=dict(root="ui", sources=["src/"], tests="unit/", runner="pnpm", argv=["pnpm", "test", "--"]),
+                     packages=["libs/"])
+        groups = [dict(lane="frontend", paths=["ui/"], commands=[
+            ["pnpm", "--dir", "ui", "install", "--frozen-lockfile"], ["pnpm", "--dir", "ui", "run", "build"]]),
+            dict(lane="backend", paths=["service/"], commands=[[*direct[:-1], "service"]])]
+        host = dict(executor="host", commands=[["git", "diff", "--check"]], allowed_commands=[direct],
+                    scoped_commands=groups)
+        doc = dict(format="mtw-checks-v1", executor="host", project=policy.PROJECT, commands=host["commands"],
+                   scoped_commands=groups, parallel=["frontend", "backend"], focus=focus)
+        spec = project_checks.bind(host, doc)
+        result = dev_checks.plan(spec, "github.com/example/app", ["ui/unit/cart.test.ts", "service/tests/test_cart.py"],
+                                ordinary=True)
+        self.assertEqual(result["mode"], "focused")
+        self.assertIn(("ui", ["pnpm", "test", "--", "unit/cart.test.ts"]), result["steps"])
+        self.assertIn(("service", [*direct, "tests/test_cart.py"]), result["steps"])
+        with self.assertRaises(ValueError):
+            project_checks.bind(dict(host, allowed_commands=[]), doc)
+
     @staticmethod
     def cases():
         isolated = [dict(feature=f, paths=list(ids), runner=r, requires=list(req))
