@@ -212,8 +212,21 @@ class DocLint(unittest.TestCase):
             (root / "opaque.dat").write_bytes(b"\xff\x00\xfe")
             self.assertEqual(len(doc_lint.lint_credentials(root)), len(samples))
 
+    def test_required_human_guides_cannot_be_deleted_or_replaced_by_stubs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            required = {"README.md": 40, "docs/guide.md": 40}
+            self.assertEqual(len(doc_lint.lint_required_human_docs(root, required)), 2)
+            (root / "docs").mkdir()
+            (root / "README.md").write_text("# Overview\n" + "Useful guidance. " * 3, encoding="utf8")
+            (root / "docs/guide.md").write_text("# Stub\n", encoding="utf8")
+            self.assertEqual(doc_lint.lint_required_human_docs(root, required),
+                             ["docs/guide.md: required human guide was reduced to a stub"])
+            (root / "docs/guide.md").write_text("# Guide\n" + "Detailed steps. " * 3, encoding="utf8")
+            self.assertEqual(doc_lint.lint_required_human_docs(root, required), [])
+
     def test_this_repository_is_clean(self):
-        self.assertEqual(doc_lint.lint(REPO), [])
+        self.assertEqual(doc_lint.lint(REPO, protect_human_docs=True), [])
 
 
 if __name__ == "__main__":

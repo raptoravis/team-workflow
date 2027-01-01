@@ -11,6 +11,7 @@ Checks
   creds    tracked UTF-8 text is checked for credential patterns and long mixed secret assignments
   prose    agent instructions outside the evidence folders are registered in PROSE_BUDGETS and stay inside their budget
   human    README.md and docs/ are human guides without a context budget; local script and flag references are checked
+  keep     the human entry points remain present and contain more than a stub
 """
 from __future__ import annotations
 
@@ -33,6 +34,18 @@ EXTERNAL_FLAGS = {"--workflow-access", "--help", "--with-deps", "--server-url", 
 PROSE_BUDGETS = {
     "AGENTS.md": ROOT_BUDGET,
     ".mtw/verify/SKILL.md": 480,  # parsed verification protocol (verify_skill.py), not narrative
+}
+# These are product documentation, not agent instructions. The lower bounds catch
+# accidental deletion and the short placeholder READMEs used in earlier pruning.
+# Replacing a guide requires a deliberate edit to this list and a review of its links.
+REQUIRED_HUMAN_DOCS = {
+    "README.md": 1000,
+    "docs/README.md": 500,
+    "docs/setup.md": 1000,
+    "docs/workflow.md": 1000,
+    "docs/operations.md": 1000,
+    "docs/rsi-guide.md": 1000,
+    "docs/yunxing-onboarding.md": 1000,
 }
 PROSE = re.compile(r"(?i)(\.mdx?|\.mdc|\.cursorrules)$|(^|/)\.cursor/rules/")
 MARKDOWN_LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
@@ -297,16 +310,32 @@ def lint_human_links(root: Path) -> list[str]:
     return errors
 
 
-def lint(root: Path, budgets: dict[str, int] | None = None) -> list[str]:
+def lint_required_human_docs(root: Path, required: dict[str, int] = REQUIRED_HUMAN_DOCS) -> list[str]:
+    """Reject missing, redirected, empty, or stubbed human entry points."""
+    errors: list[str] = []
+    for rel, minimum in required.items():
+        path = root / rel
+        if not path.is_file() or path.is_symlink():
+            errors.append(f"{rel}: required human guide is missing or redirected")
+            continue
+        raw = path.read_bytes().replace(b"\r\n", b"\n")
+        if len(raw) < minimum or not raw.startswith(b"# "):
+            errors.append(f"{rel}: required human guide was reduced to a stub")
+    return errors
+
+
+def lint(root: Path, budgets: dict[str, int] | None = None, *, protect_human_docs: bool = False) -> list[str]:
     errors = (lint_root(root) + lint_prose(root, PROSE_BUDGETS if budgets is None else budgets)
               + lint_references(root) + lint_human_links(root)
               + lint_credentials(root))
+    if protect_human_docs:
+        errors += lint_required_human_docs(root)
     for pkg in packages(root):
         errors += lint_docs(root, pkg) + lint_skill(root, pkg) + lint_secrets(root, pkg)
     return errors
 
 
 if __name__ == "__main__":
-    problems = lint(Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve())
+    problems = lint(Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve(), protect_human_docs=True)
     print("\n".join(problems) or "doc_lint: ok")
     raise SystemExit(1 if problems else 0)
