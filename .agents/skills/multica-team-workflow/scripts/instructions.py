@@ -375,7 +375,7 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
     common = (
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
-        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.H5_ADVISOR_SOURCE_REVIEW_MARKER}\n{qa_paths.H5_RELEASE_SOD_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
+        f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.H5_ADVISOR_SOURCE_REVIEW_MARKER}\n{qa_paths.H5_ADVISOR_OFFLINE_PLAYTEST_MARKER}\n{qa_paths.H5_RELEASE_SOD_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
         f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n"
         "接单命令按原单路径返回 qa_guide 专项步骤，不能授权。核对原单范围、版本和前提。仅 claim.isolated_case 有值时先运行对应隔离流程，其他专项限本票 qa_guide 或下文明示的入口。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
@@ -640,6 +640,14 @@ def _doki_guides(repo, scripts_dir):
             "如需补验真实 H5 页面，先确认专号具有 authoring:internal 与 h5:internal:dev（不需要 h5:publish），核对 DEV 实际部署 SHA，再仅对本次验收进程设置 MTW_DOKI_QA_ORIGIN 为 .mtw/deploy.json 已授权的 qa_origin，使用 openQA(repo,runId,sha,{resumeSlot:原槽位,entryPath:'/create/h5'}) 直达，锁定原槽位只读验收；首页可能单独要求门禁，不以首页代替 H5 入口。"
             "仅当已用无认证 GET 确认该 DEV 部署公开可达且没有门禁页时，允许同时设置 MTW_DOKI_QA_PUBLIC_DEV=1；仍正常登录、核对部署 SHA 并保留请求保护。缺作者资格交环境维护人按最小权限补齐，QA 不自行授权；有门禁时仍须合法门禁配置。禁止伪造密码、空 catalog 或 .lock。"
             "报告分开记录本地隔离测试与真实 DEV 页面及各自 SHA，不把隔离结果冒充实站或真实发布验收；入口就绪且票据匹配时勿再因工作树缺依赖报 environment 或 wait_fixture。\n"
+        ),
+        "h5-advisor-offline-playtest": (
+            "仅 dev-h5-advisor-source-and-playtest / sandboxed-offline-playtest。核对票据和本地完整部署 SHA 后运行：\n"
+            f'python "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case h5-advisor-offline-playtest --expected-sha DEPLOYED_SHA\n'
+            "回读 result.json 核对 5 项隔离 Pytest、4 项 Vitest、6 项真实离线 Chromium 历程，"
+            "记录试玩授权与双来源引用、截图外发与本地预览、非法动作、两次轮询保活、离线隔离、重载、输入及故障注入结果。"
+            "后端守卫保持禁子进程，使用合成素材和模拟模型。worker 启停、后端到 Chromium 联动与实际 Linux 降权须由匹配的受管环境补验；"
+            "结合本票验收要求复查页面与接口异常。若报告 managed_chromium_missing，须核验原节点同版 Playwright 浏览器可用后重跑。\n"
         ),
         "h5-advisor-source-review": (
             "仅 dev-h5-advisor-source-and-playtest / author-consultation-and-source-review：核对本票与完整部署 SHA 后，使用同 SHA 固定隔离入口运行前后端 H5 Advisor 基础咨询与源码节选用例（无需真实账号、在线模型或付费调用，禁止自行在只读仓库检出或安装依赖）：\n"

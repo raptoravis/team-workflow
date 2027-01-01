@@ -27,6 +27,7 @@ WORLDBOOK_MARKER = "MTW_NATIVE_QA_CONDITIONAL_WORLDBOOK 1"
 PRIVATE_PLAYTEST_MARKER = "MTW_NATIVE_QA_PRIVATE_PLAYTEST 1"
 DEV_QA_ENV_GATE_MARKER = "MTW_NATIVE_QA_DEV_QA_ENV_GATE 1"
 H5_RELEASE_SOD_MARKER = "MTW_NATIVE_QA_H5_RELEASE_SOD 1"
+H5_ADVISOR_OFFLINE_PLAYTEST_MARKER = "MTW_NATIVE_QA_H5_ADVISOR_OFFLINE_PLAYTEST 1"
 H5_ADVISOR_SOURCE_REVIEW_MARKER = "MTW_NATIVE_QA_H5_ADVISOR_SOURCE_REVIEW 1"
 MATRIX_DEPS_MARKER = "MTW_NATIVE_QA_PRIVATE_BACKEND 1"
 # Informational only. Dialogue checks never gate dispatch or change retry timing.
@@ -473,6 +474,10 @@ _SUPPLEMENTAL = {
 }
 
 
+_OFFLINE_ADVISOR_PATH = ("dev-h5-advisor-source-and-playtest", "sandboxed-offline-playtest")
+_OFFLINE_ADVISOR_CASE = "h5-advisor-offline-playtest"
+
+
 def supplemental_case(fid, path, requirements, binding=None):
     """Select a scoped supplemental local suite without altering isolated_case bindings."""
     if binding is not None:
@@ -489,6 +494,8 @@ def supplemental_case(fid, path, requirements, binding=None):
 def _bound_case(entries, fid, path, requirements):
     row = entries.get((fid, path["id"] if path else None))
     if row is None or set(requirements) - row[1]:
+        return None
+    if row[0] == _OFFLINE_ADVISOR_CASE and (path.get("profile") != "creator" or path.get("requires")):
         return None
     if row[0] == "interaction-consent" and (
             not path or path.get("profile") != "gameplay"
@@ -553,7 +560,8 @@ def case_bindings(doc):
     # feature IDs belong to the catalog. Keep access-bearing routes pinned.
     renameable = {(runner, key[1]): key for key, (runner, allowed) in approved.items()
                   if not allowed and key not in _REQUIRED and key[1] not in (None, "legacy")}
-    for group, limits in (("isolated", approved), ("supplemental", _SUPPLEMENTAL), ("prerequisites", _REQUIRED)):
+    supplemental = {**_SUPPLEMENTAL, _OFFLINE_ADVISOR_PATH: (_OFFLINE_ADVISOR_CASE, set())}
+    for group, limits in (("isolated", approved), ("supplemental", supplemental), ("prerequisites", _REQUIRED)):
         consumed = set()
         rows = doc.get(group)
         if not isinstance(rows, list) or len(rows) > 256:
@@ -588,8 +596,11 @@ def case_bindings(doc):
                             or not set(req) <= limits[approved_key][1]):
                         raise ValueError("Unapproved QA runner binding")
                     entries[key] = (row["runner"], set(req))
-        if not limits.keys() <= consumed:
+        required = _SUPPLEMENTAL.keys() if group == "supplemental" else limits.keys()
+        if not required <= consumed:
             raise ValueError("Incomplete QA bindings")
+    # Existing deployed manifests predate the local-only runner.
+    result["supplemental"].setdefault(_OFFLINE_ADVISOR_PATH, supplemental[_OFFLINE_ADVISOR_PATH])
     return result
 
 
@@ -624,6 +635,8 @@ def supplemental_supported(worker, case):
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("dev_qa_env_gate_qa"))
     if case == "h5-release-sod":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("h5_release_sod_qa"))
+    if case == _OFFLINE_ADVISOR_CASE:
+        return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("h5_advisor_offline_playtest_qa"))
     if case == "h5-advisor-source-review":
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("h5_advisor_source_review_qa"))
     return False
