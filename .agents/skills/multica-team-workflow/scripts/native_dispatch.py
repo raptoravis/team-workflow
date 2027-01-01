@@ -3757,6 +3757,18 @@ class NativeDispatcher:
         except RuntimeError as exc:
             if not self._is_metadata_capacity_error(exc):
                 raise
+            packed = self._compress_rework_checklist(item)
+            if packed is None:
+                raise exc
+            if packed:
+                item = packed
+                meta, labels = issue_meta(item), issue_labels(item)
+                try:
+                    return self._set_meta(iid, key, value)
+                except RuntimeError as retry_exc:
+                    if not self._is_metadata_capacity_error(retry_exc):
+                        raise
+                    exc = retry_exc
             archived = False
             if key != HUMAN_RECOVERY_KEY and HUMAN_RECOVERY_KEY not in (extra_meta or {}):
                 archived = self._archive_stale_human_recovery(item)
@@ -3785,6 +3797,40 @@ class NativeDispatcher:
             if isinstance(exc, IssueMetadataCapacityError):
                 raise exc
             raise IssueMetadataCapacityError(iid, key) from exc
+
+    def _compress_rework_checklist(self, item):
+        """Free transient handoff space without deleting any current acceptance evidence."""
+        import work_handoff
+        if self.dry_run or not self.runtime_home or self.writes + 2 > self.write_limit:
+            return False
+        meta = dict(issue_meta(item))
+        item = dict(item, metadata=meta)
+        raw = meta.get(work_handoff.CHECKLIST)
+        claim = parse_json_str(meta.get("mtw_native_claim"))
+        if (not isinstance(raw, str) or not isinstance(claim, dict) or claim.get("state") != "assigned"
+                or claim.get("ticket") != meta.get("mtw_ticket") or not claim.get("run_id")
+                or item.get("assignee_id") != claim.get("agent") or item.get("blocked_count")
+                or item.get("project_id") != self.project or meta.get("mtw_native_scope") != self.scope
+                or item.get("status") not in ("in_progress", "in_review")
+                or NEED_HUMAN_LABEL in issue_labels(item)
+                or any(k in meta for k in (NOTICE_KEY, "mtw_rsi_pending", "mtw_human_action"))):
+            return False
+        try:
+            ledger = work_handoff.checklist(item)
+            packed = work_handoff.pack_checklist(raw)
+        except ValueError:
+            return False
+        if packed == raw:
+            return False
+        if (self._issue_runs(item["id"], active=True) or self._check_control_safe_for_write()
+                or not self._handoff_current(item, item["status"], item.get("assignee_id"))):
+            return None
+        fresh = self._set_meta(item["id"], work_handoff.CHECKLIST, packed)
+        if work_handoff.checklist(fresh) != ledger:
+            raise IssueReadError("Rework checklist read-back mismatch")
+        self._note("compressed_rework_checklist", issue=item["id"],
+                   before_bytes=len(raw.encode("utf-8")), after_bytes=len(packed.encode("utf-8")))
+        return fresh
 
     def _archive_stale_human_recovery(self, item):
         """Archive an old recovery record; None means the write context changed."""

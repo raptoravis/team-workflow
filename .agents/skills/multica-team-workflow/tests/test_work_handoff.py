@@ -1,6 +1,11 @@
 """Offline acceptance preparation and multi-stage rework continuity."""
 import copy
+import base64
+import hashlib
 import json
+import random
+import string
+import zlib
 from pathlib import Path
 import sys
 import tempfile
@@ -49,6 +54,44 @@ class Handoff(unittest.TestCase):
     def prepare(self, value=None):
         return runtime.worker_preflight(self.io.cli, "feature", self.ticket, "dev", "agent-dev",
                                        acceptance_file=self.file("plan.json", value or plan()))
+
+    def test_packed_checklist_preserves_all_evidence_and_context(self):
+        ledger = dict(version=1, issue=self.item["id"], scope=self.io.scope, items=[dict(
+            id="windows-path", status="resolved", rule="保持所有上传与审核断言" * 60,
+            resolution=dict(ticket=self.ticket, candidate="candidate", cases={
+                f"case-{i}": "原始命令、结果与日志位置全部保留" * 30 for i in range(4)}))])
+        raw = handoff.encode(ledger)
+        self.item["metadata"][handoff.CHECKLIST] = raw
+        context = handoff.worker_evidence("verify", self.item)
+        packed = handoff.pack_checklist(raw)
+        self.assertLess(len(packed.encode("utf-8")), len(raw.encode("utf-8")))
+        self.item["metadata"][handoff.CHECKLIST] = packed
+        self.assertEqual(handoff.checklist(self.item), ledger)
+        self.assertEqual(handoff.worker_evidence("verify", self.item), context)
+        self.assertEqual(handoff.pack_checklist(packed), packed)
+        handoff.require_resolved(self.item)
+        ledger["items"][0]["status"] = "open"
+        self.item["metadata"][handoff.CHECKLIST] = handoff.pack_checklist(handoff.encode(ledger))
+        with self.assertRaisesRegex(ValueError, "Unresolved"):
+            handoff.require_resolved(self.item)
+
+    def test_packed_checklist_rejects_corruption_truncation_and_expansion(self):
+        raw = b'x' * (handoff.LIMIT + 100)
+        bomb = dict(format=handoff.PACKED, bytes=handoff.LIMIT, sha256=hashlib.sha256(raw).hexdigest(),
+                    data=base64.b64encode(zlib.compress(raw)).decode("ascii"))
+        normal = dict(format=handoff.PACKED, bytes=2, sha256=hashlib.sha256(b'{}').hexdigest(),
+                      data=base64.b64encode(zlib.compress(b'{}')).decode("ascii"))
+        variants = [bomb, dict(normal, bytes=True), dict(normal, sha256="wrong"), dict(normal, data="!invalid!"),
+                    dict(normal, data=base64.b64encode(zlib.compress(b'{}')[:-1]).decode("ascii")),
+                    dict(normal, data=base64.b64encode(zlib.compress(b'{}') * 2).decode("ascii"))]
+        for value in variants:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "packed rework"):
+                handoff.unpack_checklist(json.dumps(value))
+
+    def test_incompressible_checklist_keeps_legal_original_storage(self):
+        rng = random.Random(3)
+        raw = handoff.encode(dict(evidence="".join(rng.choices(string.ascii_letters + string.digits + string.punctuation, k=14000))))
+        self.assertEqual(handoff.pack_checklist(raw), raw)
 
     def test_feature_preflight_exposes_missing_acceptance_before_any_workspace(self):
         result = runtime.worker_preflight(self.io.cli, "feature", self.ticket, "dev", "agent-dev")
