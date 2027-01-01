@@ -76,6 +76,29 @@ class MetadataBudgetTests(unittest.TestCase):
         runner._begin_metadata_forecast(dict(id="issue", metadata={}))
         self.assertNotIn("metadata_forecast", runner.report)
 
+    def test_consumed_prepared_recovery_is_also_forecast_without_replaying_results(self):
+        runner = NativeDispatcher.__new__(NativeDispatcher)
+        runner.dry_run, runner.runtime_home = True, None
+        runner.report = {"actions": []}
+        runner.io = SimpleNamespace(cli=Mock(side_effect=AssertionError("platform access")))
+        runner._issue_runs = Mock(return_value=[])
+        runner._check_control_safe_for_write = Mock(return_value=None)
+        runner._finish_handoff = Mock()
+        plan = dict(ticket="ticket", already_consumed=True, owner=None, phase="prepared",
+                    original_status="in_review", next_status="in_review",
+                    add_labels=[], remove_labels=[], clear_meta=["mtw_native_wait"])
+        item = dict(id="issue", status="in_review", assignee_id=None, labels=[],
+                    metadata=dict(mtw_ticket="ticket", mtw_consumed="ticket", mtw_native_wait="ci",
+                                  mtw_native_handoff=json.dumps(plan)))
+        before = deepcopy(item)
+        runner._resume_consumed_handoff(item)
+        forecast = runner.report["metadata_forecast"]["issue"]
+        self.assertEqual([(step["operation"], step["key"]) for step in forecast["steps"]],
+                         [("delete", "mtw_native_wait")])
+        self.assertEqual(item, before)
+        runner.io.cli.assert_not_called()
+        runner._finish_handoff.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

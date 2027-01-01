@@ -4283,6 +4283,7 @@ class NativeDispatcher:
     def _resume_consumed_handoff(self, item):
         """Only finish the status/owner/cleanup tail. Never replay a worker result."""
         iid = item["id"]
+        self._begin_metadata_forecast(item)
         meta = issue_meta(item)
         plan = parse_json_str(meta.get("mtw_native_handoff"))
         claim = parse_json_str(meta.get("mtw_native_claim"))
