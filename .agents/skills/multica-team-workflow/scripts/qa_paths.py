@@ -29,6 +29,7 @@ CABINET_PUBLIC_CATALOG_MARKER = "MTW_NATIVE_QA_CABINET_PUBLIC_CATALOG 1"
 CREATOR_BOT_SKILLS_MARKER = "MTW_NATIVE_QA_CREATOR_BOT_SKILLS 1"
 MIGRATION_GUIDANCE_MARKER = "MTW_NATIVE_QA_MIGRATION_GUIDANCE 1"
 DEV_QA_ENV_GATE_MARKER = "MTW_NATIVE_QA_DEV_QA_ENV_GATE 1"
+DEV_QA_PAIRED_GRANTS_MARKER = "MTW_NATIVE_QA_DEV_QA_PAIRED_GRANTS 1"
 H5_RELEASE_SOD_MARKER = "MTW_NATIVE_QA_H5_RELEASE_SOD 1"
 H5_ADVISOR_OFFLINE_PLAYTEST_MARKER = "MTW_NATIVE_QA_H5_ADVISOR_OFFLINE_PLAYTEST 1"
 H5_ADVISOR_SOURCE_REVIEW_MARKER = "MTW_NATIVE_QA_H5_ADVISOR_SOURCE_REVIEW 1"
@@ -481,6 +482,8 @@ _SUPPLEMENTAL = {
 }
 
 
+DEV_QA_PAIRED_GRANTS = "dev-qa-paired-grants"
+_DEV_QA_PAIRED_GRANTS_PATH = ("dev-qa-synthetic-identities", "paired-session-and-h5-grants")
 CABINET_PUBLIC_CATALOG = "cabinet-public-catalog"
 _CABINET_PUBLIC_CATALOG_PATH = ("platform-action-cabinet-settings", "public-catalog")
 CREATOR_BOT_SKILLS = "creator-bot-skills"
@@ -508,6 +511,11 @@ def supplemental_case(fid, path, requirements, binding=None):
         # Keep the reviewed anonymous, read-only path available to that ticket.
         if path.get("profile") == "guest" and not path.get("requires") and not requirements:
             return CABINET_PUBLIC_CATALOG
+        return None
+    if path and (fid, path["id"]) == _DEV_QA_PAIRED_GRANTS_PATH:
+        # The original ticket is policy-pinned, but predates this fixed adapter.
+        if binding is not None and path.get("profile") == "creator" and not path.get("requires") and not requirements:
+            return DEV_QA_PAIRED_GRANTS
         return None
     if binding is not None:
         return _bound_case(binding["supplemental"], fid, path, requirements)
@@ -722,6 +730,8 @@ def supplemental_supported(worker, case):
         return bool(worker.get("isolated_qa") and worker.get("fixed_qa") and worker.get("creator_bot_skills_qa"))
     if case == CABINET_PUBLIC_CATALOG:
         return bool(worker.get("private_backend_qa") and worker.get("cabinet_public_catalog_qa"))
+    if case == DEV_QA_PAIRED_GRANTS:
+        return bool(worker.get("private_backend_qa") and worker.get("dev_qa_paired_grants_qa"))
     if case in {"v3-room-identity", "historical-reviewed-release", "capacity-migration", "conditional-worldbook", "private-playtest", "dev-qa-env-gate"} and not worker.get("private_backend_qa"):
         return False
     if case == "d20-formula":

@@ -2875,6 +2875,8 @@ class NativeDispatcher:
                         conditional_worldbook_qa=(qa_paths.WORLDBOOK_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         private_playtest_qa=(qa_paths.PRIVATE_PLAYTEST_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
                         dev_qa_env_gate_qa=(qa_paths.DEV_QA_ENV_GATE_MARKER in lines and qa_paths.ISOLATED_MARKER in lines and qa_paths.FIXED_MARKER in lines and (self.repository, self.branch) == qa_paths.DOKI),
+                        dev_qa_paired_grants_qa=(qa_paths.DEV_QA_PAIRED_GRANTS_MARKER in lines
+                                                 and (self.repository, self.branch) == qa_paths.DOKI),
                         migration_guidance_qa=(qa_paths.MIGRATION_GUIDANCE_MARKER in lines
                                                and (self.repository, self.branch) == qa_paths.DOKI),
                         cabinet_public_catalog_qa=(qa_paths.CABINET_PUBLIC_CATALOG_MARKER in lines

@@ -376,7 +376,7 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
         f"\n{qa_paths.DOKI_MARKER}\n"
         f"{qa_paths.ISOLATED_MARKER}\n"
         f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.H5_ADVISOR_SOURCE_REVIEW_MARKER}\n{qa_paths.H5_ADVISOR_OFFLINE_PLAYTEST_MARKER}\n{qa_paths.H5_RELEASE_SOD_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MIGRATION_GUIDANCE_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
-        f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n{qa_paths.CABINET_PUBLIC_CATALOG_MARKER}\n{qa_paths.CREATOR_BOT_SKILLS_MARKER}\n"
+        f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n{qa_paths.CABINET_PUBLIC_CATALOG_MARKER}\n{qa_paths.CREATOR_BOT_SKILLS_MARKER}\n{qa_paths.DEV_QA_PAIRED_GRANTS_MARKER}\n"
         "接单命令按原单路径返回 qa_guide 专项步骤，不能授权。核对原单范围、版本和前提。仅 claim.isolated_case 有值时先运行对应隔离流程，其他专项限本票 qa_guide 或下文明示的入口。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
         "QA 操作说明取自 .mtw/qa/cases.json 的 handbook，接单后阅读 qa_handbook 及本票 qa_guide。"
@@ -477,6 +477,18 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
             '两项上游 Node kill-port 用例及 README 的 Alembic 首启与 PACK_FIXTURE_DIR 验证。'
             'Node 用例仅使用自身创建的临时回环监听。回读 result.json 核对各阶段通过数和失败证据，'
             '并在同 SHA 页面完成原票健康检查。单列故障注入及恢复结果，保留原票验收条件。',
+            repo, scripts_dir, python=python,
+        )
+    if key == qa_paths.DEV_QA_PAIRED_GRANTS and claim.get("supplemental_case") == key:
+        return _render_qa(
+            '先确认本地 catalog_sha 与 deployed_sha 均为同一完整 SHA，再运行\n'
+            'python "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
+            '--case dev-qa-paired-grants --expected-sha DEPLOYED_SHA\n'
+            '回读 result.json，核对配对与设备授权 5 项、H5 权限 3 项及 SQLite 隔离、禁网、禁子进程证据。'
+            '分别记录预期 HTTP 拒绝、故障注入与恢复。若原 Node 回执与本次 SHA 不同，'
+            '用同 SHA 的已核验文件复跑 node --test scripts/dev-qa-identities.test.mjs。'
+            '用同版受管合成身份检查实际页面的未捕获错误、console error 及非预期 4xx/5xx。'
+            '页面前提缺失时保留为未验证，沿用原票验收条件。',
             repo, scripts_dir, python=python,
         )
     if key == qa_paths.CABINET_PUBLIC_CATALOG and claim.get("supplemental_case") == key:

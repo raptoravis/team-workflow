@@ -79,6 +79,7 @@ MIGRATION_GUIDANCE_NODE_TESTS = (
     "--kill-port only stops the specified TCP listener and exits without launching",
 )
 DEV_QA_ENV_GATE = "dev-qa-env-gate"
+DEV_QA_PAIRED_GRANTS = "dev-qa-paired-grants"
 CABINET_PUBLIC_CATALOG = "cabinet-public-catalog"
 CABINET_SAMPLES = ("fresh", "legacy", "precreated", "edited")
 CABINET_CASES = tuple(f"test_public_catalog[{sample}]" for sample in CABINET_SAMPLES)
@@ -97,7 +98,7 @@ H5_ADVISOR_OFFLINE_PLAYTEST = "h5-advisor-offline-playtest"
 H5_ADVISOR_SOURCE_REVIEW = "h5-advisor-source-review"
 BACKEND_ONLY_MATRICES = frozenset({
     CAPACITY_MIGRATION, HISTORICAL_REVIEW, ROOM_IDENTITY, DIALOGUE_CONTINUITY,
-    CONDITIONAL_WORLDBOOK, PRIVATE_PLAYTEST, DEV_QA_ENV_GATE, CABINET_PUBLIC_CATALOG,
+    CONDITIONAL_WORLDBOOK, PRIVATE_PLAYTEST, DEV_QA_ENV_GATE, DEV_QA_PAIRED_GRANTS, CABINET_PUBLIC_CATALOG,
 })
 GUEST_PREVIEW_TESTS = {
     "test_one_operation_view_is_readonly_scoped_and_revision_bound": ("False", "True"),
@@ -215,6 +216,20 @@ PRIVATE_PLAYTEST_CASES = (
     "test_mtw_private_playtest_content_and_save_isolation",
     "test_mtw_private_playtest_permissions_and_fault_recovery",
 )
+DEV_QA_PAIRED_GRANTS_NODES = {
+    "test_dev_qa.py": (
+        "test_anonymous_pair_forbidden",
+        "test_pairing_deadline_and_grant_continuity",
+        "test_pre_cutover_approval_and_logged_out_operator_cannot_exchange",
+        "test_manual_roles_real_h5_invites_and_device_revoke",
+        "test_partial_failure_retry_pair_binding_and_switch_off",
+    ),
+    "test_h5_release.py": (
+        "test_qa_operator_permissions_do_not_grant_content_review",
+        "test_qa_review_scope_even_with_ops_roles",
+        "test_qa_review_and_delegated_publish_keep_separate_authority",
+    ),
+}
 DEV_QA_ENV_GATE_CASES = (
     "test_retry_conflicts_and_no_registration",
     "test_isolation",
@@ -331,6 +346,7 @@ FIXED_CASES = {
     CONDITIONAL_WORLDBOOK: CONDITIONAL_WORLDBOOK_CASES,
     PRIVATE_PLAYTEST: PRIVATE_PLAYTEST_CASES,
     DEV_QA_ENV_GATE: DEV_QA_ENV_GATE_CASES,
+    DEV_QA_PAIRED_GRANTS: tuple(name for names in DEV_QA_PAIRED_GRANTS_NODES.values() for name in names),
     CABINET_PUBLIC_CATALOG: CABINET_CASES,
     CREATOR_BOT_SKILLS: CREATOR_BOT_SKILLS_BACKEND,
     H5_RELEASE_SOD: H5_RELEASE_SOD_CASES,
@@ -365,6 +381,9 @@ PYTEST = {
         "test_mtw_private_playtest.py",
     ],
     DEV_QA_ENV_GATE: ["test_dev_qa.py::" + name for name in DEV_QA_ENV_GATE_CASES],
+    DEV_QA_PAIRED_GRANTS: [
+        f"{file}::{name}" for file, names in DEV_QA_PAIRED_GRANTS_NODES.items() for name in names
+    ],
     CABINET_PUBLIC_CATALOG: [CABINET_TEST_FILE],
     CREATOR_BOT_SKILLS: ["test_authoring_bots.py::" + name for name in CREATOR_BOT_SKILLS_BACKEND],
     H5_RELEASE_SOD: [
@@ -1082,11 +1101,17 @@ def case_plan(repo, sha):
         qa_matrix.validate(doc)
     else:
         # Before stable IDs were introduced the only coverage authority was the historical test list.
+        manifest_cases = PYTEST.keys() - {DEV_QA_PAIRED_GRANTS}
         require(isinstance(suites, dict) and (
-            PYTEST.keys() - {H5_ADVISOR_OFFLINE_PLAYTEST, CABINET_PUBLIC_CATALOG, CREATOR_BOT_SKILLS})
+            manifest_cases - {H5_ADVISOR_OFFLINE_PLAYTEST, CABINET_PUBLIC_CATALOG, CREATOR_BOT_SKILLS})
                 <= suites.keys() <= PYTEST.keys(), "incomplete QA matrix")
         for case, suite in suites.items():
             require(isinstance(suite, dict) and not set(suite) - {"pytest", "expected", "vitest", "browser"}, "invalid suite")
+            if case == DEV_QA_PAIRED_GRANTS:
+                require(suite.get("pytest") == PYTEST[case]
+                        and list(suite.get("expected") or ()) == list(FIXED_CASES[case])
+                        and not (suite.get("vitest") or suite.get("browser")),
+                        "invalid paired grants suite")
             nodes = suite.get("pytest")
             minimum = (["test_h5_release.py::" + name for name in H5_RELEASE_SOD_UPSTREAM_NODES]
                        + ["test_mtw_h5_release_sod.py"]) if case == H5_RELEASE_SOD else PYTEST[case]
@@ -1294,6 +1319,9 @@ def run_backend(case, backend, python, env, *, suite=None):
             args.extend(["--basetemp", backend.parent / "cabinet-catalog-data"])
         if case == DEV_QA_ENV_GATE:
             args.extend(["--basetemp", backend.parent / "dev-qa-env-gate-data"])
+        if case == DEV_QA_PAIRED_GRANTS:
+            # Leave room for nested H5 grant paths on Windows.
+            args.extend(["--basetemp", backend.parent.parent / "pt"])
         if case == H5_RELEASE_SOD:
             proof = backend.parent / "h5-release-sod-proof.ndjson"
             require(not proof.exists(), "stale h5-release-sod proof")
@@ -1364,7 +1392,7 @@ def run_backend(case, backend, python, env, *, suite=None):
             details.update(supplemental_only=True, browser_verified=False)
         if case == CABINET_PUBLIC_CATALOG:
             details.update(cabinet_proof=_cabinet_catalog_proof(proof), supplemental_only=True, browser_verified=False)
-        if case == DEV_QA_ENV_GATE:
+        if case in (DEV_QA_ENV_GATE, DEV_QA_PAIRED_GRANTS):
             details.update(supplemental_only=True, browser_verified=False)
         if case == H5_RELEASE_SOD:
             details["sod_proof"] = _validate_h5_release_sod_proof(proof)
@@ -2129,6 +2157,8 @@ def execute(repo, cases, *, expected_sha=None):
     before = versions(repo)
     if CABINET_PUBLIC_CATALOG in cases:
         require(before.get("mode") == "local", "cabinet catalog requires a managed local deployment")
+    if DEV_QA_PAIRED_GRANTS in cases:
+        require(before.get("mode") == "local", "dev QA paired grants requires a managed local deployment")
     if CREATOR_BOT_SKILLS in cases:
         require(before.get("mode") == "local" and before.get("catalog_sha") == expected_sha
                 and before.get("deployed_sha") == expected_sha,
@@ -2152,6 +2182,9 @@ def execute(repo, cases, *, expected_sha=None):
 
 
 def _execute(repo, cases, *, expected_sha=None, before, python=None, modules=None):
+    if cases == [DEV_QA_PAIRED_GRANTS]:
+        require(re.fullmatch(r"[a-f0-9]{40}", expected_sha or "") and before.get("catalog_sha") == expected_sha,
+                "dev QA paired grants requires matching managed local source and deployment SHAs")
     if cases == [CABINET_PUBLIC_CATALOG]:
         require(before.get("catalog_sha") == before["deployed_sha"], "cabinet catalog source and deployment differ")
     plan = case_plan(repo, before["deployed_sha"])
