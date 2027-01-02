@@ -1,7 +1,7 @@
 """Opt-in, isolated DokiWorlds acceptance tests. No live QA privileges are granted."""
 import argparse
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -2184,7 +2184,7 @@ class FrontendCheckError(ValueError):
         self.diagnostics = diagnostics
 
 
-def frontend_diagnostics(files, result, data=None, *, reason):
+def frontend_diagnostics(files, result, data=None, *, reason, exact_titles=None):
     raw_output = getattr(result, "stdout", None)
     output = raw_output.decode("utf8", errors="replace") if isinstance(raw_output, bytes) else ""
     requested = [Path(f).as_posix() for f in files]
@@ -2215,7 +2215,7 @@ def frontend_diagnostics(files, result, data=None, *, reason):
         "no_tests": r"No test files found|No test suite found",
         "timeout": r"timed out|TimeoutError",
     }
-    return dict(
+    diagnostics = dict(
         reason=reason,
         exit_code=getattr(result, "returncode", None),
         report_present=isinstance(data, dict),
@@ -2233,6 +2233,30 @@ def frontend_diagnostics(files, result, data=None, *, reason):
             output,
         ))),
     )
+
+    if exact_titles is not None:
+        statuses = dict.fromkeys(exact_titles, "not_reported")
+        for suite in suites:
+            if not isinstance(suite, dict):
+                continue
+            name = "/" + suite.get("name", "").replace("\\", "/").lstrip("/")
+            if not any(name.endswith("/" + file) for file in requested):
+                continue
+            for test in suite.get("assertionResults") or ():
+                if not isinstance(test, dict):
+                    continue
+                title = test.get("title")
+                if not isinstance(title, str) or title not in statuses:
+                    continue
+                status = test.get("status")
+                if statuses[title] != "not_reported":
+                    statuses[title] = "ambiguous"
+                elif status in ("passed", "failed", "pending", "skipped", "todo"):
+                    statuses[title] = status
+                else:
+                    statuses[title] = "unknown"
+        diagnostics["targeted_test_statuses"] = statuses
+    return diagnostics
 
 
 def advisor_inputs(plan):
@@ -2308,14 +2332,21 @@ def run_vitest(frontend, env, files, path, *, timeout=240, test_name=None, test_
             data = json.loads(path.read_text(encoding="utf8"))
         except ValueError:
             data = None
+    exact_titles = expected_names if test_names is not None else None
     if result.returncode or not isinstance(data, dict):
         reason = "vitest_exit_nonzero" if result.returncode else "missing_or_invalid_report"
-        raise FrontendCheckError("frontend tests failed", frontend_diagnostics(files, result, data, reason=reason))
+        raise FrontendCheckError(
+            "frontend tests failed",
+            frontend_diagnostics(files, result, data, reason=reason, exact_titles=exact_titles),
+        )
     expected = len(expected_names) if expected_names is not None else data["numTotalTests"]
     missing = [f for f in files if not any(Path(t["name"]).as_posix().endswith(f) for t in data["testResults"])]
     if data["success"] is not True or data["numPassedTests"] != expected or expected <= 0 or missing:
         reason = "missing_requested_files" if missing else "incomplete_or_failed_tests"
-        raise FrontendCheckError("incomplete frontend tests", frontend_diagnostics(files, result, data, reason=reason))
+        raise FrontendCheckError(
+            "incomplete frontend tests",
+            frontend_diagnostics(files, result, data, reason=reason, exact_titles=exact_titles),
+        )
     if expected_names is not None:
         passed = [test["title"] for suite in data["testResults"] for test in suite["assertionResults"]
                   if test["status"] == "passed"]
@@ -2323,7 +2354,7 @@ def run_vitest(frontend, env, files, path, *, timeout=240, test_name=None, test_
         if not matched:
             raise FrontendCheckError(
                 "wrong targeted frontend test",
-                frontend_diagnostics(files, result, data, reason="wrong_targeted_test"),
+                frontend_diagnostics(files, result, data, reason="wrong_targeted_test", exact_titles=exact_titles),
             )
     return data["numPassedTests"]
 
@@ -4686,7 +4717,9 @@ def main():
     args = parser.parse_args()
     try:
         if args.package_preview:
-            result = run_h5_package_preview(args.repo_dir.resolve(), args.case, args.expected_sha)
+            # Keep stdout machine-readable while setup reports progress.
+            with redirect_stdout(sys.stderr):
+                result = run_h5_package_preview(args.repo_dir.resolve(), args.case, args.expected_sha)
         elif DOKI_315_CASE in args.case:
             require(args.case == [DOKI_315_CASE] and args.expected_sha == DOKI_315_TREE,
                     "creator recovery requires one case and the reviewed candidate tree")

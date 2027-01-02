@@ -3898,19 +3898,8 @@ class NativeDispatcher:
             return False
         record = dict(scope=self.scope, issue=item["id"], ticket=current["raw"],
                       key=HUMAN_RECOVERY_KEY, value=meta[HUMAN_RECOVERY_KEY])
-        try:
-            from resources import save
-            folder = Path(self.runtime_home) / "metadata-archive"
-            folder.mkdir(exist_ok=True)
-            if folder.resolve() != folder:
-                return False
-            name = hashlib.sha256(compact_json(record).encode("utf-8")).hexdigest()
-            path = folder / (name + ".json")
-            save(path, record)
-            if json.loads(path.read_text(encoding="utf-8")) != record:
-                return False
-        except (OSError, ValueError):
-            self._note("metadata_archive_unavailable", issue=item["id"])
+        name = self._save_metadata_archive(record)
+        if not name:
             return False
         # An archive is evidence, never authority to clear a changed or active issue.
         if (not self._handoff_current(item, item["status"], item.get("assignee_id"))
@@ -3919,6 +3908,97 @@ class NativeDispatcher:
         self._delete_meta(item["id"], HUMAN_RECOVERY_KEY)
         self._note("archived_stale_recovery", issue=item["id"], archive=name)
         return True
+
+    def _save_metadata_archive(self, record):
+        try:
+            from resources import save
+            folder = Path(self.runtime_home) / "metadata-archive"
+            folder.mkdir(exist_ok=True)
+            if folder.resolve() != folder:
+                return None
+            name = hashlib.sha256(compact_json(record).encode("utf-8")).hexdigest()
+            path = folder / (name + ".json")
+            save(path, record)
+            if json.loads(path.read_text(encoding="utf-8")) == record:
+                return name
+        except (OSError, ValueError):
+            self._note("metadata_archive_unavailable", issue=record["issue"])
+        return None
+
+    def _archive_delivery_copies(self, item, plan, retire, pre_clear, extra_meta, *, next_key=None):
+        """Free space for a validated delivery handoff while retaining tested and published."""
+        from metadata_budget import LIMIT, encoded_size
+        from native_contract import parse_published
+
+        meta = issue_meta(item)
+        iid, ticket, owner = item["id"], plan["ticket"], item.get("assignee_id")
+        published = parse_published(meta.get("mtw_published"), allow_skip_review=True)
+        claim = parse_json_str(meta.get("mtw_native_claim"))
+        expected_next = f"{ticket}|mtw:verify:ci|{_evidence_digest(published['raw'])}" if published else None
+        written_next = next_key if next_key is not None else plan["next_key"]
+        if (self.dry_run or not self.runtime_home or not published or not isinstance(claim, dict)
+                or published["deliver_ticket"] != ticket or meta.get("mtw_ticket") != ticket
+                or meta.get("mtw_pr") != str(published["pr"])
+                or published["tested"]["candidate"]["raw"] != meta.get("mtw_candidate")
+                or published["tested_raw"] != meta.get("mtw_tested")
+                or not owner or claim.get("agent") != owner or claim.get("ticket") != ticket
+                or claim.get("role") != "verify" or claim.get("stage") != "mtw:verify:deliver"
+                or claim.get("state") != "assigned" or not claim.get("run_id")
+                or claim.get("input") != published["tested_raw"]
+                or written_next != expected_next
+                or plan["next_key"] != _handoff_index(meta, ticket, owner, expected_next)
+                or item.get("status") != "in_review" or item.get("blocked_count")
+                or item.get("project_id") != self.project or meta.get("mtw_native_scope") != self.scope
+                or issue_labels(item) & (self.excluded_labels | {NEED_HUMAN_LABEL})
+                or any(k in meta for k in (NOTICE_KEY, "mtw_rsi_pending", "mtw_human_action"))):
+            return ()
+        review_chain = published["tested"]["review_chain"]
+        verify_ticket = published["tested"]["verify_ticket"]
+        copies = dict(mtw_review_input=review_chain, mtw_reviewed=review_chain,
+                      mtw_delivery=f"{ticket}:{verify_ticket}:{published['commit']}")
+        if any(k in meta and meta[k] != v for k, v in copies.items()):
+            return ()
+        copies = {k: v for k, v in copies.items() if k in retire and k not in extra_meta}
+        if not copies:
+            return ()
+
+        def peak(removed):
+            projected = {k: v for k, v in meta.items() if k not in pre_clear and k not in removed}
+            marker = dict(plan, retire={k: v for k, v in retire.items() if k not in removed})
+            projected["mtw_native_handoff"] = compact_json(marker)
+            prepared = encoded_size(projected)
+            projected.update(extra_meta)
+            with_extra = encoded_size(projected)
+            projected["mtw_next"] = written_next
+            with_next = encoded_size(projected)
+            projected["mtw_consumed"] = ticket
+            return max(prepared, with_extra, with_next, encoded_size(projected))
+
+        try:
+            if peak(()) <= LIMIT or peak(copies) > LIMIT:
+                return ()
+        except (ValueError, TypeError, UnicodeError):
+            return ()
+        if self._issue_runs(iid, active=True) or self._check_control_safe_for_write():
+            return None
+        record = dict(scope=self.scope, issue=iid, ticket=ticket, values=copies)
+        name = self._save_metadata_archive(record)
+        if not name:
+            return ()
+        # Recheck the exact snapshot before each deletion, including after a partial reclaim.
+        for k in copies:
+            if (not self._handoff_current(item, "in_review", owner)
+                    or self._issue_runs(iid, active=True) or self._check_control_safe_for_write()):
+                return None
+            fresh = self._delete_meta(iid, k)
+            expected = dict(issue_meta(item))
+            del expected[k]
+            item = dict(item, metadata=expected)
+            if issue_meta(fresh) != expected:
+                self._block(iid, "handoff_state_changed")
+                return None
+        self._note("archived_delivery_copies", issue=iid, archive=name)
+        return tuple(copies)
 
     def _merge_poll_proof(self, item, ticket, seen):
         """Bind an interrupted close to the original unassigned poll, even after its stage label is gone."""
@@ -3973,6 +4053,9 @@ class NativeDispatcher:
             return self._blocked_handoff(item, "completion_unknown")
         post_deliver = ("mtw:verify:ci" in add_labels and
                         ("mtw:verify:deliver" in cur_labels or meta.get("mtw_result") == f"{ticket}:published"))
+        published = meta.get("mtw_published")
+        if post_deliver and published and next_key == f"{ticket}|mtw:verify:ci|{published}":
+            next_key = f"{ticket}|mtw:verify:ci|{_evidence_digest(published)}"
         pre_clear = self._reclaimable_meta_keys(
             meta, cur_labels, next_status=next_status, add_labels=add_labels,
             extra_meta=extra_meta, clear_meta=clear_meta, emergency=False,
@@ -4006,9 +4089,6 @@ class NativeDispatcher:
             )
             if self.writes + required > self.write_limit:
                 raise WriteBudgetExhausted("Insufficient write budget for a complete handoff")
-        for k in pre_clear:
-            self._delete_meta(iid, k)
-            meta.pop(k, None)
         handoff_doc = dict(
             ticket=ticket,
             owner=item.get("assignee_id"),
@@ -4034,6 +4114,16 @@ class NativeDispatcher:
             # The count and Run ID below are separate metadata writes.
             handoff_doc.update(retry_run=retry_run, retry_count=retry_count)
         retire = {k: _evidence_digest(meta[k]) for k in _retire_fields(handoff_doc) if k in clear_keys and k in meta}
+        if post_deliver and retire:
+            archived = self._archive_delivery_copies(item, handoff_doc, retire, pre_clear_set, extra_meta or {}, next_key=next_key)
+            if archived is None:
+                return
+            for k in archived:
+                meta.pop(k)
+                retire.pop(k)
+        for k in pre_clear:
+            self._delete_meta(iid, k)
+            meta.pop(k, None)
         if retire:
             handoff_doc["retire"] = retire
             if technical_handoff.WAIT in (extra_meta or {}):
@@ -4064,10 +4154,11 @@ class NativeDispatcher:
             self._add_label(iid, name)
         for name in actual_remove:
             self._remove_label(iid, name)
+        protected = {"extra_meta": retire} if post_deliver else {}
         if next_key is not None:
-            self._set_issue_meta_resilient(item_view, "mtw_next", next_key, prepared=prepared)
+            self._set_issue_meta_resilient(item_view, "mtw_next", next_key, prepared=prepared, **protected)
         if not already_consumed:
-            self._set_issue_meta_resilient(item_view, "mtw_consumed", ticket, prepared=prepared)
+            self._set_issue_meta_resilient(item_view, "mtw_consumed", ticket, prepared=prepared, **protected)
         if next_status == "done":
             handoff_doc["phase"] = "completion_submitted"
             if "poll" in handoff_doc:
@@ -4294,7 +4385,7 @@ class NativeDispatcher:
         if not stage:
             return evidence == (meta.get("mtw_published") or meta.get("mtw_candidate") or "")
         field = POLICY["stage_inputs"].get(stage)
-        if stage == INTAKE_STAGE and evidence.startswith("sha256:"):
+        if stage in (INTAKE_STAGE, "mtw:verify:ci") and evidence.startswith("sha256:"):
             raw = meta.get(field)
             return isinstance(raw, str) and bool(raw) and _evidence_digest(raw) == evidence
         return bool(field and evidence and meta.get(field) == evidence)

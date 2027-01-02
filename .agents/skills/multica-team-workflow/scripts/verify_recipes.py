@@ -50,6 +50,22 @@ MEDIA = (
     '不得将账号凭据交给候选服务，不得用其他草稿或仅单测替代。'
 )
 
+
+PUBLIC_IMAGE_FILES = frozenset({
+    "frontend/src/free-roam/ui/image-cache.ts",
+    "frontend/src/free-roam/ui/image-delivery.tsx",
+})
+PUBLIC_IMAGE_FIXTURE = (
+    "公开剧本匿名图片 CORS 一阶段复验。标准检查照常执行，先读 Dev 提审评论的夹具、公开映射来源和复建步骤。"
+    "在原登记候选工作树使用零 dotenv 的 Mode A，在首次浏览器复现前核对 Doctor 与发行夹具。"
+    "仅在本轮临时 SQLite 登记 public Pack 和 published PackVersion，核对剧本 ID、内容版本及 contentHash，"
+    "参照 backend/tests/test_launch_promo.py 的 game 夹具，用 content_repository.remember_version 装入同版内容及公开素材映射。"
+    "只有 pack.json 或 Doctor 就绪仍可能缺发行记录。用授权范围内的同版公开映射，缺失时记录具体缺项。"
+    "用全新匿名浏览器按原条件验证进场、动作目录（若为本单验收项）、原失败图片解码及其请求和控制台。"
+    "保留实际媒体请求和响应，记录独立的传输失败类别，结束后清理本轮隔离资源。"
+)
+
+
 PINNED = (
     '仅 DOKI-330（私有草稿 proj_dbf8560c00d89294 固定版本 pv_566deca815bd47a7a736d2e45660d28a，已审树 dd33ad550c698fc467d50189423e61e08ea007a8）一、二阶段复验：二阶段逐个执行 stage2-target 指定的专项回放，核对 verifiedMergedCommit 与 merged、verifiedTarget 与 target、verifiedTree 与 tree。'
     '完成标准预检与门禁后，用当前 Run UUID 与 testbot_deploy.py --qa-repo 返回的完整本地部署 SHA，通过 __SCRIPTS__/doki_qa.mjs 导入 verifyDoki330PinnedDraft，执行 const proof=await verifyDoki330PinnedDraft(仓库路径, runId, sha)。'
@@ -202,6 +218,12 @@ def select(repository, branch, issue, stage, candidate, *, paths=(), repo=None):
                             and len(re.findall(r"私有草稿「(QA · [^」\r\n]{1,80})」（槽位 ([123])，稿件指纹前十位 `([a-f0-9]{10})`）",
                                                issue.get("description") or "")) == 1):
                         chosen = row
+    if chosen is None and number == 1 and PUBLIC_IMAGE_FILES.intersection(paths):
+        description = ((issue.get("title") or "") + "\n" + (issue.get("description") or "")).lower()
+        if ("匿名" in description and "cors" in description
+                and any(term in description for term in ("public-catalog", "公开剧本"))
+                and any(term in description for term in ("图片", "立绘"))):
+            chosen = dict(name="doki-public-image-fixture", instructions=PUBLIC_IMAGE_FIXTURE)
     if not chosen:
         return []
     content = chosen["instructions"].replace("__SCRIPTS__", Path(__file__).resolve().parent.as_posix())

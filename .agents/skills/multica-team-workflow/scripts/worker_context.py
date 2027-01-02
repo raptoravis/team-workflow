@@ -162,27 +162,34 @@ def _thread_replies(cli, iid, entry, limit):
     root = entry["id"]
     answer = entry.get("answer_id")
 
-    def read(count):
-        thread = _comments(cli, iid, "--thread", root, "--tail", str(count), "--summary")
-        if not any(r["id"] == root and not r.get("parent_id") for r in thread):
+    def read(count, *, summary=True):
+        flags = ("--summary",) if summary else ()
+        thread = _comments(cli, iid, "--thread", root, "--tail", str(count), *flags)
+        root_row = next((r for r in thread if r["id"] == root and not r.get("parent_id")), None)
+        if root_row is None:
             raise ValueError("Thread root missing")
         replies = {r["id"]: r for r in thread if r.get("parent_id") and r["id"] != root}
-        return sorted(replies.values(), key=lambda r: _comment_time(r.get("created_at")))
+        return root_row, sorted(replies.values(), key=lambda r: _comment_time(r.get("created_at")))
 
     errors = (RuntimeError, OSError, subprocess.SubprocessError, ValueError)
+    # The bounded reply read already returns the root. Keep substantive human
+    # evidence in that read when the root summary was truncated.
+    expand_root = entry.get("human") and entry.get("truncated")
     # When a known answer may already have scrolled away, fetch the bounded
     # window directly. Only the selected replies ever reach the model.
     expanded = bool(answer and entry.get("reply_count", 0) > 2)
     try:
-        recent = read(16 if expanded else 2)
+        root_row, recent = read(16 if expanded else 2, summary=not expand_root)
     except errors:
         if not expanded:
-            return {"replies_unavailable": True}
-        recent = []
+            return dict(entry, replies_unavailable=True)
+        root_row, recent = None, []
     accepted = next((r for r in recent if r["id"] == answer), None)
     if answer and not accepted and (not expanded or not recent):
         try:
-            fallback = read(2 if expanded else 16)
+            fb_root, fallback = read(2 if expanded else 16, summary=not expand_root)
+            if root_row is None:
+                root_row = fb_root
             accepted = next((r for r in fallback if r["id"] == answer), None)
             if not recent:
                 recent = fallback
@@ -196,7 +203,10 @@ def _thread_replies(cli, iid, entry, limit):
         human = next((r for r in reversed(recent) if r.get("author_type") in ("member", "user")), None)
         if human:
             chosen = [human]
-    result = dict(replies=[_excerpt(r, 600) for r in chosen])
+    result = dict(entry, replies=[_excerpt(r, 600) for r in chosen])
+    if expand_root and root_row is not None:
+        result.pop("truncated", None)
+        result.update(_excerpt(root_row, 1200))
     if not chosen or (answer and not accepted):
         result["replies_unavailable"] = True
     if entry.get("reply_count", 0) > len(chosen):
@@ -314,9 +324,7 @@ def recent_threads(cli, iid, *, for_repair=False, pinned_comments=None, decision
         replies = reads(**jobs)
     else:
         replies = api.parallel_reads(jobs) if len(jobs) > 1 and api.is_real_cli(cli) else {k: f() for k, f in jobs.items()}
-    for thread in selected:
-        thread.update(replies[thread["id"]])
-    return dict(result, threads=threads, older_threads=older)
+    return dict(result, threads=[replies.get(t["id"], t) for t in threads], older_threads=older)
 
 
 def compact_metadata(meta, claim):
@@ -397,6 +405,14 @@ def context(cli, args):
                          "ci_mode", "ci_origin_key", "workspace_mode", "delivery_mode",
                          "isolated_case", "supplemental_case", "qa_paths", "qa_restart", "qa_restart_reason", "drain", "control_issue",
                          "exploration_archive") if k in claim})
+    if args.role == "testcase":
+        from verify_skill import is_verify_skill_maintain_issue
+
+        if is_verify_skill_maintain_issue(item):
+            result["verify_skill_recipe_checks"] = [
+                "送审前，将新增或改动的 HTTP 配方对照当前工作树的路由声明、挂载前缀及调用方或现有测试，核实 HTTP 方法、完整路径和调用顺序。",
+                "新增或改动测试筛选命令时，对照实际配置并用框架的列表或收集模式（如 Playwright --list）确认只列出预期用例，将结果记入送审说明。",
+            ]
     if claim.get("exploration_archive"):
         result["exploration_guidance"] = "本票的 exploration_archive 命中范围已归档，跳过相关自动探索、优化和补测试，不恢复已归档链路；过时草案记 skipped。"
     result.update(recovery_hint(claim, meta))

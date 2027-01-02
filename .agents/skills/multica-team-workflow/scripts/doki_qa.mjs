@@ -2396,6 +2396,24 @@ export async function testReadService(kind, owner, api, catalog) {
     [entry, listing].every(v => v?.packId === id && v.sourcePackId === draft.packId && v.versionId === versionId)
 }
 
+export function qaBrowserContextOptions(storageState, targetOrigin, locale, readProbe) {
+  if (readProbe !== 'home_discovery') return { storageState, locale, serviceWorkers: 'block' }
+  if (!isLoopbackHttp(targetOrigin)) throw Error('Home discovery requires a local QA origin')
+
+  // The backend gives NEXT_LOCALE precedence over request language headers.
+  const cookies = storageState.cookies.filter(cookie => cookie.name !== 'NEXT_LOCALE')
+  cookies.push({
+    name: 'NEXT_LOCALE', value: 'zh-TW', domain: new URL(targetOrigin).hostname, path: '/',
+    secure: false, httpOnly: false, sameSite: 'Lax', expires: -1,
+  })
+  return {
+    storageState: { ...storageState, cookies },
+    locale: 'zh-TW',
+    extraHTTPHeaders: { 'Accept-Language': 'zh-TW', 'X-Doki-Content-Language': 'zh-TW' },
+    serviceWorkers: 'block',
+  }
+}
+
 export async function openQA(repo, runId, sha, { creator = false, locale, entryPath = '/', resumeSlot, reconnect, publishedStory, freeStoryIssue, sandboxReload, fixture, candidate, originalSaveIssue, readProbe } = {}) {
   requireRun(runId)
   if (!['/', '/create/h5'].includes(entryPath) || (entryPath !== '/' && (creator ||
@@ -2554,7 +2572,9 @@ export async function openQA(repo, runId, sha, { creator = false, locale, entryP
       if (!sandbox) return releaseAll()
       void sandbox.close().catch(() => {}).finally(releaseAll)
     })
-    const context = await browser.newContext({ storageState: state, locale: locale ?? profile?.locale ?? 'en', serviceWorkers: 'block' })
+    const context = await browser.newContext(qaBrowserContextOptions(
+      state, targetOrigin, locale ?? profile?.locale ?? 'en', readProbe,
+    ))
     const verifyAccount = async reviewPack => {
       verifyDeployment(await json(context.request, server.deployPath, {}, targetOrigin), sha, server.settings?.branch)
       return checkAccount(context.request, session, email, reviewPack, targetOrigin)
