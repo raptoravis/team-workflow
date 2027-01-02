@@ -157,6 +157,9 @@ def template(name: str) -> str:
             '受管交接 finalize 返回 status="done" 后，固定程序已负责工单回执。禁止另发工单评论，结束 Run 时简短报告结果。\n'
             "explore/testcase 草案须原样保留 MTW_QA_SESSION / MTW_QA_PATH / MTW_VERIFY_SKILL_MAINTAIN 正文，且 explore/testcase/catalog 仅与未结（open）同目标工单查重。"
             "查近似单、历史、评论及回复。现象或目标明确即提炼可观察验收条件，源码定位交 Devbot。不得推测授权。"
+            "移动端需求涉及完整 APP 真机时，按需求方已确认的阶段记录合入前门禁和部署后真机签收。"
+            "记录每项的依赖、负责人及追踪位置。未获确认时记录待决项，向需求方确认阶段，不自行后置。"
+            "已有外部工单不改正文，沿用受理流程回报已确认条件及待决项。改写草案保留原确认来源与验收要求。\n"
             "仍缺建单意愿、核心目标或业务决策时，汇总已知事实、建议方案，仅问缺口。\n"
         )
     if name in ("multica-dispatchbot-coordinator", "multica-explorebot-coordinator"):
@@ -172,6 +175,8 @@ def template(name: str) -> str:
     if name == "multica-devbot-fixer":
         content += AUTHORIZATION_LIFECYCLE_HINT + "提审前覆盖该用例，记录命令与结果。\n"
         content += ("\n功能单建树前按 acceptance_preparation 填树外 JSON，preflight 加 --acceptance-file，缺资源恢复后更新，缺失不得提审。"
+                    "移动端验收按已确认的阶段登记。合入前所需环境填 resources，验收步骤填 criteria；"
+                    "已明确同意后置的项目才填 post_merge，保留待验条件、负责人和可追踪位置。"
                     + RESOLUTION_HINT + "\n")
         content += (
             "优化单既有失败按 differential_format 加 --baseline-report 和 --expected-tree TREE，列完整明细及树外证据。"
@@ -231,6 +236,9 @@ def template(name: str) -> str:
                     "禁止弱化门禁或放过可复现/含后端异常的失败；若候选复跑与 BASE 均稳过且后端无异常，留证报 --outcome retry 冷却复验，勿首轮直报 human。\n")
         content += ("\n项目专项仅按 ready preflight/stage2-target 的 task_recipes 执行，"
                     "禁按标题/正文/旧评自选，不授额外权限；仍须标准检查、身份核验与独立验收，票据/候选/目标变须重取禁复用。\n")
+        content += ("涉及移动端真机时，沿用当前工单已确认的 post_merge，逐项回报待验状态、负责人和追踪位置。"
+                    "回填部署 SHA/run、完整包及设备版本时须有对应实测证据。模拟通过不能替代真机签收，"
+                    "合入前必测仍须通过。阶段未确认时沿用原验收并指出待确认项。\n")
         content += "下列排查仅适用于 stage-1 和 stage-2 未上报结果的验收。" + RECOVERY_POLICY
     if name == "multica-qabot-runner":
         content = (
