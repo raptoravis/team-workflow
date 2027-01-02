@@ -374,11 +374,14 @@ def main(argv=None):
         else:
             result = session.status()
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    return result
 
 
 if __name__ == "__main__":
     try:
-        main()
+        outcome = main()
+        if outcome.get("action") == "finish" and outcome.get("apply") and not outcome["passed"]:
+            sys.exit(2)
     except ValueError as error:
         sys.exit(str(error))
     except (RuntimeError, OSError):

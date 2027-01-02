@@ -47,7 +47,7 @@ python .agents/skills/multica-team-workflow/scripts/member_acceptance.py status 
 python .agents/skills/multica-team-workflow/scripts/member_acceptance.py finish --state-dir <套件状态目录> --evidence-dir <本次证据目录>
 ```
 
-`status` 只读取服务，按序号保存增量工具证据；`finish` 默认预览，加 `--apply` 才暂停本次规则并生成 `acceptance.json`。断点后沿用同一证据目录，使用 `status`/`finish`；响应丢失只回读，不重放创建或触发。已有会话禁止再次 `start`。结果未知时保留记录并查证，不能换目录盲目重试。活动 Run 未结束时不收尾，不取消其他任务；失败的已结束验收也会暂停本次规则，保留失败证据。
+`status` 只读取服务，按序号保存增量工具证据；`finish` 默认预览，加 `--apply` 才暂停本次规则并生成 `acceptance.json`，验收未通过则退出码为 2。断点后沿用同一证据目录，使用 `status`/`finish`；响应丢失只回读，不重放创建或触发。已有会话禁止再次 `start`。结果未知时保留记录并查证，不能换目录盲目重试。活动 Run 未结束时不收尾，不取消其他任务；失败的已结束验收也会暂停本次规则，保留失败证据。
 
 通过条件包括真实节点、Runtime 与任务身份一致，bootstrap 成功，固定探针来自完整不可变 release，被测模块摘要一致，工具命令及成功退出证据完整，没有额外执行或截断。模型总结、附件一致、空检查集或单独的 completed 状态均不能代替这些证据。固定探针以合成数据检查容量中间峰值、真实交接和已消费恢复 dry-run、排障指引选择及补测指引路径，不调用平台 I/O，也不代表业务工单重新验收或真实平台交接。报告中的物理主机指纹用于区分节点数与主机数。
 
