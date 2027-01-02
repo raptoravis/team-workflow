@@ -210,6 +210,17 @@ class MemberAcceptance(unittest.TestCase):
             self.session.finish(True)
         self.assertEqual(self.api.rules[node["rule"]]["status"], "active")
 
+    def test_controller_rejects_wrong_node_or_runtime_despite_valid_probe_output(self):
+        node = self.launched()
+        self.api.complete(node)
+        task = self.api.tasks[self.api.runs[node["rule"]][0]["task_id"]]
+        for key in ("agent_id", "runtime_id"):
+            original = task[key]
+            task[key] = "other"
+            self.assertFalse(self.session.status()["passed"])
+            task[key] = original
+        self.assertTrue(self.session.status()["passed"])
+
     def test_other_owner_rule_is_never_paused(self):
         node = self.launched()
         self.api.complete(node)
