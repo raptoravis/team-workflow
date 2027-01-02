@@ -32,6 +32,25 @@ python .agents/skills/multica-team-workflow --project-dir <项目目录> --repo-
 
 同步成员节点时，安装器先核对新包和节点指令，再按同一套件的发布回执检查历史绑定。仅当节点空闲、近期任务均已结束、旧包归属和文件摘要一致时，才解除已替换的运行包绑定。忙碌时保留旧包，等下一次空闲同步再检查。其他技能、工作区中的运行包原件和本机工作树都会保留。缺少历史回执的旧绑定需要单独核实。
 
+### 成员节点的实际执行验收
+
+同步回读只证明服务器上的包与绑定一致。需要确认远端实际加载新包时，使用 `member_acceptance.py`，由原安装管理员选择独立的证据目录，先预览：
+
+```text
+python .agents/skills/multica-team-workflow/scripts/member_acceptance.py start --state-dir <套件状态目录> --evidence-dir <本次证据目录>
+```
+
+默认选择当前签名登记的全部成员节点；重复加 `--agent UUID` 可限定节点。脚本从发布回执读取实际 release、解释器和技能包，核对在线、空闲、节点设置、附件与完整包摘要。目前支持受管 POSIX 成员节点，不硬编码机器、角色数量、发布版本或文件数。明确授权本次远端执行后，在同一命令后加 `--apply`，验密后为每节点创建并触发一次无定时器的 `run_only` 验收，不改变业务票据、节点指令或排班。
+
+```text
+python .agents/skills/multica-team-workflow/scripts/member_acceptance.py status --state-dir <套件状态目录> --evidence-dir <本次证据目录>
+python .agents/skills/multica-team-workflow/scripts/member_acceptance.py finish --state-dir <套件状态目录> --evidence-dir <本次证据目录>
+```
+
+`status` 只读取服务，按序号保存增量工具证据；`finish` 默认预览，加 `--apply` 才暂停本次规则并生成 `acceptance.json`。断点后沿用同一证据目录，使用 `status`/`finish`；响应丢失只回读，不重放创建或触发。已有会话禁止再次 `start`。结果未知时保留记录并查证，不能换目录盲目重试。活动 Run 未结束时不收尾，不取消其他任务；失败的已结束验收也会暂停本次规则，保留失败证据。
+
+通过条件包括真实节点、Runtime 与任务身份一致，bootstrap 成功，固定探针来自完整不可变 release，被测模块摘要一致，工具命令及成功退出证据完整，没有额外执行或截断。模型总结、附件一致、空检查集或单独的 completed 状态均不能代替这些证据。固定探针以合成数据检查容量中间峰值、真实交接和已消费恢复 dry-run、排障指引选择及补测指引路径，不调用平台 I/O，也不代表业务工单重新验收或真实平台交接。报告中的物理主机指纹用于区分节点数与主机数。
+
 ## 选择 QA 与交付权限
 
 网页项目默认使用 `--qa-surface web`；纯 CLI 或技能仓库可设 `--qa-surface cli`，并维护目标仓库的 `.mtw/verify/SKILL.md`，用树外沙盒执行运行态验收。`--test-publish`、`--scan-publish`、`--verify-commit`、`--verify-push`、`--verify-merge` 等选项决定各角色能否提交、推送或合并；首次安装不要把预览中的默认拒绝误解为功能故障。CI 检查由 `--ci-mode` 与必要时的 `--ci-check` 指定，真实检查名以目标仓库为准。
