@@ -277,6 +277,7 @@ class Session:
         require(self.record is not None, "No acceptance session; preview start first")
         for node in self.record["nodes"]:
             node["passed"] = False
+            node["terminal"] = False
             for key in ("error", "receipt", "command_exit_codes", "transcript_sha256"):
                 node.pop(key, None)
             try:

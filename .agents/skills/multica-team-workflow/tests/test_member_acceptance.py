@@ -201,6 +201,15 @@ class MemberAcceptance(unittest.TestCase):
         self.assertFalse(self.session.finish(True)["passed"])
         self.assertEqual(self.api.rules[node["rule"]]["status"], "paused")
 
+    def test_new_duplicate_execution_cannot_reuse_previous_terminal_state(self):
+        node = self.launched()
+        self.api.complete(node)
+        self.assertTrue(self.session.status()["passed"])
+        self.api.runs[node["rule"]].append(dict(id="extra", task_id="extra", status="running"))
+        with self.assertRaisesRegex(ValueError, "Active acceptance"):
+            self.session.finish(True)
+        self.assertEqual(self.api.rules[node["rule"]]["status"], "active")
+
     def test_other_owner_rule_is_never_paused(self):
         node = self.launched()
         self.api.complete(node)
