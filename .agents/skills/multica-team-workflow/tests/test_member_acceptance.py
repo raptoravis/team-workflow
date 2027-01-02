@@ -233,6 +233,17 @@ class MemberAcceptance(unittest.TestCase):
             self.session.finish(True)
         self.assertEqual(self.api.rules[node["rule"]]["status"], "active")
 
+    def test_controller_rejects_wrong_node_or_runtime_despite_valid_probe_output(self):
+        node = self.launched()
+        self.api.complete(node)
+        task = self.api.tasks[self.api.runs[node["rule"]][0]["task_id"]]
+        for key in ("agent_id", "runtime_id"):
+            original = task[key]
+            task[key] = "other"
+            self.assertFalse(self.session.status()["passed"])
+            task[key] = original
+        self.assertTrue(self.session.status()["passed"])
+
     def test_other_owner_rule_is_never_paused(self):
         node = self.launched()
         self.api.complete(node)
@@ -249,6 +260,16 @@ class MemberAcceptance(unittest.TestCase):
             messages[-2]["input"]["command"] = changed
             with self.assertRaisesRegex(ValueError, "command"):
                 acceptance.verify_messages(node, messages, "task")
+
+    def test_transparent_probe_source_and_quoted_delimiter_cannot_change(self):
+        node = self.launched()
+        expected = node["commands"]["probe"]
+        self.assertIn("import sys", expected)
+        self.assertNotIn("b64decode", expected)
+        for changed in (expected.replace("assert ", "# assert "),
+                        expected.replace("<<'MTW_MEMBER_ACCEPTANCE_PROBE'", "<<MTW_MEMBER_ACCEPTANCE_PROBE"),
+                        expected + "\necho forged"):
+            self.assertFalse(acceptance.same_command(changed, expected))
 
     def test_incomplete_wrong_identity_and_model_only_evidence_are_refused(self):
         node = self.launched()
@@ -280,13 +301,18 @@ class MemberAcceptance(unittest.TestCase):
         (root / ".mtw-release").write_text(version, encoding="ascii")
         node = dict(self.nodes[0], python=sys.executable, home=self.root.as_posix(), version=version)
         probe = Path(acceptance.__file__).with_name("member_acceptance_probe.py").read_text(encoding="utf-8")
-        command = acceptance.argv(acceptance.commands(node, probe, "nonce")["probe"])
-        proc = subprocess.run(command[:command.index("&&")],
-            capture_output=True, text=True, encoding="utf-8", timeout=30, env=dict(os.environ, MULTICA_AGENT_ID="a"))
+        header = acceptance.commands(node, probe, "nonce")["probe"].split("\n", 1)[0]
+        command = shlex.split(header)
+        proc = subprocess.run(command[:command.index("<<MTW_MEMBER_ACCEPTANCE_PROBE")], input=probe,
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+            env=dict(os.environ, MULTICA_AGENT_ID="SyntheticProtectedAgent", MULTICA_TASK_ID="SyntheticProtectedTask"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         result = json.loads(proc.stdout.removeprefix(acceptance.MARKER))
         self.assertEqual(result["release"], version)
         self.assertEqual(result["source_files"], len(files))
+        self.assertEqual(result["identity_source"], "controller_run_binding")
+        self.assertNotIn("SyntheticProtected", proc.stdout)
+        self.assertNotIn("task", result)
         self.assertEqual(set(result["checks"]), acceptance.CHECKS)
         self.assertTrue(all(result["checks"].values()))
         self.assertGreater(result["peak_then_cleanup"]["peak_bytes"], 8192)
