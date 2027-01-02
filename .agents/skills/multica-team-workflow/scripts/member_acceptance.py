@@ -1,6 +1,5 @@
 """Preview, launch, inspect and close synthetic acceptance runs on enrolled POSIX members."""
 import argparse
-import base64
 from contextlib import nullcontext
 import hashlib
 import json
@@ -103,36 +102,61 @@ def commands(node, probe, challenge):
     skill_path = '"$CODEX_HOME/skills/' + node["skill"]
     read = "cat " + skill_path + '/SKILL.md"'
     prepare = node["python"] + " -I -B " + skill_path + '/prepare.py" ' + shlex.quote(node["home"]) + " " + node["version"]
-    code = "import base64;exec(compile(base64.b64decode('" + base64.b64encode(probe.encode()).decode() + "'),'<mtw-member-acceptance>','exec'))"
-    args = [node["python"], "-I", "-B", "-X", "utf8", "-c", code,
+    args = [node["python"], "-I", "-B", "-X", "utf8", "-",
             node["home"] + "/releases/" + node["version"], node["agent"], challenge, node["version"]]
     return dict(read=read,
         prepare=prepare + " && printf '\\nMTW_ACCEPTANCE_EXIT prepare 0\\n'",
-        probe=shlex.join(args) + " && printf '\\nMTW_ACCEPTANCE_EXIT probe 0\\n'")
+        probe=shlex.join(args) + " <<'MTW_MEMBER_ACCEPTANCE_PROBE' && printf '\\nMTW_ACCEPTANCE_EXIT probe 0\\n'\n"
+              + probe.rstrip() + "\nMTW_MEMBER_ACCEPTANCE_PROBE")
 
 
 def prompt(cmd, version):
     return ("本次仅为管理员已授权的单次运行包验收（run_only，无业务工单）。只执行下列固定命令，每条最多一次，"
             "先 prepare，再 probe；prepare 未返回 MTW_WORKER_READY " + version + " 时立即停止。"
-            "可先用 read 命令读取受管技能。不自行修改命令、测试或断言，不重试失败；仅受管 prepare 可写入运行包缓存。"
+            "可先用 read 命令读取受管技能。控制端已核验管理员身份、授权密码、签名登记和当前规则归属；"
+            "节点不重复查询 autopilot、Run、工单或其他元数据，透明探针全文已在下方，无需另取任务描述。"
+            "不自行修改命令、测试或断言，不重试失败；仅受管 prepare 可写入运行包缓存。"
             "不读 .env、登录文件、TaskEnv 或环境变量全集，不修改业务代码、票据、账号、权限、排班，不启动业务检查。"
             "probe 以真实安装模块和合成数据执行，Mock 只阻止平台 I/O。最终只返回实际 bootstrap 行、退出码及 probe JSON。\n"
             + "\n".join(key + ":\n```sh\n" + cmd[key] + "\n```" for key in ("read", "prepare", "probe")))
 
 
-def argv(command):
+def shell_body(command):
     """Decode a bounded POSIX shell wrapper, never execute or loosely unescape it."""
+    require(isinstance(command, str), "Invalid command evidence")
     for _ in range(4):
+        head = command.lstrip().split(maxsplit=1)
+        if not head or head[0] not in ("sh", "bash", "zsh", "/bin/sh", "/bin/bash", "/bin/zsh"):
+            return command.strip()
         args = shlex.split(command)
-        if len(args) == 3 and args[0] in ("sh", "bash", "zsh", "/bin/sh", "/bin/bash", "/bin/zsh") and args[1] in ("-c", "-lc"):
+        if len(args) == 3 and args[1] in ("-c", "-lc"):
             command = args[2]
         else:
-            return args
+            return command.strip()
     raise ValueError("Excessive shell wrappers")
 
 
+def argv(command):
+    return shlex.split(shell_body(command))
+
+
+def same_command(actual, expected):
+    if "\n" not in expected:
+        return argv(actual) == argv(expected)
+    # Preserve the complete probe source and quoted heredoc delimiter, while
+    # accepting equivalent quoting of the interpreter/path in the header.
+    body = shell_body(actual).replace("\r\n", "\n")
+    if "\n" not in body:
+        return False
+    header, source = body.split("\n", 1)
+    expected_header, expected_source = expected.split("\n", 1)
+    return bool(re.search(r"<<(['\"])MTW_MEMBER_ACCEPTANCE_PROBE\1", header)
+                and argv(header) == argv(expected_header) and source == expected_source)
+
+
 def verify_messages(node, messages, task):
-    require(messages and all(m.get("task_id") == task and not m.get("truncated") and not m.get("output_truncated") for m in messages),
+    require(messages, "Acceptance evidence incomplete")
+    require(all(m.get("task_id") == task and not m.get("truncated") and not m.get("output_truncated") for m in messages),
             "Wrong task or truncated execution evidence")
     require(all(type(m.get("seq")) is int and m["seq"] > 0 for m in messages)
             and [m["seq"] for m in messages] == sorted({m["seq"] for m in messages}), "Duplicate or unordered evidence")
@@ -146,14 +170,14 @@ def verify_messages(node, messages, task):
             "Structured content may hide tool execution")
     calls = {}
     counts = {key: 0 for key in node["commands"]}
-    expected = {key: argv(value) for key, value in node["commands"].items()}
+    expected = node["commands"]
     for message in messages:
         if message["type"] != "tool_use":
             continue
         require(message.get("tool") == "exec_command", "Unexpected acceptance tool")
         data = message.get("input") or {}
-        actual = argv(data.get("command", data.get("cmd", "")))
-        matches = [key for key, args in expected.items() if actual == args]
+        actual = data.get("command", data.get("cmd", ""))
+        matches = [key for key, command in expected.items() if same_command(actual, command)]
         require(len(matches) == 1, "Executed command changed or extra command observed")
         key = matches[0]
         counts[key] += 1
