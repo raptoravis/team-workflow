@@ -80,6 +80,7 @@ RUN_FIELDS = frozenset({
 META_FIELDS = frozenset({
     *CONTROL_HOLDS, MERGE_SLOT_KEY, WORK_WINDOW_KEY, "mtw_native_scope", "mtw_native_owner",
     "mtw_native_activation", "mtw_native_work_schedule", "mtw_native_work_mode",
+    "mtw_native_explore_paused", "mtw_native_qa_resumed_at",
     "mtw_native_pause_protection", "mtw_native_backlog_pause", "mtw_native_quota_pause",
     "mtw_claim", "mtw_ticket", "mtw_consumed", "mtw_wake", "mtw_result", "mtw_stage",
     "mtw_verify_result", "mtw_qa_result", "mtw_merge_result", "mtw_pr_request",

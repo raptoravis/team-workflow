@@ -351,6 +351,8 @@ WORKFLOW_LABELS = frozenset({
 BOT_PAUSE_MARKER = "MTW_NATIVE_BOT_PAUSE 1"
 BOT_PAUSE_PREFIX = "mtw_dispatch_pause."
 WORK_WINDOW_KEY = "mtw_native_work_window"
+EXPLORE_PAUSE_KEY = "mtw_native_explore_paused"
+EXPLORE_RESUMED_AT_KEY = "mtw_native_qa_resumed_at"
 HUMAN_RECOVERY_KEY = "mtw_human_recovery"
 WORK_MODE_KEY = "mtw_native_work_mode"
 WORK_MODES = ("explore", "existing-only")
@@ -1419,6 +1421,94 @@ def work_window_summary(raw, now=None):
 def encode_work_window(record):
     parsed = parse_work_window(record)
     return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def parse_explore_pause(raw):
+    """Parse mtw_native_explore_paused record if valid, else return None."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+    elif isinstance(raw, dict):
+        data = dict(raw)
+    else:
+        return None
+    if not isinstance(data, dict):
+        return None
+    ap_id = data.get("id")
+    if not isinstance(ap_id, str) or not ap_id.strip():
+        return None
+    paused_at = data.get("paused_at")
+    if paused_at is not None:
+        if not isinstance(paused_at, str) or not paused_at:
+            return None
+        try:
+            stamp = datetime.fromisoformat(paused_at.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if stamp.tzinfo is None:
+            return None
+    out = dict(id=ap_id)
+    if paused_at is not None:
+        out["paused_at"] = paused_at
+    if isinstance(data.get("reason"), str) and data["reason"]:
+        out["reason"] = data["reason"]
+    return out
+
+
+def encode_explore_pause(ap_id, *, paused_at=None, reason="existing-only"):
+    if not isinstance(ap_id, str) or not ap_id.strip():
+        raise ValueError("Explore pause requires a valid autopilot ID")
+    record = dict(id=ap_id)
+    if paused_at is not None:
+        record["paused_at"] = paused_at if isinstance(paused_at, str) else format_utc(paused_at)
+    if reason:
+        record["reason"] = reason
+    parsed = parse_explore_pause(record)
+    if parsed is None:
+        raise ValueError("Invalid explore pause record")
+    return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def parse_explore_resumed_at(raw):
+    """Parse mtw_native_qa_resumed_at record if valid, else return None."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+    elif isinstance(raw, dict):
+        data = dict(raw)
+    else:
+        return None
+    if not isinstance(data, dict):
+        return None
+    ap_id = data.get("id")
+    at_raw = data.get("at")
+    if not isinstance(ap_id, str) or not ap_id.strip() or not isinstance(at_raw, str) or not at_raw:
+        return None
+    try:
+        stamp = datetime.fromisoformat(at_raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    return dict(id=ap_id, at=at_raw, dt=stamp.astimezone(timezone.utc))
+
+
+def encode_explore_resumed_at(ap_id, at):
+    if not isinstance(ap_id, str) or not ap_id.strip():
+        raise ValueError("Explore resume timestamp requires a valid autopilot ID")
+    at_raw = at if isinstance(at, str) else format_utc(at)
+    parsed = parse_explore_resumed_at(dict(id=ap_id, at=at_raw))
+    if parsed is None:
+        raise ValueError("Invalid explore resume timestamp")
+    return json.dumps({"id": parsed["id"], "at": parsed["at"]}, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
 
 _HHMM_RE = re.compile(r"^(?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{2})$")

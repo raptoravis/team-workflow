@@ -130,13 +130,17 @@ def recovery_api(binding, run, cli, plans, receipt, wanted=()):
     return _make_scoped_cli(binding, run, cli, allowed, _check_meta)
 
 
-def work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, next_window_encoded, wanted):
+def work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, next_window_encoded, wanted,
+                           *, explore_paused_raw=None):
     """Scoped capability allowing Watchdog to resume rules paused by a recurring work window."""
     from native_autopilots import PROJECT_REPORTS
     from native_contract import (
+        EXPLORE_PAUSE_KEY,
         WORK_SCHEDULE_KEY,
         WORK_WINDOW_HOLD_VALUE,
         WORK_WINDOW_KEY,
+        encode_explore_pause,
+        parse_explore_pause,
         parse_work_schedule,
         parse_work_window,
     )
@@ -146,11 +150,21 @@ def work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, n
     next_window = parse_work_window(next_window_encoded)
     targets = set(wanted)
     report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS}
+    qa_id = plans["qa"]["id"] if "qa" in plans else None
+    explore_pause = parse_explore_pause(explore_paused_raw)
+    explore_id = explore_pause["id"] if (explore_pause and explore_pause["id"] == qa_id) else None
+    paused_ids = set(window.get("paused_autopilot_ids") or []) if window else set()
+    eligible_targets = set(paused_ids)
+    if next_window and next_window.get("work_mode") == "existing-only":
+        if qa_id:
+            eligible_targets.discard(qa_id)
+    elif explore_id:
+        eligible_targets.add(explore_id)
     if (not schedule or not schedule["enabled"]
             or not window or window.get("state") != "paused" or window.get("mode") == "pause_now"
             or not next_window or next_window.get("state") != "armed" or next_window.get("mode") != "schedule"
             or not targets or targets & report_ids
-            or not targets <= set(window.get("paused_autopilot_ids") or [])
+            or not targets <= eligible_targets
             or not targets <= set(binding["rules"].values())):
         raise ValueError("Wrong work window resume authorization")
     control = binding["control_issue"]
@@ -162,12 +176,23 @@ def work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, n
         ("issue", "metadata", "set", control, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", next_window_encoded),
         ("issue", "metadata", "set", control, "--key", WORK_WINDOW_KEY, "--type", "string", "--value", window_raw),
     }
+    allowed_explore_values = {explore_paused_raw}
+    if next_window.get("work_mode") == "existing-only" and qa_id and qa_id in paused_ids and not explore_id:
+        keep_explore_encoded = encode_explore_pause(qa_id, paused_at=window.get("paused_at"), reason="existing-only")
+        allowed.add(("issue", "metadata", "set", control, "--key", EXPLORE_PAUSE_KEY, "--type", "string", "--value", keep_explore_encoded))
+        allowed.add(("issue", "metadata", "delete", control, "--key", EXPLORE_PAUSE_KEY))
+        allowed_explore_values.add(keep_explore_encoded)
+    elif next_window.get("work_mode") != "existing-only" and explore_paused_raw is not None:
+        allowed.add(("issue", "metadata", "delete", control, "--key", EXPLORE_PAUSE_KEY))
+        allowed.add(("issue", "metadata", "set", control, "--key", EXPLORE_PAUSE_KEY, "--type", "string", "--value", explore_paused_raw))
+        allowed_explore_values.add(None)
     _allow_target_autopilot_ops(allowed, plans, targets)
 
     def _check_meta(meta, args):
         if (meta.get("mtw_native_scope") != binding["scope"]
                 or meta.get(WORK_SCHEDULE_KEY) != schedule_raw
                 or meta.get(WORK_WINDOW_KEY) not in (window_raw, next_window_encoded)
+                or meta.get(EXPLORE_PAUSE_KEY) not in allowed_explore_values
                 or any(meta.get(k) for k in ("mtw_admin_transfer", "mtw_native_maintenance",
                                              "mtw_native_protection", "mtw_native_merge_slot"))
                 or meta.get("mtw_native_operator_hold") not in (None, WORK_WINDOW_HOLD_VALUE)

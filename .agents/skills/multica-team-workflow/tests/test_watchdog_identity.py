@@ -153,6 +153,90 @@ class WatchdogIdentityTests(unittest.TestCase):
                 scoped(*action)
         self.assertEqual(len(writes), 2)
 
+    def test_work_window_resume_api_handles_explore_pause_across_modes(self):
+        from native_contract import (
+            EXPLORE_PAUSE_KEY,
+            WORK_SCHEDULE_KEY,
+            WORK_WINDOW_HOLD_VALUE,
+            WORK_WINDOW_KEY,
+            default_work_schedule,
+            encode_explore_pause,
+            encode_work_schedule,
+            encode_work_window,
+        )
+
+        sched_raw = encode_work_schedule(default_work_schedule())
+        win_raw = encode_work_window(dict(
+            version=1, state="paused", mode="drain", origin="schedule",
+            paused_at="2026-12-25T09:05:00Z", paused_by="dispatch",
+            timezone="Asia/Shanghai", issue_ids=[], paused_autopilot_ids=["dev", "qa"],
+        ))
+        next_existing = encode_work_window(dict(
+            version=1, state="armed", mode="schedule", origin="schedule",
+            schedule_date="2026-12-25", schedule_start="2026-12-25T10:00:00Z",
+            pause_at="2026-12-25T16:00:00Z", armed_at="2026-12-25T10:00:00Z",
+            timezone="Asia/Shanghai", work_mode="existing-only",
+        ))
+        next_explore = encode_work_window(dict(
+            version=1, state="armed", mode="schedule", origin="schedule",
+            schedule_date="2026-12-28", schedule_start="2026-12-28T01:00:00Z",
+            pause_at="2026-12-28T09:00:00Z", armed_at="2026-12-28T01:00:00Z",
+            timezone="Asia/Shanghai", work_mode="explore",
+        ))
+        plans = {"dev": dict(id="dev", spec={}), "qa": dict(id="qa", spec={})}
+        binding = dict(self.binding, rules={"autopilot_id": "dev", "qa_autopilot_id": "qa"})
+
+        writes = []
+
+        def make_api(meta_dict):
+            def api(*args):
+                if args[:2] == ("issue", "get"):
+                    return dict(metadata=meta_dict)
+                if args[:2] == ("autopilot", "update") or args[:3] in (("issue", "metadata", "set"), ("issue", "metadata", "delete")):
+                    writes.append(args)
+                    return {}
+                return self.cli(*args)
+            return api
+
+        # Entering existing-only rejects resuming qa, but allows recording EXPLORE_PAUSE_KEY.
+        with patch.dict("os.environ", self.env):
+            with self.assertRaises(ValueError):
+                work_window_resume_api(binding, "run", self.cli, plans, sched_raw, win_raw, next_existing, ["dev", "qa"])
+            meta_existing = {
+                "mtw_native_scope": "scope",
+                "mtw_native_operator_hold": WORK_WINDOW_HOLD_VALUE,
+                WORK_SCHEDULE_KEY: sched_raw,
+                WORK_WINDOW_KEY: win_raw,
+            }
+            scoped_existing = work_window_resume_api(
+                binding, "run", make_api(meta_existing),
+                plans, sched_raw, win_raw, next_existing, ["dev"],
+            )
+            keep_val = encode_explore_pause("qa", paused_at="2026-12-25T09:05:00Z", reason="existing-only")
+            scoped_existing("issue", "metadata", "set", "ctrl", "--key", EXPLORE_PAUSE_KEY, "--type", "string", "--value", keep_val)
+
+            # Entering explore allows resuming qa from EXPLORE_PAUSE_KEY and deleting EXPLORE_PAUSE_KEY.
+            explore_raw = encode_explore_pause("qa", paused_at="2026-12-25T09:05:00Z", reason="existing-only")
+            win_dev_only = encode_work_window(dict(
+                version=1, state="paused", mode="drain", origin="schedule",
+                paused_at="2026-12-25T09:05:00Z", paused_by="dispatch",
+                timezone="Asia/Shanghai", issue_ids=[], paused_autopilot_ids=["dev"],
+            ))
+            meta_explore = {
+                "mtw_native_scope": "scope",
+                "mtw_native_operator_hold": WORK_WINDOW_HOLD_VALUE,
+                WORK_SCHEDULE_KEY: sched_raw,
+                WORK_WINDOW_KEY: win_dev_only,
+                EXPLORE_PAUSE_KEY: explore_raw,
+            }
+            scoped_explore = work_window_resume_api(
+                binding, "run", make_api(meta_explore),
+                plans, sched_raw, win_dev_only, next_explore, ["dev", "qa"], explore_paused_raw=explore_raw,
+            )
+            scoped_explore("autopilot", "update", "qa", "--status", "active")
+            scoped_explore("issue", "metadata", "delete", "ctrl", "--key", EXPLORE_PAUSE_KEY)
+        self.assertEqual(len(writes), 3)
+
     def test_changed_authority_or_run_fails_closed(self):
         for name, field, value in (("agent", "owner_id", "other"), ("agent", "runtime_id", "other"),
                                    ("agent", "permission_mode", "public_to"), ("agent", "instructions", "changed"),

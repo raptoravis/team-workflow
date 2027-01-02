@@ -14,6 +14,7 @@ from native import native_agents, native_state
 from native_autopilots import PROJECT_REPORTS, plan_rules, validate_schedule
 from native_contract import (
     DRAIN_MARKER,
+    EXPLORE_PAUSE_KEY,
     EXPLORE_PERCENT_KEY,
     EXPLORE_PERCENT_MARKER,
     WORK_MODE_KEY,
@@ -32,6 +33,7 @@ from native_contract import (
     effective_work_mode,
     format_utc,
     parse_duration_seconds,
+    parse_explore_pause,
     parse_explore_percent,
     parse_pause_at,
     parse_work_mode,
@@ -46,7 +48,7 @@ from native_contract import (
 from native_health import (
     PY_DISPATCH_MARKER as PY_DISPATCH_MARKER, active_rule_plans, control_snapshot, dispatch_instruction_support,
     health_summary, load_admin_control_context, pause_managed_rules, protection_state,
-    read_histories, release_hold, retired_autopilot_ids,
+    read_histories, release_hold, retired_autopilot_ids, sync_explore_autopilot,
 )
 from resources import save
 
@@ -254,9 +256,16 @@ def configure(
     resume_candidates = sorted(set(paused_here))
     plan_id_set = {plan["id"] for plan in plans.values()}
     extra_ids = set(prior_window_ids)
+    qa_plan = plans.get("qa")
+    qa_id = qa_plan["id"] if qa_plan else None
+    explore_pause = parse_explore_pause(metadata.get(EXPLORE_PAUSE_KEY))
+    explore_paused_id = explore_pause["id"] if (explore_pause and explore_pause["id"] == qa_id and qa_id not in retired) else None
     if resume_all:
         extra_ids.update(p["id"] for p in plans.values() if p["data"]["autopilot"]["status"] == "paused")
         resume_candidates = sorted(set(resume_candidates) | extra_ids)
+    elif explore_paused_id:
+        extra_ids.add(explore_paused_id)
+        resume_candidates = sorted(set(resume_candidates) | {explore_paused_id})
     if resume:
         if quota:
             raise ValueError("Installation is quota_blocked; confirm provider quota and resume via wizard --reuse --resume-native")
@@ -327,13 +336,19 @@ def configure(
 
     warnings = []
     if action in ("run_for", "pause_at", "drain", "mode") and not resume:
-        if summary["operator_hold"] or any(p["data"]["autopilot"]["status"] != "active" for p in plans.values()):
+        if summary["operator_hold"] or any(
+            p["data"]["autopilot"]["status"] != "active"
+            for lane, p in plans.items()
+            if not (lane == "qa" and explore_paused_id == p["id"])
+        ):
             warnings.append("Managed automations are currently paused or held; pass --resume to resume them now.")
     if effective_schedule and effective_schedule.get("enabled") and not watchdog_configured:
         warnings.append("未检测到本机 Watchdog 绑定，到点收尾暂停后不会在下个工作窗口自动恢复；请安装 Watchdog 或手动运行 --resume。")
     if action == "resume" and effective_schedule and effective_schedule.get("enabled"):
         if not work_schedule_state(effective_schedule, now=now_utc)["in_window"]:
             warnings.append("当前时间不在循环工作时段内；如要临时加班运行，请配合 --run-for 或 --pause-at，或用 --schedule off 关闭排班。")
+    if resume and effective_mode == "existing-only" and qa_id and qa_id in set(resume_candidates):
+        warnings.append("当前处于 existing-only 模式，mtw:Explorebot探索与提单保持暂停；切换到 explore 时将自动恢复。")
     if action == "pause_now" and effective_schedule and effective_schedule.get("enabled"):
         warnings.append("--pause-now 属于显式立即暂停，不会在下个工作窗口由排班自动恢复；恢复请运行 --resume。")
 
@@ -401,7 +416,9 @@ def configure(
     if resume:
         result["would_resume"] = [
             lane for lane, plan in plans.items()
-            if plan["id"] in set(resume_candidates) and plan["data"]["autopilot"]["status"] == "paused"
+            if plan["id"] in set(resume_candidates)
+            and plan["data"]["autopilot"]["status"] == "paused"
+            and not (effective_mode == "existing-only" and lane == "qa")
         ]
         result["still_paused_manual"] = still_paused_manual
 
@@ -425,6 +442,24 @@ def configure(
                 home, state, plans, identity, True,
                 extra_resume_ids=extra_ids, now=now, api=cli, replace_window_encoded=replace_window_encoded)
             result["resumed_here"] = resumed
+        meta = identity()
+        if not meta.get("mtw_native_operator_hold") and not queue_drain.current(meta) and not quota and qa_plan:
+            apply_now = now or datetime.now(timezone.utc)
+            target_mode = effective_work_mode(meta, apply_now)
+            sync_res = sync_explore_autopilot(
+                cli,
+                control_id,
+                meta,
+                qa_plan["data"],
+                target_mode,
+                apply_now,
+                qa_spec=qa_plan["spec"],
+                get_metadata=identity,
+            )
+            qa_plan["data"] = sync_res["detail"]
+            meta = identity()
+            if sync_res["action"] == "resumed" and qa_plan["id"] not in result.get("resumed_here", []):
+                result.setdefault("resumed_here", []).append(qa_plan["id"])
         refreshed = health_summary(state, plans, histories, meta, now=now)
         if include_schedule:
             result["work_schedule"] = refreshed["work_schedule"]

@@ -15,6 +15,8 @@ from native_autopilots import (DEV_INTERVAL_MINUTES, PROJECT_REPORTS, TERMINAL, 
                                parse_protection_receipt, plan_rules,
                                refresh_overdue_schedule, schedule_overdue, scheduled_status, validate_schedule)
 from native_contract import (
+    EXPLORE_PAUSE_KEY,
+    EXPLORE_RESUMED_AT_KEY,
     PY_DISPATCH_MARKER,
     MERGE_SLOT_KEY,
     PROVIDER_RESULTS,
@@ -23,9 +25,14 @@ from native_contract import (
     WORK_WINDOW_HOLD_VALUE,
     WORK_WINDOW_KEY,
     WORK_MODE_KEY,
+    encode_explore_pause,
+    encode_explore_resumed_at,
     encode_work_window,
     effective_work_mode,
+    format_utc,
     matches_control,
+    parse_explore_pause,
+    parse_explore_resumed_at,
     parse_work_schedule,
     parse_work_window,
     parse_work_mode,
@@ -222,6 +229,126 @@ def _waiting_after_resume(state, lane, rule_id, now, timeout):
         return False
 
 
+def _waiting_after_explore_resume(metadata, rule_id, now, timeout):
+    record = parse_explore_resumed_at(metadata.get(EXPLORE_RESUMED_AT_KEY))
+    if not record or not rule_id or record["id"] != rule_id:
+        return False
+    return 0 <= (now - record["dt"]).total_seconds() < timeout
+
+
+def _explore_resume_settled(metadata, resumed_rec, now, stale_after=5400):
+    if (now - resumed_rec["dt"]).total_seconds() >= stale_after:
+        return True
+    hb = metadata.get("mtw_native_qa_heartbeat")
+    if not isinstance(hb, str) or not hb:
+        return False
+    try:
+        stamp = datetime.fromisoformat(hb.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return stamp.tzinfo is not None and stamp.astimezone(timezone.utc) >= resumed_rec["dt"]
+
+
+def sync_explore_autopilot(
+    api,
+    control_id,
+    metadata,
+    qa_detail,
+    work_mode,
+    now,
+    *,
+    qa_spec=None,
+    set_meta=None,
+    delete_meta=None,
+    get_metadata=None,
+):
+    """Pause Explorebot in existing-only mode and auto-resume it on returning to explore."""
+    if not isinstance(qa_detail, dict) or not isinstance(qa_detail.get("autopilot"), dict):
+        return dict(action="unchanged", detail=qa_detail)
+    qa_ap = qa_detail["autopilot"]
+    qa_id = qa_ap["id"]
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    get_meta = get_metadata or (lambda: (api("issue", "get", control_id).get("metadata") or {}))
+
+    def _default_set(key, value):
+        api("issue", "metadata", "set", control_id, "--key", key, "--type", "string", "--value", value)
+        if get_meta().get(key) != value:
+            raise ValueError(f"CONTROL update not confirmed: {key}")
+
+    def _default_delete(key):
+        api("issue", "metadata", "delete", control_id, "--key", key)
+        if key in get_meta():
+            raise ValueError(f"CONTROL delete not confirmed: {key}")
+
+    write_meta = set_meta or _default_set
+    remove_meta = delete_meta or _default_delete
+    explore_pause = parse_explore_pause(metadata.get(EXPLORE_PAUSE_KEY))
+    resumed_rec = parse_explore_resumed_at(metadata.get(EXPLORE_RESUMED_AT_KEY))
+
+    if work_mode == "existing-only":
+        if qa_ap.get("status") == "active":
+            encoded = encode_explore_pause(qa_id, paused_at=format_utc(now_utc), reason="existing-only")
+            write_meta(EXPLORE_PAUSE_KEY, encoded)
+            try:
+                api("autopilot", "update", qa_id, "--status", "paused")
+                fresh_detail = api("autopilot", "get", qa_id)
+                if fresh_detail["autopilot"].get("status") != "paused":
+                    raise ValueError("Explorebot pause not confirmed")
+            except Exception:
+                if explore_pause is None:
+                    try:
+                        remove_meta(EXPLORE_PAUSE_KEY)
+                    except Exception:
+                        pass
+                raise
+            if EXPLORE_RESUMED_AT_KEY in metadata:
+                remove_meta(EXPLORE_RESUMED_AT_KEY)
+            return dict(action="paused", detail=fresh_detail)
+        if EXPLORE_RESUMED_AT_KEY in metadata:
+            remove_meta(EXPLORE_RESUMED_AT_KEY)
+        return dict(action="unchanged", detail=qa_detail)
+
+    if work_mode == "explore":
+        if explore_pause and explore_pause["id"] == qa_id and qa_ap.get("status") == "paused":
+            resumed_encoded = encode_explore_resumed_at(qa_id, now_utc)
+            write_meta(EXPLORE_RESUMED_AT_KEY, resumed_encoded)
+            resumed_active = False
+            try:
+                api("autopilot", "update", qa_id, "--status", "active")
+                fresh_detail = api("autopilot", "get", qa_id)
+                if fresh_detail["autopilot"].get("status") != "active":
+                    raise ValueError("Explorebot resume not confirmed")
+                resumed_active = True
+                if qa_spec and fresh_detail.get("triggers"):
+                    fresh_detail = refresh_overdue_schedule(api, fresh_detail, qa_spec, now_utc)
+            except Exception:
+                if resumed_active:
+                    try:
+                        api("autopilot", "update", qa_id, "--status", "paused")
+                    except Exception:
+                        pass
+                if resumed_rec is None:
+                    try:
+                        remove_meta(EXPLORE_RESUMED_AT_KEY)
+                    except Exception:
+                        pass
+                raise
+            remove_meta(EXPLORE_PAUSE_KEY)
+            return dict(action="resumed", detail=fresh_detail)
+        if EXPLORE_PAUSE_KEY in metadata and (
+            qa_ap.get("status") == "active" or not explore_pause or explore_pause["id"] != qa_id
+        ):
+            remove_meta(EXPLORE_PAUSE_KEY)
+        if EXPLORE_RESUMED_AT_KEY in metadata and (
+            qa_ap.get("status") != "active"
+            or not resumed_rec
+            or resumed_rec["id"] != qa_id
+            or _explore_resume_settled(metadata, resumed_rec, now_utc)
+        ):
+            remove_meta(EXPLORE_RESUMED_AT_KEY)
+    return dict(action="unchanged", detail=qa_detail)
+
+
 def _valid_test_baseline_blocked(raw, completed, now, stale_after):
     """Accept a baseline-blocked record only when fresh and tied to the latest completed Testbot Run."""
     if not raw or not completed:
@@ -366,7 +493,8 @@ def health_summary(state, plans, histories, metadata, now=None):
         baseline_blocked = None
         if ap["status"] == "active" and not read_only:
             grace = (not result["operator_hold"] and (not window or window["state"] == "armed")
-                     and _waiting_after_resume(state, lane, plan.get("id"), now, stale_after))
+                     and (_waiting_after_resume(state, lane, plan.get("id"), now, stale_after)
+                          or (lane == "qa" and _waiting_after_explore_resume(metadata, plan.get("id"), now, stale_after))))
             if lane == "test":
                 baseline_blocked = _valid_test_baseline_blocked(
                     metadata.get(TEST_BASELINE_BLOCKED_KEY), completed, now, stale_after
@@ -523,14 +651,22 @@ def scheduled_work_window_resume(state, plans, summary, metadata, now):
     if schedule.get("version") == 2 or not (window.get("schedule_date") and window["schedule_date"] < st["period_date"]):
         if paused_at.astimezone(timezone.utc) >= st["period_start"]:
             return None, None
+    next_window = schedule_window_record(schedule, now=now)
     report_ids = {p["id"] for lane, p in plans.items() if lane in PROJECT_REPORTS}
     retired = retired_autopilot_ids(state)
     plan_ids = {p["id"] for p in plans.values()}
     candidates = [rid for rid in (window.get("paused_autopilot_ids") or [])
                   if rid not in report_ids and rid not in retired]
+    qa_id = plans["qa"]["id"] if "qa" in plans else None
+    explore_pause = parse_explore_pause(metadata.get(EXPLORE_PAUSE_KEY))
+    explore_id = explore_pause["id"] if (explore_pause and explore_pause["id"] == qa_id and qa_id not in retired) else None
+    if next_window.get("work_mode") == "existing-only":
+        candidates = [rid for rid in candidates if rid != qa_id]
+    elif explore_id and explore_id not in candidates and plans["qa"]["data"]["autopilot"]["status"] == "paused":
+        candidates.append(explore_id)
     if not candidates or set(candidates) - plan_ids:
         return None, None
-    return sorted(set(candidates)), schedule_window_record(schedule, now=now)
+    return sorted(set(candidates)), next_window
 
 
 def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), now=None, api=None, only_ids=None,
@@ -541,10 +677,24 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
     key = "mtw_native_operator_hold"
     metadata = identity()
     original_window_raw = metadata.get(WORK_WINDOW_KEY)
+    original_explore_paused_raw = metadata.get(EXPLORE_PAUSE_KEY)
     replacement_window = parse_work_window(replace_window_encoded) if replace_window_encoded is not None else None
     window_ids, clear_window = _paused_window_ids(metadata)
+    projected_meta = dict(metadata)
+    if replace_window_encoded is not None:
+        projected_meta[WORK_WINDOW_KEY] = replace_window_encoded
+    elif clear_window:
+        projected_meta.pop(WORK_WINDOW_KEY, None)
+    target_mode = effective_work_mode(projected_meta, now or datetime.now(timezone.utc))
+    retired_ids = retired_autopilot_ids(state)
+    qa_id = plans["qa"]["id"] if "qa" in plans else None
+    explore_pause = parse_explore_pause(original_explore_paused_raw)
+    explore_id = explore_pause["id"] if (explore_pause and explore_pause["id"] == qa_id and qa_id not in retired_ids) else None
+
     wanted = (set(state.get("pause_protection", {}).get("paused_here", [])) | window_ids | set(extra_resume_ids)) if resume else set()
-    wanted.difference_update(retired_autopilot_ids(state))
+    if resume and only_ids is None and target_mode != "existing-only" and explore_id:
+        wanted.add(explore_id)
+    wanted.difference_update(retired_ids)
     if only_ids is not None:
         selected = set(only_ids)
         if not resume or not selected or not selected <= wanted:
@@ -553,17 +703,42 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
     # Older pause receipts may include reports. Only explicit resume-all can select them.
     wanted.difference_update(p["id"] for lane, p in plans.items()
                              if lane in PROJECT_REPORTS and p["id"] not in extra_resume_ids)
+    keep_explore_pause_encoded = None
+    delete_explore_pause = False
+    hold = metadata.get(key)
+    work_window_resume = (hold == WORK_WINDOW_HOLD_VALUE or clear_window or replace_window_encoded is not None)
+    if resume:
+        if work_window_resume and target_mode == "existing-only" and qa_id:
+            if qa_id in wanted and (only_ids is None or qa_id not in only_ids):
+                wanted.discard(qa_id)
+                if not explore_id:
+                    parsed_win = parse_work_window(original_window_raw) if original_window_raw else None
+                    keep_explore_pause_encoded = encode_explore_pause(
+                        qa_id,
+                        paused_at=parsed_win.get("paused_at") if parsed_win else None,
+                        reason="existing-only",
+                    )
+            elif only_ids is not None and qa_id in window_ids and qa_id not in wanted and not explore_id:
+                parsed_win = parse_work_window(original_window_raw) if original_window_raw else None
+                keep_explore_pause_encoded = encode_explore_pause(
+                    qa_id,
+                    paused_at=parsed_win.get("paused_at") if parsed_win else None,
+                    reason="existing-only",
+                )
+        elif target_mode != "existing-only" and original_explore_paused_raw is not None and (only_ids is None or (explore_id and explore_id in wanted)):
+            delete_explore_pause = True
     if wanted - {plan["id"] for plan in plans.values()}:
         raise ValueError("Held automation identity changed; re-inspect before resuming")
     for lane, plan in plans.items():
         if plan["id"] in wanted:
             validate_schedule(plan["data"].get("triggers"), plan["spec"], allow_legacy=(lane == "general_patrol"))
-    hold = metadata.get(key)
     protection = metadata.get("mtw_native_protection")
     if hold and state.get("operator_hold", hold) != hold:
         raise ValueError("Operator hold changed; re-inspect before proceeding")
     attempted = []
     window_replaced = False
+    explore_pause_written = False
+    explore_pause_deleted = False
 
     def set_control(field, value):
         api("issue", "metadata", "set", control, "--key", field, "--type", "string", "--value", value)
@@ -604,6 +779,10 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
         metadata = identity()
         if metadata.get(key) != hold:
             raise ValueError("Operator hold changed during resume")
+        if keep_explore_pause_encoded is not None:
+            set_control(EXPLORE_PAUSE_KEY, keep_explore_pause_encoded)
+            explore_pause_written = True
+            metadata = identity()
         if replace_window_encoded is not None:
             set_control(WORK_WINDOW_KEY, replace_window_encoded)
             window_replaced = True
@@ -613,6 +792,12 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
             metadata = identity()
             if WORK_WINDOW_KEY in metadata:
                 raise ValueError("Work window removal was not confirmed")
+        if delete_explore_pause and EXPLORE_PAUSE_KEY in metadata:
+            api("issue", "metadata", "delete", control, "--key", EXPLORE_PAUSE_KEY)
+            explore_pause_deleted = True
+            metadata = identity()
+            if EXPLORE_PAUSE_KEY in metadata:
+                raise ValueError("Explore pause removal was not confirmed")
         if key in metadata:
             api("issue", "metadata", "delete", control, "--key", key)
             metadata = identity()
@@ -652,6 +837,19 @@ def release_hold(home, state, plans, identity, resume, *, extra_resume_ids=(), n
                 set_control(WORK_WINDOW_KEY, original_window_raw)
             except Exception:
                 pending.append(WORK_WINDOW_KEY)
+        if explore_pause_written:
+            try:
+                if original_explore_paused_raw is None:
+                    api("issue", "metadata", "delete", control, "--key", EXPLORE_PAUSE_KEY)
+                else:
+                    set_control(EXPLORE_PAUSE_KEY, original_explore_paused_raw)
+            except Exception:
+                pending.append(EXPLORE_PAUSE_KEY)
+        if explore_pause_deleted and original_explore_paused_raw is not None:
+            try:
+                set_control(EXPLORE_PAUSE_KEY, original_explore_paused_raw)
+            except Exception:
+                pending.append(EXPLORE_PAUSE_KEY)
         for lane, rule_id in reversed(attempted):
             try:
                 fresh = _verify_live_rule(api, plans[lane], state)["autopilot"]
@@ -1026,7 +1224,8 @@ def inspect(home, *, hold=False, protect=False, unhold=False, resume=False, appl
 
             if unchanged_window().get("mtw_native_operator_hold") != WORK_WINDOW_HOLD_VALUE:
                 raise ValueError("Hold changed before work window resume")
-            api = (work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, next_encoded, wanted)
+            api = (work_window_resume_api(binding, run, cli, plans, schedule_raw, window_raw, next_encoded, wanted,
+                                          explore_paused_raw=metadata.get(EXPLORE_PAUSE_KEY))
                    if scheduled else None)
             state, metadata, resumed = release_hold(
                 home,

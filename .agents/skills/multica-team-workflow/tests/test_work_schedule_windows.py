@@ -316,6 +316,136 @@ class MultipleScheduleManagementTests(unittest.TestCase):
             ww.configure(case.home, schedule=ALL_HOURS, apply=True)
         self.assertEqual(live, before)
 
+    def test_existing_only_pauses_only_explorebot_and_resumes_on_explore(self):
+        cfg = tnd.make_config()
+        io = tnd.FakeIO(cfg, now=utc(hour=8, minute=59))
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[c.WORK_SCHEDULE_KEY] = c.encode_work_schedule(c.default_work_schedule())
+        first = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(first["work_mode"], "explore")
+        self.assertEqual(io.autopilots["ap-qa"]["status"], "active")
+        self.assertNotIn(c.EXPLORE_PAUSE_KEY, meta)
+
+        # Entering existing-only pauses Explorebot while keeping Dispatchbot active.
+        io.now_dt = utc(hour=10)
+        meta["mtw_native_ci_heartbeat"] = io.now_dt.isoformat()
+        io.add_issue("after-hours", creator_id="agent-issue",
+                     labels=("mtw:type:bug", "mtw:source:issuebot", "mtw:attempt:0"),
+                     metadata={"mtw_native_scope": io.scope})
+        evening = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(evening["work_mode"], "existing-only")
+        self.assertEqual(io.autopilots["ap-dev"]["status"], "active")
+        self.assertEqual(io.autopilots["ap-qa"]["status"], "paused")
+        self.assertEqual(io.issues["after-hours"]["assignee_id"], "agent-dev")
+        self.assertEqual(c.parse_explore_pause(meta.get(c.EXPLORE_PAUSE_KEY))["id"], "ap-qa")
+
+        # Returning to explore auto-resumes Explorebot and sets heartbeat grace.
+        io.now_dt = utc(day=23, hour=1)
+        meta["mtw_native_ci_heartbeat"] = io.now_dt.isoformat()
+        morning = nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(morning["work_mode"], "explore")
+        self.assertEqual(io.autopilots["ap-qa"]["status"], "active")
+        self.assertNotIn(c.EXPLORE_PAUSE_KEY, meta)
+        self.assertEqual(c.parse_explore_resumed_at(meta.get(c.EXPLORE_RESUMED_AT_KEY))["id"], "ap-qa")
+
+        # Health summary respects the explore resume grace until the next QA heartbeat.
+        plans = {
+            "dev": dict(id="ap-dev", data=dict(autopilot=dict(status="active"))),
+            "qa": dict(id="ap-qa", data=dict(autopilot=dict(status="active"))),
+        }
+        histories = {
+            "dev": [dict(id="r-dev", status="completed", created_at="2026-12-23T00:55:00Z")],
+            "qa": [dict(id="r-qa", status="completed", created_at="2026-12-22T08:37:00Z")],
+        }
+        meta["mtw_native_heartbeat"] = "2026-12-23T01:00:00Z"
+        meta["mtw_native_qa_heartbeat"] = "2026-12-22T08:37:00Z"
+        summary = health.health_summary(cfg, plans, histories, meta, now=utc(day=23, hour=1, minute=5))
+        self.assertEqual(summary["blockers"], [])
+        self.assertEqual(summary["waiting_after_resume"], ["qa"])
+
+    def test_manual_qa_pause_is_not_auto_resumed_when_explore_returns(self):
+        cfg = tnd.make_config()
+        io = tnd.FakeIO(cfg, now=utc(hour=10))
+        meta = io.issues[cfg["control_issue"]]["metadata"]
+        meta[c.WORK_SCHEDULE_KEY] = c.encode_work_schedule(c.default_work_schedule())
+        io.autopilots["ap-qa"]["status"] = "paused"
+        nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertNotIn(c.EXPLORE_PAUSE_KEY, meta)
+        io.now_dt = utc(day=23, hour=1)
+        meta["mtw_native_ci_heartbeat"] = io.now_dt.isoformat()
+        nd.NativeDispatcher(cfg, mode="dev", io=io).run()
+        self.assertEqual(io.autopilots["ap-qa"]["status"], "paused")
+
+    def test_watchdog_gap_resume_handles_explore_pause_across_existing_only_and_explore(self):
+        case = self.fixture()
+        live = case.issues["control"]["metadata"]
+        schedule = c.build_work_schedule(["09:00-12:00=explore", "13:00-17:00=existing-only", "18:00-22:00=explore"])
+        live[c.WORK_SCHEDULE_KEY] = c.encode_work_schedule(schedule)
+        dev_ap = case.autos["native-ap"]
+        qa_ap = case.autos["qa-ap"]
+        dev_ap["status"] = "paused"
+        qa_ap["status"] = "paused"
+        # Case A: gap paused both dev and qa, and next window is existing-only -> keep qa paused via EXPLORE_PAUSE_KEY
+        win_gap = dict(state="paused", mode="drain", origin="schedule", schedule_date="2026-12-22",
+                       paused_at="2026-12-22T04:10:00Z", issue_ids=[], paused_autopilot_ids=["native-ap", "qa-ap"])
+        live[c.WORK_WINDOW_KEY] = c.encode_work_window(win_gap)
+        live["mtw_native_operator_hold"] = c.WORK_WINDOW_HOLD_VALUE
+        res = health.inspect(case.home, recover_work_window=True, apply=True, now=utc(hour=5))
+        self.assertEqual(res["work_window_resumed"], ["native-ap"])
+        self.assertEqual(dev_ap["status"], "active")
+        self.assertEqual(qa_ap["status"], "paused")
+        self.assertEqual(c.parse_explore_pause(live.get(c.EXPLORE_PAUSE_KEY))["id"], "qa-ap")
+
+        # Case B: next gap pauses dev while qa already had EXPLORE_PAUSE_KEY, then explore opens -> resume both
+        dev_ap["status"] = "paused"
+        win_gap2 = dict(state="paused", mode="drain", origin="schedule", schedule_date="2026-12-22",
+                        paused_at="2026-12-22T09:05:00Z", issue_ids=[], paused_autopilot_ids=["native-ap"])
+        live[c.WORK_WINDOW_KEY] = c.encode_work_window(win_gap2)
+        live["mtw_native_operator_hold"] = c.WORK_WINDOW_HOLD_VALUE
+        res2 = health.inspect(case.home, recover_work_window=True, apply=True, now=utc(hour=10))
+        self.assertEqual(set(res2["work_window_resumed"]), {"native-ap", "qa-ap"})
+        self.assertEqual(dev_ap["status"], "active")
+        self.assertEqual(qa_ap["status"], "active")
+        self.assertNotIn(c.EXPLORE_PAUSE_KEY, live)
+
+    def test_work_window_cli_syncs_explorebot_on_mode_and_resume(self):
+        case = self.fixture()
+        live = case.issues["control"]["metadata"]
+        schedule = c.default_work_schedule()
+        live[c.WORK_SCHEDULE_KEY] = c.encode_work_schedule(schedule)
+        qa_ap = case.autos["qa-ap"]
+        dev_ap = case.autos["native-ap"]
+
+        # Applying schedule during existing-only hours pauses Explorebot immediately.
+        res = ww.configure(case.home, schedule="default", apply=True, now=utc(hour=10))
+        self.assertEqual(res["work_mode"], "existing-only")
+        self.assertEqual(res["lanes"]["dev"], "active")
+        self.assertEqual(res["lanes"]["qa"], "paused")
+        self.assertEqual(qa_ap["status"], "paused")
+
+        # Switching to explore via run-for resumes Explorebot immediately.
+        res2 = ww.configure(case.home, run_for="2h", apply=True, now=utc(hour=10))
+        self.assertEqual(res2["work_mode"], "explore")
+        self.assertEqual(res2["lanes"]["qa"], "active")
+        self.assertEqual(qa_ap["status"], "active")
+        self.assertNotIn(c.EXPLORE_PAUSE_KEY, live)
+
+        # Resume during existing-only keeps Explorebot paused and warns cleanly.
+        live[c.WORK_WINDOW_KEY] = c.encode_work_window(dict(
+            state="paused", mode="drain", origin="schedule", schedule_date="2026-12-22",
+            paused_at="2026-12-22T09:50:00Z", issue_ids=[], paused_autopilot_ids=["native-ap", "qa-ap"],
+        ))
+        live["mtw_native_operator_hold"] = c.WORK_WINDOW_HOLD_VALUE
+        dev_ap["status"] = "paused"
+        qa_ap["status"] = "paused"
+        preview = ww.configure(case.home, resume=True, now=utc(hour=10))
+        self.assertEqual(preview["would_resume"], ["dev"])
+        self.assertTrue(any("existing-only" in w for w in preview["warnings"]))
+        applied = ww.configure(case.home, resume=True, apply=True, now=utc(hour=10))
+        self.assertEqual(applied["lanes"]["dev"], "active")
+        self.assertEqual(applied["lanes"]["qa"], "paused")
+        self.assertEqual(c.parse_explore_pause(live.get(c.EXPLORE_PAUSE_KEY))["id"], "qa-ap")
+
 
 if __name__ == "__main__":
     unittest.main()

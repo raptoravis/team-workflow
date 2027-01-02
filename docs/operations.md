@@ -6,6 +6,8 @@
 
 新管理员安装的默认排班为工作日 09:00–18:00 探索，其余时间只处理已有工单；时区缺省为 `Asia/Shanghai`。可以在安装时用 `--work-window` 设置循环窗口，也可以在安装后用 `work_window.py` 管理。新窗口省略模式时使用 `explore`；已有旧排班无模式时继承保存的缺省模式，因此升级前应查看预览。
 
+处于 `existing-only` 窗口时，系统会自动将 `mtw:Explorebot探索与提单` 置为暂停（避免非探索时段定时空跑），同时保持 `Dispatchbot` 及其他非探索自动化继续运行，正常处理已有工单和通过 Issuebot 提交的新工单；切回 `explore` 窗口时自动恢复由该机制暂停的 `Explorebot`（手动暂停的规则不会被自动恢复）。
+
 ```text
 python .agents/skills/multica-team-workflow/scripts/work_window.py --state-dir <状态目录>
 python .agents/skills/multica-team-workflow/scripts/work_window.py --state-dir <状态目录> --schedule 'mon-fri@09:00-18:00=explore'

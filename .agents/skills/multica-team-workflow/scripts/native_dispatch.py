@@ -161,7 +161,7 @@ from native_contract import (
     worker_concurrency_matches,
 )
 from native_health import (DISPATCH_BACKLOG_LIMIT, identify_previous_runtime_failures, quota_failure,
-                           quota_assessment, run_time)
+                           quota_assessment, run_time, sync_explore_autopilot)
 from setup_workflow import WORKFLOW_VERSION, matches_scope
 
 
@@ -1482,12 +1482,13 @@ class NativeDispatcher:
                 except RuntimeError:
                     raise exc from None
 
-    def _delete_meta(self, issue_id, key):
+    def _delete_meta(self, issue_id, key, *, count_budget=True):
         if self.dry_run:
             self._forecast_metadata_write(issue_id, "delete", key)
             self._note("dry_delete_meta", issue=issue_id, key=key)
             return
-        self._consume_write()
+        if count_budget:
+            self._consume_write()
         lost = None
         try:
             self.io.cli("issue", "metadata", "delete", issue_id, "--key", key)
@@ -1884,6 +1885,42 @@ class NativeDispatcher:
                 self._note("work_window_schedule_rollover", schedule_date=record["schedule_date"], pause_at=record["pause_at"])
                 return record, None
             return window, None
+
+    def _sync_explore_autopilot(self):
+        if self.mode != "dev" or self._maintenance or self.dry_run:
+            return
+        qa_ap = self._autopilots.get("qa")
+        if not qa_ap or self._check_control_safe_for_write():
+            return
+        with self._control_lifecycle_lock() as locked:
+            if not locked:
+                return
+            _, meta = self._verify_control()
+            now = self.io.now()
+            window = parse_work_window(meta.get(WORK_WINDOW_KEY))
+            if (self._check_control_safe_for_write() or self._maintenance
+                    or queue_drain.current(meta) is not None
+                    or queue_drain.expired_cutoff(window, now) is not None):
+                return
+            mode = effective_work_mode(meta, now)
+            res = sync_explore_autopilot(
+                self.io.cli,
+                self.control_id,
+                meta,
+                dict(autopilot=qa_ap),
+                mode,
+                now,
+                qa_spec=rule_specs(self.config)["qa"],
+                set_meta=lambda k, v: self._set_meta(self.control_id, k, v, count_budget=False),
+                delete_meta=lambda k: self._delete_meta(self.control_id, k, count_budget=False),
+                get_metadata=lambda: self._verify_control()[1],
+            )
+            if isinstance(res.get("detail"), dict) and isinstance(res["detail"].get("autopilot"), dict):
+                self._autopilots["qa"] = res["detail"]["autopilot"]
+            if res.get("action") == "paused":
+                self._note("explore_autopilot_paused", id=qa_ap["id"], work_mode=mode)
+            elif res.get("action") == "resumed":
+                self._note("explore_autopilot_resumed", id=qa_ap["id"], work_mode=mode)
 
     def _start_timed_drain(self, window, cutoff, open_issues):
         """Let interrupted creates reconcile before freezing the pre-deadline batch."""
@@ -9896,6 +9933,8 @@ class NativeDispatcher:
                     else:
                         # Pending creates still need ordinary recovery before the snapshot.
                         open_issues = [i for i in open_issues if queue_drain.before_cutoff(i, cutoff)]
+                if not drain and not cutoff:
+                    self._sync_explore_autopilot()
                 if self.mode == "dev":
                     try:
                         dispatch_recovery.reconcile_intake(self, open_issues, draining=bool(drain))
