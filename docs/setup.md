@@ -53,6 +53,8 @@ python .agents/skills/multica-team-workflow/scripts/member_acceptance.py finish 
 
 节点收到透明探针全文，使用带引号的 heredoc 执行；验收器逐字核对源码，仍拒绝追加命令、改写断言或未加引号的分隔符。控制端已核验授权和规则归属，节点无需再次读取自动化配置；额外查询及截断输出仍会使本轮验收失败，必须保留失败报告并收尾后再查证重测。
 
+身份以控制端读取的真实任务、节点和 Runtime 绑定为准，配合本轮 challenge 和工具输出交叉核验。探针不读取或输出环境中的身份标识，也不读取其他环境变量；这不会放宽节点既有凭据保护规则。回执中的 `agent` 来自控制端参数，不能单独当作身份已核验的证据。
+
 ## 选择 QA 与交付权限
 
 网页项目默认使用 `--qa-surface web`；纯 CLI 或技能仓库可设 `--qa-surface cli`，并维护目标仓库的 `.mtw/verify/SKILL.md`，用树外沙盒执行运行态验收。`--test-publish`、`--scan-publish`、`--verify-commit`、`--verify-push`、`--verify-merge` 等选项决定各角色能否提交、推送或合并；首次安装不要把预览中的默认拒绝误解为功能故障。CI 检查由 `--ci-mode` 与必要时的 `--ci-check` 指定，真实检查名以目标仓库为准。

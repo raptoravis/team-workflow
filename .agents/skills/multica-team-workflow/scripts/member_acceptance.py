@@ -115,6 +115,7 @@ def prompt(cmd, version):
             "先 prepare，再 probe；prepare 未返回 MTW_WORKER_READY " + version + " 时立即停止。"
             "可先用 read 命令读取受管技能。控制端已核验管理员身份、授权密码、签名登记和当前规则归属；"
             "节点不重复查询 autopilot、Run、工单或其他元数据，透明探针全文已在下方，无需另取任务描述。"
+            "节点和任务身份由控制端通过真实 Run 绑定核验；探针不读取任何环境变量。"
             "不自行修改命令、测试或断言，不重试失败；仅受管 prepare 可写入运行包缓存。"
             "不读 .env、登录文件、TaskEnv 或环境变量全集，不修改业务代码、票据、账号、权限、排班，不启动业务检查。"
             "probe 以真实安装模块和合成数据执行，Mock 只阻止平台 I/O。最终只返回实际 bootstrap 行、退出码及 probe JSON。\n"

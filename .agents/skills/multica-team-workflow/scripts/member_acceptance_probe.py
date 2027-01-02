@@ -5,7 +5,6 @@ def main():
     from pathlib import Path
     import hashlib
     import json
-    import os
     import platform
     from copy import deepcopy
     from types import SimpleNamespace
@@ -13,7 +12,6 @@ def main():
 
     release = Path(sys.argv[1]).resolve()
     expected_agent, challenge, expected_version = sys.argv[2:5]
-    assert os.environ.get("MULTICA_AGENT_ID") == expected_agent, "agent identity mismatch"
     assert release.name == expected_version, "release mismatch"
     sys.path.insert(0, str(release / "scripts"))
     import runtime_bundle
@@ -90,7 +88,7 @@ def main():
     assert "仅留结构化回执和退出码" in PYTEST_SUPPLEMENT_GUIDANCE
 
     receipt = dict(schema="mtw-remote-runtime-smoke-v1", challenge=challenge,
-        agent=expected_agent, task=os.environ.get("MULTICA_TASK_ID"),
+        agent=expected_agent, identity_source="controller_run_binding",
         release=release.name, release_dir=str(release), source_files=len(files),
         module_sha256={name: hashlib.sha256(files["scripts/" + name + ".py"]).hexdigest()
                        for name in ("metadata_budget", "native_dispatch", "incident_guidance", "project_rsi_worker", "native_verify")},

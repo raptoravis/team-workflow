@@ -270,11 +270,15 @@ class MemberAcceptance(unittest.TestCase):
         header = acceptance.commands(node, probe, "nonce")["probe"].split("\n", 1)[0]
         command = shlex.split(header)
         proc = subprocess.run(command[:command.index("<<MTW_MEMBER_ACCEPTANCE_PROBE")], input=probe,
-            capture_output=True, text=True, encoding="utf-8", timeout=30, env=dict(os.environ, MULTICA_AGENT_ID="a"))
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+            env=dict(os.environ, MULTICA_AGENT_ID="SyntheticProtectedAgent", MULTICA_TASK_ID="SyntheticProtectedTask"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         result = json.loads(proc.stdout.removeprefix(acceptance.MARKER))
         self.assertEqual(result["release"], version)
         self.assertEqual(result["source_files"], len(files))
+        self.assertEqual(result["identity_source"], "controller_run_binding")
+        self.assertNotIn("SyntheticProtected", proc.stdout)
+        self.assertNotIn("task", result)
         self.assertEqual(set(result["checks"]), acceptance.CHECKS)
         self.assertTrue(all(result["checks"].values()))
         self.assertGreater(result["peak_then_cleanup"]["peak_bytes"], 8192)
