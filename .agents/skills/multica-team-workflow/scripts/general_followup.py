@@ -274,6 +274,10 @@ def diagnose(state, data, history, now, *, check_rules=True):
             wait = "issuebot_next_window"
         if not wait and iid in at_capacity:
             wait = "worker_capacity"
+        if not wait:
+            import rsi_queue
+            if rsi_queue.pending(row):
+                wait = "rsi_pending"
         if wait and not active:
             automatic[wait] += 1
             continue

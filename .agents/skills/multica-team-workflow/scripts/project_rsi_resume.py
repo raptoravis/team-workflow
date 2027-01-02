@@ -303,7 +303,9 @@ def recover(home, state, binding, data, key, api, authorize, *, operator_run=Non
                 require(reviewed_history(api, binding, current, resume, api("issue", "runs", item["id"])) == history,
                         "QA 历史证据变化")
             elif direct:
-                comments = api("issue", "comment", "list", item["id"], "--since", min(r["created_at"] for r in runs))
+                from general_quality import time_of
+                earliest_created = min(runs, key=lambda r: time_of(r["created_at"]))["created_at"]
+                comments = api("issue", "comment", "list", item["id"], "--since", earliest_created)
                 require(isinstance(comments, list) and all(row.get("author_type") == "agent"
                         and row.get("author_id") in {resume["agent"], binding["dispatcher"], binding["agent"]}
                         for row in comments), "验收期间收到其他反馈")

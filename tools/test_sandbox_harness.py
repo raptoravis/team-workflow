@@ -18,6 +18,21 @@ import sandbox_harness as harness
 
 
 class SandboxTests(unittest.TestCase):
+    _PREVERIFIED_BUNDLE = None
+
+    @classmethod
+    def setUpClass(cls):
+        orig_path = list(sys.path)
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import runtime_bundle as rb
+            cls._PREVERIFIED_BUNDLE = rb
+            with tempfile.TemporaryDirectory() as tmp:
+                scripts_out = rb.runtime_scripts(Path(tmp), apply=True, source=SCRIPTS.parent)
+                rb.mark_verified(scripts_out.parent.name)
+        finally:
+            sys.path[:] = orig_path
+
     def setUp(self):
         orig_sys_path = list(sys.path)
         orig_sys_modules = dict(sys.modules)
@@ -183,7 +198,8 @@ class SandboxTests(unittest.TestCase):
 
         meta = self.invoke("launch")
         try:
-            report = self.invoke("doctor")
+            with patch.object(bundle, "_VERIFIED_SOURCES", set()):
+                report = self.invoke("doctor")
             self.assertTrue(report["ok"])
             self.assertEqual(report["status"], "ok")
             by_name = {row["name"]: row for row in report["checks"]}

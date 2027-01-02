@@ -77,6 +77,15 @@ class RuntimeBundleUnitTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["cwd"], Path(run.call_args.args[0][-1]).parent)
         self.assertEqual(run.call_args.kwargs["cwd"].name, scripts.parent.name)
 
+    def test_publish_checks_new_release_contents_after_import_probe(self):
+        src = _write_minimal_source(self.root / "src")
+        def change_source(args, **kwargs):
+            (Path(args[-1]) / "alpha.py").write_bytes(b"changed")
+
+        with patch.object(bundle.subprocess, "run", side_effect=change_source):
+            with self.assertRaisesRegex(ValueError, "Runtime snapshot changed"):
+                bundle.runtime_scripts(self.root / "home", apply=True, source=src)
+
     def test_publish_retries_transient_windows_rename_but_not_permanent_errors(self):
         src = _write_minimal_source(self.root / "src")
         original = Path.rename

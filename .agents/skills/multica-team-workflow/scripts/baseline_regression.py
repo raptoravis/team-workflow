@@ -6,7 +6,7 @@ import subprocess
 
 import differential
 from check_runtime import digest
-from multica_api import hydrate_descriptions, issue_title
+from multica_api import hydrate_descriptions, issue_title, uncached_reads
 from native_contract import VERIFY_BUG_SOURCE_LABEL, parse_candidate
 from queue_drain import closed, marked_body, reserve_intake
 from workflow_admin import project_issues
@@ -168,16 +168,41 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
     scoped_marker = f"{base_marker} {digest(sorted(failures))[:12]}"
     has_partial = False
 
+    desc_cache = {}
+
+    def _hydrate_open(open_rows, expected_nonce=None):
+        to_fetch = []
+        for row in open_rows:
+            if isinstance(row.get("description"), str):
+                continue
+            cache_key = (row["id"], row.get("updated_at"), row.get("revision"))
+            if row.get("updated_at") is not None and cache_key in desc_cache:
+                row["description"] = desc_cache[cache_key]
+                continue
+            if not expected_nonce:
+                lbls = _issue_label_names(row)
+                kinds = {n for n in lbls if n.startswith("mtw:type:")}
+                if kinds and "mtw:type:bug" not in kinds:
+                    row["description"] = ""
+                    continue
+            to_fetch.append(row)
+        if to_fetch:
+            with uncached_reads():
+                hydrate_descriptions(to_fetch, api)
+            for row in to_fetch:
+                if isinstance(row.get("description"), str) and row.get("updated_at") is not None:
+                    desc_cache[(row["id"], row.get("updated_at"), row.get("revision"))] = row["description"]
+
     def find(expected_nonce=None):
         nonlocal has_partial
         matches = []
         cross_matches = []
-        fields = "id,project_id,identifier,title,status,status_category,creator_type,creator_id,created_at,labels,metadata"
+        fields = "id,project_id,identifier,title,status,status_category,creator_type,creator_id,created_at,updated_at,revision,labels,metadata"
         open_rows = [
             row for row in project_issues({"project": worker.project}, api, fields=fields)
             if row["id"] != worker.issue_id and not closed(row)
         ]
-        hydrate_descriptions(open_rows, api)
+        _hydrate_open(open_rows, expected_nonce=expected_nonce)
         for row in open_rows:
             body = row.get("description") or ""
             lines = body.splitlines()
@@ -197,7 +222,8 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
         if len(matches) > 1:
             raise ValueError("ambiguous follow-up")
         if matches:
-            row = api("issue", "get", matches[0]["id"])
+            with uncached_reads():
+                row = api("issue", "get", matches[0]["id"])
             lines = (row.get("description") or "").splitlines()
             if (row["id"] != matches[0]["id"] or row.get("project_id") != worker.project
                     or row.get("workspace_id") != worker.workspace or closed(row)
@@ -208,7 +234,8 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
             return row
         if not expected_nonce and cross_matches:
             candidate_row = min(cross_matches, key=lambda r: (r.get("created_at") or "", r["id"]))
-            row = api("issue", "get", candidate_row["id"])
+            with uncached_reads():
+                row = api("issue", "get", candidate_row["id"])
             lines = (row.get("description") or "").splitlines()
             if (row["id"] != candidate_row["id"] or row.get("project_id") != worker.project
                     or row.get("workspace_id") != worker.workspace or closed(row)
@@ -228,20 +255,26 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
         if isinstance(ctx.get("claim"), dict) and ctx["claim"].get("control_issue")
         else {}
     )
+    rechecked_existing = None
+
+    def _before_create_gate():
+        nonlocal has_partial, rechecked_existing
+        has_partial = False
+        rechecked_existing = find()
+        if rechecked_existing is None and not worker._current_assignment(ctx, require_active=True):
+            raise ValueError("ownership changed")
+
     with reserve_intake(
         api,
         worker.project,
         worker.scope,
         owner="followup:" + worker.agent_id,
         followup_issue=worker.issue_id,
+        before_create=_before_create_gate,
         **ctrl_kw,
     ) as nonce:
-        has_partial = False
-        existing = find()
-        if existing:
-            return existing
-        if not worker._current_assignment(ctx, require_active=True):
-            raise ValueError("ownership changed")
+        if rechecked_existing:
+            return rechecked_existing
         marker = scoped_marker if has_partial else base_marker
         ref = ctx["issue"].get("identifier") or worker.issue_id
         title = issue_title(f"[基线回归] 修复 {ref} 验收发现的既有测试失败", "bug")
@@ -271,7 +304,19 @@ def tracking_issue(worker, ctx, base, failures, *, command=None, environment=Non
                 created_id = created.get("id")
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
             pass
-        row = find(nonce)
+        row = None
+        if created_id:
+            direct = api("issue", "get", created_id)
+            if isinstance(direct, dict) and direct.get("id") == created_id and not closed(direct):
+                d_lines = (direct.get("description") or "").splitlines()
+                if (direct.get("project_id") == worker.project
+                        and direct.get("workspace_id") == worker.workspace
+                        and (base_marker in d_lines or scoped_marker in d_lines)
+                        and all("MTW_TEST " + name in d_lines for name in failures)
+                        and f"MTW_FOLLOWUP {nonce}" in d_lines):
+                    row = direct
+        if row is None:
+            row = find(nonce)
         if (not row or (created_id and row["id"] != created_id)
                 or row.get("status") != "todo"
                 or (row.get("title") and row.get("title") != title)

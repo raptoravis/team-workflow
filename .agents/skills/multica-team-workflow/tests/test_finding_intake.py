@@ -147,8 +147,14 @@ class FindingTests(unittest.TestCase):
             if args[:2] == ("issue", "list"):
                 self.server.meta["mtw_native_work_window"] = window
             return cli(*args, **kwargs)
-        with self.assertRaises(intake.queue_drain.IntakeClosed):
-            intake.submit(switch, "p", "s", "ctrl", "qa", self.token, "title", "steps")
+        def invoke(command, **kwargs):
+            args = command[command.index("issue"):-2]
+            data = switch(*args, stdin=kwargs.get("input"))
+            return subprocess.CompletedProcess(command, 0, json.dumps(data), "")
+
+        with intake.multica_api.api_session(), patch.object(subprocess, "run", side_effect=invoke), \
+                self.assertRaises(intake.queue_drain.IntakeClosed):
+            intake.submit(intake.multica_api.cli, "p", "s", "ctrl", "qa", self.token, "title", "steps")
         self.assertEqual(self.server.create_count, 0)
         self.assertFalse(any(k.startswith(intake.PREFIX) for k in self.server.meta))
 

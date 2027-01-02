@@ -69,10 +69,15 @@ def human_notice(meta):
 
 
 def human_decision(meta):
-    # QA action markers survive later tickets. Unknown formats fail closed.
+    # Action markers can survive later tickets after an unblock. Unknown formats fail closed.
+    human_action = meta.get("mtw_human_action")
+    if human_action:
+        if not isinstance(human_action, str):
+            return True
+        h_ticket, _, h_code = human_action.partition(":")
+        if not h_code or not parse_ticket(h_ticket) or h_ticket == meta.get("mtw_ticket"):
+            return True
     action = meta.get("mtw_qa_action")
-    if meta.get("mtw_human_action"):
-        return True
     if not action:
         return False
     if not isinstance(action, str):
@@ -370,7 +375,7 @@ def recovery(state, item, api, workers, recent, meta, now, observed=None):
             or notice.get("owner") != aid or notice.get("consume") is not True
             or item["status"] not in (("in_review", "blocked") if review else ("in_progress", "todo", "blocked"))
             or not scoped(item, state) or human_decision(m) or BOT_PAUSE_PREFIX + aid in meta
-            or SENSITIVE.intersection(m) - ({"mtw_candidate"} if review else set())
+            or SENSITIVE.intersection(m) - {"mtw_human_action"} - ({"mtw_candidate"} if review else set())
             or (obj(meta.get("mtw_cooldown." + aid)).get("until") or 0) > now.timestamp()):
         return None
     reason = notice.get("reason")
@@ -396,7 +401,7 @@ def recovery(state, item, api, workers, recent, meta, now, observed=None):
                     or not silent_codex_start(api, runs, last)):
                 return None
             proof = "Codex 启动超时，整轮无消息，同一节点后续已完成受管任务"
-        elif review or last.get("failure_reason") not in TRANSIENT:
+        elif last.get("failure_reason") not in TRANSIENT:
             return None
         else:
             proof = "同节点后续执行成功，基础设施已恢复"

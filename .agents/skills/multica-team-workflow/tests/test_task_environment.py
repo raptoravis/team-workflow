@@ -115,9 +115,20 @@ class TaskEnvironment(unittest.TestCase):
                                   lambda *a: self.fail("other providers must not be modified"))
 
     def test_daemon_process_env_sanitizes_ephemeral_temp_dirs(self):
-        # Use an existing repo directory as the clean persistent temp fixture so the test
-        # stays deterministic even when the test runner itself uses an acp-temp directory.
-        persistent = Path(__file__).resolve().parent
+        # Pick an existing host directory guaranteed to live outside acp-temp even when
+        # contracts.py copies the test package into an ephemeral acp-temp runner folder.
+        candidates = [
+            Path(p).resolve()
+            for p in (
+                Path(__file__).resolve().parent,
+                env.persistent_temp_dir(),
+                Path(sys.executable).resolve().parent,
+                Path.home(),
+            )
+            if p and Path(p).is_dir() and not env._is_ephemeral_temp_path(str(Path(p).resolve()))
+        ]
+        self.assertTrue(candidates, "Expected at least one non-ephemeral host directory")
+        persistent = candidates[0]
         with tempfile.TemporaryDirectory() as tmp:
             ephemeral = Path(tmp) / "orca" / "acp-temp" / "antigravity" / "run-abc"
             ephemeral.mkdir(parents=True)

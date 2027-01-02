@@ -15,7 +15,7 @@ import execution_registry
 import qa_paths
 import work_handoff
 from issue_workspace import workspace_names
-from multica_api import is_transient_transport_error, parallel_reads, uncached_reads
+from multica_api import is_real_cli, is_transient_transport_error, parallel_reads, uncached_reads
 from native_contract import (
     CATALOG_LABEL,
     CONTROL_HOLDS,
@@ -214,30 +214,43 @@ _TEXT_INDEX = re.compile(rb"^index [0-9a-f]+\.\.[0-9a-f]+ 100(?:644|755)$")
 
 
 def _text_merge_spans(base, tree, paths, *, cwd=None):
-    """Record bounded base-line edits for regular text files only."""
+    """Record bounded base-line edits for regular text files only (single batched git diff)."""
     if len(paths) > 32:
         return {}
+    valid_paths = [p for p in paths if isinstance(p, str) and p and not any(c in p for c in "\r\n\0")]
+    if not valid_paths:
+        return {}
+    try:
+        raw = subprocess.check_output(
+            ["git", "--no-optional-locks", "--literal-pathspecs", "-c", "core.quotePath=false", "diff",
+             "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+             "--unified=0", base, tree, "--", *valid_paths],
+            timeout=10, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=cwd,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    # A removed line can itself look like a "--- a/..." header. Bind only
+    # the actual diff header, with fixed prefixes and unescaped UTF-8 paths.
+    headers = {f"diff --git a/{p} b/{p}".encode("utf-8"): p for p in valid_paths}
+    chunks = []
+    current_lines = []
+    for line in raw.split(b"\n"):
+        if line.startswith(b"diff --git "):
+            if current_lines:
+                chunks.append(current_lines)
+            current_lines = [line]
+        elif current_lines:
+            current_lines.append(line)
+    if current_lines:
+        chunks.append(current_lines)
     result = {}
-    deadline = time.monotonic() + 10
-    for path in paths:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        if any(char in path for char in "\r\n\0"):
-            continue
-        try:
-            raw = subprocess.check_output(
-                ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
-                 "--unified=0", base, tree, "--", path],
-                timeout=min(2, remaining), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=cwd,
-            )
-        except (OSError, subprocess.SubprocessError):
-            continue
-        lines = raw.splitlines()
-        if (sum(line.startswith(b"diff --git ") for line in lines) != 1
-                or not any(_TEXT_INDEX.fullmatch(line) for line in lines)
+    for lines in chunks:
+        if (not any(_TEXT_INDEX.fullmatch(line) for line in lines)
                 or any(line.startswith((b"new file mode ", b"deleted file mode ", b"old mode ",
-                                         b"GIT binary patch", b"Binary files ")) for line in lines)):
+                                        b"GIT binary patch", b"Binary files ")) for line in lines)):
+            continue
+        matched_path = headers.get(lines[0])
+        if matched_path is None or matched_path in result:
             continue
         spans = []
         for line in lines:
@@ -252,7 +265,7 @@ def _text_merge_spans(base, tree, paths, *, cwd=None):
                 spans = []
                 break
         if spans:
-            result[path] = spans
+            result[matched_path] = spans
     return result
 
 
@@ -483,24 +496,33 @@ def _wake_permission(cli, issue, claim, target_agent):
     """Check the CLI's actual principal, not the worker owner or task originator."""
     from provision import can_invoke
 
-    user = cli("user", "profile", "get")
-    caller = user.get("id") if isinstance(user, dict) else None
-    if not isinstance(caller, str) or not caller.strip():
-        return "caller_unknown"
     env_agent = os.environ.get("MULTICA_AGENT_ID")
     env_task = os.environ.get("MULTICA_TASK_ID")
     managed = any(os.environ.get(k) for k in (
         "MULTICA_AGENT_ID", "MULTICA_TASK_ID", "MULTICA_RUN_ID", "MULTICA_TASK_ENV_FILE",
     ))
+    if managed and (
+        env_agent != claim.get("agent")
+        or os.environ.get("MULTICA_WORKSPACE_ID", issue["workspace_id"]) != issue["workspace_id"]
+    ):
+        return "caller_identity_changed"
+    reads = {
+        "user": lambda: cli("user", "profile", "get"),
+        "target": lambda: cli("agent", "get", target_agent),
+    }
     if managed:
-        if (env_agent != claim.get("agent")
-                or os.environ.get("MULTICA_WORKSPACE_ID", issue["workspace_id"]) != issue["workspace_id"]):
-            return "caller_identity_changed"
+        reads["tasks"] = lambda: cli("agent", "tasks", env_agent, "--limit", "100")
+    fetched = parallel_reads(reads) if is_real_cli(cli) else {k: fn() for k, fn in reads.items()}
+    user = fetched["user"]
+    caller = user.get("id") if isinstance(user, dict) else None
+    if not isinstance(caller, str) or not caller.strip():
+        return "caller_unknown"
+    if managed:
         _, _, _, _, current_run = verify_worker_claim(
             cli, issue["id"], issue=issue, ticket=claim["ticket"], check_status=False,
             require_result=True, check_role_labels=False,
         )
-        rows = cli("agent", "tasks", env_agent, "--limit", "100")
+        rows = fetched["tasks"]
         rows = rows.get("tasks") if isinstance(rows, dict) else rows
         if not isinstance(rows, list):
             return "caller_unknown"
@@ -514,11 +536,17 @@ def _wake_permission(cli, issue, claim, target_agent):
             return "caller_identity_changed"
         if not env_task:
             # Some pooled runners export only a managed-task marker. Bind that
-            # session to the exact live task directory; never read its env file.
-            if (not os.environ.get("MULTICA_TASK_ENV_FILE") or not task.get("work_dir")
-                    or Path(task["work_dir"]).resolve() != Path.cwd().resolve()):
+            # session to the live task directory or this issue's registered worktree.
+            cwd_resolved = Path.cwd().resolve()
+            in_task_dir = bool(task.get("work_dir") and Path(task["work_dir"]).resolve() == cwd_resolved)
+            if not os.environ.get("MULTICA_TASK_ENV_FILE"):
                 return "caller_unknown"
-    target = cli("agent", "get", target_agent)
+            if not in_task_dir:
+                try:
+                    verify_registered_worktree(issue, issue_meta(issue), check_git=False)
+                except (OSError, TypeError, ValueError, RuntimeError):
+                    return "caller_unknown"
+    target = fetched["target"]
     if (not isinstance(target, dict) or target.get("id") != target_agent
             or target.get("workspace_id") != issue["workspace_id"]
             or not isinstance(target.get("owner_id"), str) or not target["owner_id"]
@@ -730,12 +758,15 @@ def verify_worker_claim(
         raise ValueError(error_message)
     if issue is not None:
         item, prefetched_active = issue, None
-    elif cli is getattr(sys.modules.get("multica_api"), "cli", None) and cli is not None:
-        pair = parallel_reads({"issue": lambda: cli("issue", "get", iid),
-                               "active": lambda: cli("issue", "runs", iid, "--active")})
-        item, prefetched_active = pair["issue"], pair["active"]
     else:
-        item, prefetched_active = cli("issue", "get", iid), None
+        # Ownership can change outside this session between two writes.
+        with uncached_reads():
+            if cli is getattr(sys.modules.get("multica_api"), "cli", None) and cli is not None:
+                pair = parallel_reads({"issue": lambda: cli("issue", "get", iid),
+                                       "active": lambda: cli("issue", "runs", iid, "--active")})
+                item, prefetched_active = pair["issue"], pair["active"]
+            else:
+                item, prefetched_active = cli("issue", "get", iid), None
     meta, labels = issue_meta(item), issue_labels(item)
     claim = parse_json_str(meta.get("mtw_native_claim"))
     role = claim.get("role") if isinstance(claim, dict) else None
@@ -802,7 +833,15 @@ def _verify_worker_assignment(cli, iid, ticket, role, agent, *, issue=None):
 
 
 def _git_output(*args):
-    return subprocess.check_output(["git", *args], timeout=45, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE).decode("utf-8")
+    cmd = ["git", *(() if args[:1] == ("write-tree",) else ("--no-optional-locks",)), *args]
+    for delay in (0.05, 0.15, None):
+        try:
+            return subprocess.check_output(cmd, timeout=45, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE).decode("utf-8")
+        except subprocess.CalledProcessError as exc:
+            err = (exc.stderr or b"").decode("utf-8", "replace").lower()
+            if delay is None or "index.lock" not in err:
+                raise
+            time.sleep(delay)
 
 
 def verify_registered_worktree(
@@ -1195,6 +1234,30 @@ def worker_submit(
                 "Outcome 'intake' requires staged findings in mtw_intake_requests for this ticket; run intake_handoff.py stage first"
             )
     now = now or datetime.now(timezone.utc)
+    if outcome == "human" and not existing and human_action in (None, "environment") and qa_action in (None, "environment"):
+        observed_env = execution_registry.preflight(item)
+        if observed_env and observed_env.get("missing"):
+            if execution_registry.can_observe(claim):
+                execution_registry.observe(cli, item, claim, observed_env["capabilities"])
+            pf_payload = json.dumps(
+                dict(
+                    ticket=ticket,
+                    agent=agent,
+                    run=run,
+                    checked_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    status="blocked",
+                    reasons=["execution_environment:" + gap for gap in observed_env["missing"]],
+                    execution_environment=observed_env,
+                ),
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            item = _set_and_verify_meta(cli, iid, "mtw_native_preflight", pf_payload)
+            meta = issue_meta(item)
+            outcome = "retry"
+            human_action = None
+            qa_action = None
+            action = None
 
     comment_body = _read_submit_comment(meta, comment_file)
     checklist_value = None
@@ -1255,7 +1318,17 @@ def worker_submit(
         verify_worker_claim(cli, iid, ticket=ticket, roles=(role,), agent=agent, issue=fresh,
                             expected_run_id=run, forbid_result=True)
     result_val = f"{ticket}:{outcome}"
-    fresh = _post_submit_comment(cli, iid, meta, result_val, comment_body, run, attachments)
+    try:
+        fresh = _post_submit_comment(cli, iid, meta, result_val, comment_body, run, attachments)
+    finally:
+        for att_path in attachments:
+            try:
+                att_dir = Path(att_path).parent
+                if att_dir.name.startswith("candidate-patch-") and att_dir.is_dir():
+                    import shutil
+                    shutil.rmtree(att_dir, ignore_errors=True)
+            except OSError:
+                pass
 
     # Bind both sides of the result write to the original Run. A platform
     # retry can inherit the ticket while this process is still exiting.
@@ -1430,20 +1503,21 @@ if __name__ == "__main__":
     args = parse_worker_args()
     multica_api.workspace_id.set(args.workspace)
     multica_api.profile.set(args.profile)
-    if args.action == "wake":
-        result = worker_done(multica_api.cli, args.issue, args.ticket)
-    elif args.action == "preflight":
-        result = worker_preflight(
-            multica_api.cli, args.issue, args.ticket, args.role, args.agent,
-            status=args.status, reasons=args.reason, review_input=args.review_input, acceptance_file=args.acceptance_file,
-            known_handoff=args.known_handoff,
-        )
-    else:
-        result = worker_submit(
-            multica_api.cli, args.issue, args.ticket, args.role, args.agent, args.outcome,
-            base=args.base, expected_tree=args.expected_tree,
-            human_action=args.human_action, qa_action=args.qa_action, comment_file=args.comment_file,
-            baseline_report=args.baseline_report, qa_retry_reason=args.qa_retry_reason, qa_restart_safe=args.qa_restart_safe,
-            checklist_file=args.checklist_file,
-        )
+    with multica_api.api_session():
+        if args.action == "wake":
+            result = worker_done(multica_api.cli, args.issue, args.ticket)
+        elif args.action == "preflight":
+            result = worker_preflight(
+                multica_api.cli, args.issue, args.ticket, args.role, args.agent,
+                status=args.status, reasons=args.reason, review_input=args.review_input, acceptance_file=args.acceptance_file,
+                known_handoff=args.known_handoff,
+            )
+        else:
+            result = worker_submit(
+                multica_api.cli, args.issue, args.ticket, args.role, args.agent, args.outcome,
+                base=args.base, expected_tree=args.expected_tree,
+                human_action=args.human_action, qa_action=args.qa_action, comment_file=args.comment_file,
+                baseline_report=args.baseline_report, qa_retry_reason=args.qa_retry_reason, qa_restart_safe=args.qa_restart_safe,
+                checklist_file=args.checklist_file,
+            )
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))

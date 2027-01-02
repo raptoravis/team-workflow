@@ -91,6 +91,41 @@ class Reverify(unittest.TestCase):
         self.writes = []
         self.approved = Mock()
 
+    def test_exhausted_startup_ignores_only_results_from_earlier_tickets(self):
+        entry = json.loads(self.meta[rsi_queue.PENDING])
+        self.meta[rsi_queue.PENDING] = json.dumps(dict(entry, reason="infrastructure_retry_exhausted:last"))
+        self.meta.update(mtw_native_retries="3", mtw_native_retry_run="last")
+        del self.meta["mtw_native_preflight"]
+        for result, allowed in (
+            ("200.t.review.agent-review:approved", True),
+            ("299.t.verify.agent-verify:retry", True),
+            (self.t + ":retry", True),
+            (self.t + ":reject", False),
+            (self.t + ":human", False),
+            ("broken", False),
+            ("301.t.verify.agent-verify:retry", False),
+        ):
+            with self.subTest(result=result):
+                self.meta["mtw_result"] = result
+                self.packet["facts"] = dict(self.meta, mtw_native_claim=self.claim)
+                self.case["fingerprint"] = check.cases.fingerprint(self.i)
+                self.assertEqual(check.matches(self.i, self.case, self.state), allowed)
+
+    def test_failed_run_requires_matching_exhausted_retry(self):
+        run = dict(id="last", agent_id=self.claim["agent"], status="failed", runtime_id="rt", completed_at="now")
+        def matches():
+            return check._original_run_matches(self.i, self.claim, [run], "rt")
+
+        self.assertFalse(matches())
+        entry = json.loads(self.meta["mtw_rsi_pending"])
+        self.meta["mtw_rsi_pending"] = json.dumps(dict(entry, reason="infrastructure_retry_exhausted:last"))
+        self.assertFalse(matches())
+        self.meta["mtw_native_retry_run"] = "last"
+        self.assertTrue(matches())
+        for change in (dict(status="cancelled"), dict(agent_id="other"), dict(runtime_id="other"), dict(id="other")):
+            with patch.dict(run, change):
+                self.assertFalse(matches())
+
     def test_never_converts_technical_wait_to_acceptance_or_replaces_unverified_work(self):
         self.assertTrue(check.matches(self.i, self.case, self.state))
         for key in check.PROTECTED:

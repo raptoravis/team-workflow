@@ -389,7 +389,7 @@ def recover_technical(home, state, api, item, worker, runs, log, report, detail,
         return False
     try:
         original = api("issue", "get", iid)
-        run = max(runs, key=lambda r: r["created_at"])
+        run = max(runs, key=lambda r: time_of(r["created_at"]))
         pause_api = api if prior.get("case") in {"candidate-editor-load", "candidate-journal-guard"} else None
         case = classify(state, original, run, pause_api=pause_api)
         if (not case or original["revision"] != item["revision"]

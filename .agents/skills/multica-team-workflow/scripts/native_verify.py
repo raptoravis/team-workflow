@@ -129,6 +129,20 @@ def _is_transient_network_error(text):
     return any(marker in lower for marker in _TRANSIENT_NETWORK_MARKERS)
 
 
+def _is_dependency_setup(command):
+    if len(command) < 2:
+        return False
+    tool = Path(command[0]).stem.lower()
+    if tool == "uv":
+        return command[1] == "sync"
+    if tool not in ("npm", "pnpm", "yarn"):
+        return False
+    args = command[1:]
+    if args[0] in ("--prefix", "--dir", "--cwd", "-C"):
+        args = args[2:]
+    return bool(args) and args[0] in ("ci", "install")
+
+
 def _is_readonly_gh(args):
     if not args:
         return False
@@ -1195,8 +1209,7 @@ class NativeVerifier:
                             if drift["action"] != "ok":
                                 outcome = drift["action"]
 
-        if (reasons in (["ci_origin_unverified"], ["creator_lookup_unavailable"])
-                or (reasons and all(r.startswith("execution_environment:") for r in reasons))):
+        if self._is_retryable_reasons(reasons):
             outcome = "retry"
         elif reasons:
             outcome = "human"
@@ -1277,8 +1290,8 @@ class NativeVerifier:
     # ------------------------------------------------------------------
     # Action: run-checks
     # ------------------------------------------------------------------
-    def _verify_parent_failures(self, worktree, ev_dir, parent_sha, failed_rows):
-        """Run only the failed stage-2 commands on merged^1 in an isolated detached worktree."""
+    def _verify_parent_failures(self, worktree, ev_dir, parent_sha, failed_rows, *, setup_rows=()):
+        """Run failed stage-2 commands (after any required dependency setup) on merged^1 in an isolated worktree."""
         try:
             if resolve_evidence_dir(ev_dir, worktree) != ev_dir:
                 return False, []
@@ -1305,19 +1318,34 @@ class NativeVerifier:
             added = rc_add == 0
             if not added:
                 return False, []
-            for row in failed_rows:
+            # A later lane may install its dependencies after an earlier failure.
+            setup_indices = {row["index"] for row in setup_rows}
+            for row in sorted([*setup_rows, *failed_rows], key=lambda r: r["index"]):
                 if not still_owned():
                     return False, logs
-                plog = ev_dir / f"{row['index']:02d}-parent-check.log"
-                rc, _, _ = self.io.run_cmd(str(parent_wt), row["command"], str(plog), timeout=3600)
-                logs.append(str(plog))
-                if rc == 0:
+                setup = row["index"] in setup_indices
+                kind = "setup" if setup else "check"
+                plog = ev_dir / f"{row['index']:02d}-parent-{kind}.log"
+                if not setup:
+                    logs.append(str(plog))
+                try:
+                    rc, _, _ = self.io.run_cmd(str(parent_wt), row["command"], str(plog), timeout=3600)
+                except (OSError, subprocess.TimeoutExpired):
+                    return False, logs
+                if setup:
+                    if rc != 0:
+                        return False, logs
+                elif rc <= 0 or rc in (124, 126, 127) or rc != row.get("exit_code", rc):
                     return False, logs
             return still_owned(), logs
         finally:
             if still_owned():
                 if added:
-                    self.io.git(worktree, "worktree", "remove", "--force", str(parent_wt), check=False)
+                    rc_rm, _, _ = self.io.git(worktree, "worktree", "remove", "--force", str(parent_wt), check=False)
+                    if rc_rm != 0 and still_owned():
+                        time.sleep(0.15)
+                        if still_owned():
+                            self.io.git(worktree, "worktree", "remove", "--force", str(parent_wt), check=False)
                 else:
                     try:
                         parent_wt.rmdir()
@@ -1620,12 +1648,20 @@ class NativeVerifier:
                 and len(results) == len(commands) and not any(r.get("retryable_setup") or r.get("timed_out") for r in failures)):
             pf_doc = parse_json_str(ctx["meta"].get("mtw_native_preflight")) or {}
             parent_sha = pf_doc.get("parent") if isinstance(pf_doc, dict) else None
-            failed_rows = [r for r in results if not r["passed"]]
-            if valid_sha(parent_sha) and failed_rows:
-                matched, parent_check_logs = self._verify_parent_failures(worktree, ev_dir, parent_sha, failed_rows)
+            if valid_sha(parent_sha):
+                last_failed_idx = max(r["index"] for r in failures)
+                setup_rows = [
+                    r for r in results
+                    if r["passed"] and r["index"] < last_failed_idx
+                    and (r["index"] == npm_idx or _is_dependency_setup(r["command"]))
+                ]
+                with gate_policy(spec if self.runtime_home else None):
+                    matched, parent_check_logs = self._verify_parent_failures(
+                        worktree, ev_dir, parent_sha, failures, setup_rows=setup_rows,
+                    )
                 upstream_baseline_matched = matched
                 if matched:
-                    upstream_failed = [r["command"] for r in failed_rows]
+                    upstream_failed = [r["command"] for r in failures]
         checks_accepted = all_passed or bool(upstream_failed)
         if checks_accepted and tree_unchanged and not after_errs:
             fresh = self._current_assignment(ctx)
@@ -1794,13 +1830,24 @@ class NativeVerifier:
     def _personal_identity_error(self, worktree):
         return personal_identity_error(worktree, self.io.git)
 
+    @staticmethod
+    def _is_retryable_reasons(reasons):
+        return bool(reasons) and all(
+            r in ("ci_origin_unverified", "creator_lookup_unavailable")
+            or r.startswith("execution_environment:")
+            for r in reasons
+        )
+
     def deliver(self, *, commit_message=None, pr_title=None, pr_body_file=None, pr_attribution=None, auto_comment=False):
         ctx = self._load_context()
         if ctx["reasons"] or ctx["stage"] != "mtw:verify:deliver":
             reasons = list(ctx["reasons"])
             if ctx["stage"] != "mtw:verify:deliver":
                 reasons.append(f"wrong_stage:{ctx['stage']}")
-            return dict(action="deliver", outcome="human", reasons=reasons, **_stale_ownership_extra(reasons))
+            outcome = "retry" if self._is_retryable_reasons(reasons) else "human"
+            if outcome == "retry" and ctx["ticket"]:
+                self._report_result(ctx["ticket"], "retry")
+            return dict(action="deliver", outcome=outcome, reasons=reasons, **_stale_ownership_extra(reasons))
 
         meta = ctx["meta"]
         claim = ctx["claim"]
@@ -2050,8 +2097,8 @@ class NativeVerifier:
                 "pr", "list", "--repo", self.repo, "--base", self.branch, "--head", remote_branch, "--state", "all",
                 "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository,url,mergeCommit",
             ) or []
-        except RuntimeError as exc:
-            if not _is_transient_network_error(exc):
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, RuntimeError) and not _is_transient_network_error(exc):
                 raise
             self._report_result(ticket, "retry")
             return dict(action="deliver", outcome="retry", commit=commit_sha, reasons=["transient_network_error"])
@@ -2089,8 +2136,8 @@ class NativeVerifier:
                             "--title", title, "--body", body, parse_json=False,
                         )
                         break
-                    except RuntimeError as create_exc:
-                        if create_attempt > 0 or not _is_transient_network_error(create_exc):
+                    except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as create_exc:
+                        if create_attempt > 0 or (isinstance(create_exc, RuntimeError) and not _is_transient_network_error(create_exc)):
                             raise
                         time.sleep(2.0)
                         probe_list = self.io.gh(
@@ -2119,8 +2166,8 @@ class NativeVerifier:
                                 "pr", "edit", str(pr_num), "--repo", self.repo, "--title", title, "--body", body, parse_json=False
                             )
                             break
-                        except RuntimeError as edit_exc:
-                            if edit_attempt > 0 or not _is_transient_network_error(edit_exc):
+                        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as edit_exc:
+                            if edit_attempt > 0 or (isinstance(edit_exc, RuntimeError) and not _is_transient_network_error(edit_exc)):
                                 raise
                             time.sleep(2.0)
 
@@ -2148,8 +2195,8 @@ class NativeVerifier:
                 if not valid_sha(merged_oid) or rc_in != 0:
                     self._report_result(ticket, "human")
                     return dict(action="deliver", outcome="human", reasons=["early_merge_commit_not_in_target"])
-        except RuntimeError as exc:
-            if not _is_transient_network_error(exc):
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+            if isinstance(exc, RuntimeError) and not _is_transient_network_error(exc):
                 raise
             self._report_result(ticket, "retry")
             return dict(action="deliver", outcome="retry", commit=commit_sha, reasons=["transient_network_error"])
@@ -2288,7 +2335,10 @@ class NativeVerifier:
             reasons = list(ctx["reasons"])
             if stage not in ("mtw:verify:ci", PR_MERGE_STAGE):
                 reasons.append(f"wrong_stage:{stage}")
-            return dict(action="ci", outcome="human", reasons=reasons, **_stale_ownership_extra(reasons))
+            outcome = "retry" if self._is_retryable_reasons(reasons) else "human"
+            if outcome == "retry" and ctx["ticket"]:
+                self._report_result(ctx["ticket"], "retry")
+            return dict(action="ci", outcome=outcome, reasons=reasons, **_stale_ownership_extra(reasons))
 
         meta = ctx["meta"]
         claim = ctx["claim"]
@@ -2609,14 +2659,16 @@ class NativeVerifier:
         if pr_after.get("state") == "MERGED":
             merge_commit = pr_after.get("mergeCommit")
             merged_oid = merge_commit.get("oid") if isinstance(merge_commit, dict) else None
-            ref_after = self.io.gh("api", f"repos/{self.repo}/git/ref/heads/{quote(self.branch, safe='')}")
-            tip_after = (ref_after.get("object") or {}).get("sha") if isinstance(ref_after, dict) else ""
-            if (
-                pr_after.get("headRefOid") != commit_sha
-                or not valid_sha(merged_oid)
-                or not valid_sha(tip_after)
-                or not gh_is_ancestor(merged_oid, tip_after)
-            ):
+            try:
+                ref_after = self.io.gh("api", f"repos/{self.repo}/git/ref/heads/{quote(self.branch, safe='')}")
+                tip_after = (ref_after.get("object") or {}).get("sha") if isinstance(ref_after, dict) else ""
+                is_anc = valid_sha(merged_oid) and valid_sha(tip_after) and gh_is_ancestor(merged_oid, tip_after)
+            except (RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+                if isinstance(exc, RuntimeError) and not _is_transient_network_error(exc):
+                    raise
+                self._report_result(ticket, "retry")
+                return dict(action="ci", outcome="retry", pr=pr_num, reasons=["transient_network_error"])
+            if pr_after.get("headRefOid") != commit_sha or not is_anc:
                 self._report_result(ticket, "human")
                 return dict(action="ci", outcome="human", reasons=["post_merge_readback_invalid"])
             if is_pr_ticket:
@@ -2708,6 +2760,8 @@ class NativeVerifier:
         def stop(reason):
             return dict(action="stage2-target", outcome="human", reasons=[reason])
         if ctx["reasons"]:
+            if self._is_retryable_reasons(ctx["reasons"]):
+                return dict(action="stage2-target", outcome="retry", reasons=list(ctx["reasons"]))
             return stop(ctx["reasons"][0])
         pub = stage2.publication(ctx)
         pf = self._checked_stage2_plan(ctx, pub)
@@ -2737,8 +2791,13 @@ class NativeVerifier:
     def stage2_plan(self):
         ctx = self._load_context()
         if ctx["reasons"] or ctx["stage"] != "mtw:verify:stage-2":
-            reasons = ctx["reasons"] + [f"stage={ctx['stage']}"]
-            return dict(action="stage2-plan", outcome="human", reasons=reasons, **_stale_ownership_extra(reasons))
+            reasons = list(ctx["reasons"])
+            if ctx["stage"] != "mtw:verify:stage-2":
+                reasons.append(f"stage={ctx['stage']}")
+            outcome = "retry" if self._is_retryable_reasons(reasons) else "human"
+            if outcome == "retry" and ctx["ticket"]:
+                self._report_result(ctx["ticket"], "retry")
+            return dict(action="stage2-plan", outcome=outcome, reasons=reasons, **_stale_ownership_extra(reasons))
         meta = ctx["meta"]
         pub = stage2.publication(ctx)
         if not pub:
@@ -2814,7 +2873,8 @@ class NativeVerifier:
     def finalize(self, *, tested_shas=None, baseline_report=None, comment_file=None):
         ctx = self._load_context()
         if ctx["reasons"]:
-            return dict(action="finalize", outcome="human", reasons=ctx["reasons"])
+            outcome = "retry" if self._is_retryable_reasons(ctx["reasons"]) else "human"
+            return dict(action="finalize", outcome=outcome, reasons=ctx["reasons"])
         meta = ctx["meta"]
         claim = ctx["claim"]
         ticket = ctx["ticket"]
@@ -3075,4 +3135,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with multica_api.api_session():
+        raise SystemExit(main())

@@ -80,7 +80,7 @@ def hint(ctx, candidate):
     except EvidenceError:
         return {"differential_error": "invalid_differential_marker"}
     return dict(differential_required=bool(saved), differential_cases=saved.get("total") if saved else None,
-                differential_instructions=PROCEDURE + VERIFY + FORMAT)
+                differential_instructions=(PROCEDURE + VERIFY + FORMAT) if saved else (PROCEDURE + VERIFY))
 
 
 def compare(report, issue, ticket, candidate, trees, *, parent=None, expected=None):

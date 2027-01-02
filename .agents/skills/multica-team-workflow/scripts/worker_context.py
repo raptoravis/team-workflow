@@ -488,7 +488,8 @@ if __name__ == "__main__":
     api.workspace_id.set(args.workspace)
     api.profile.set(args.profile or None)
     try:
-        print(json.dumps(context(api.cli, args), ensure_ascii=False, separators=(",", ":")))
+        with api.api_session():
+            print(json.dumps(context(api.cli, args), ensure_ascii=False, separators=(",", ":")))
     except Exception as error:
         print("Worker context unavailable", type(error).__name__, file=sys.stderr)
         raise SystemExit(1)

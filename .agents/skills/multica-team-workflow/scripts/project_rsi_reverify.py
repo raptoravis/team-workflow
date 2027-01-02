@@ -56,6 +56,15 @@ def candidate(case):
     )
 
 
+def _retry_or_no_report(ticket, result):
+    if result is None or result == ticket + ":retry":
+        return True
+    # Dispatch retains the last report across assignments, including failed startups.
+    owner, _, outcome = result.partition(":") if isinstance(result, str) else ("", "", "")
+    prior = parse_ticket(owner)
+    return bool(prior and outcome and ":" not in outcome and prior["since"] < parse_ticket(ticket)["since"])
+
+
 def matches(item, case, state):
     """Only the original, unchanged technical stop. An explicit human hold never qualifies."""
     meta = item.get("metadata") or {}
@@ -69,9 +78,14 @@ def matches(item, case, state):
     protected = PROTECTED.intersection(meta)
     if protected == {"mtw_human_action"} and stage_one_environment_stop(meta, claim):
         protected = set()
+    is_infra_exhausted = (
+        bool(entry)
+        and entry.get("reason") == f"infrastructure_retry_exhausted:{claim.get('run_id')}"
+        and _retry_or_no_report(ticket, meta.get("mtw_result"))
+    )
     if (
         not entry
-        or entry.get("reason") != "worker_reported_human:verify"
+        or (entry.get("reason") != "worker_reported_human:verify" and not is_infra_exhausted)
         or not candidate(case)
         or not rsi.scoped(item, state)
         or item["id"] != case["issue"]
@@ -79,11 +93,11 @@ def matches(item, case, state):
         or item.get("assignee_id")
         or item.get("blocked_count")
         or item.get("duplicate_of")
-        or not labels(item) & {"mtw:type:bug", "mtw:type:feature", "mtw:type:optimization"}
+        or not labels(item) & {"mtw:type:bug", "mtw:type:feature", "mtw:type:optimization", "mtw:type:testcase", "mtw:type:catalog"}
         or labels(item) & {rsi.HUMAN, "mtw:regression"}
         or protected
         or not ticket
-        or meta.get("mtw_result") != ticket + ":human"
+        or (not is_infra_exhausted and meta.get("mtw_result") != ticket + ":human")
         or type(packet.get("revision")) is not int
         or packet["revision"] != item.get("revision")
         or cases.fingerprint(item) != case["fingerprint"]
@@ -105,18 +119,29 @@ def matches(item, case, state):
     reviewer, _, value = reviewed.partition(":")
     preflight = rsi.obj(meta.get("mtw_native_preflight"))
     ws = rsi.obj(meta.get("mtw_issue_workspace"))
+    kinds = labels(item)
+    is_catalog = "mtw:type:catalog" in kinds
+    producer_role = "scan" if is_catalog else "testcase" if "mtw:type:testcase" in kinds else "dev"
+    reviewer_ok = ((parse_ticket(reviewer) or {}).get("role") == "review"
+                   or (is_catalog and reviewer == "skip-review"))
+    preflight_ok = (
+        is_infra_exhausted and "mtw_native_preflight" not in meta
+    ) or (
+        preflight.get("ticket") == ticket
+        and preflight.get("agent") == claim["agent"]
+        and preflight.get("status") == "ready"
+        and not preflight.get("reasons")
+    )
     return bool(
         checked
         and checked["remote"] == "-"
         and value == checked["raw"]
-        and parse_ticket(checked["dev_ticket"])["role"] == "dev"
-        and (parse_ticket(reviewer) or {}).get("role") == "review"
-        and reviewed == meta.get("mtw_review_input") == claim.get("input")
-        and meta.get("mtw_next") == f"{reviewer}|{STAGE}|{reviewed}"
-        and preflight.get("ticket") == ticket
-        and preflight.get("agent") == claim["agent"]
-        and preflight.get("status") == "ready"
-        and not preflight.get("reasons")
+        and (parse_ticket(checked["dev_ticket"]) or {}).get("role") == producer_role
+        and reviewer_ok
+        and reviewed == meta.get("mtw_review_input")
+        and reviewed == claim.get("input")
+        and meta.get("mtw_next") == f"{checked['dev_ticket'] if reviewer == 'skip-review' else reviewer}|{STAGE}|{reviewed}"
+        and preflight_ok
         and ws.get("state") == "ready"
         and ws.get("scope") == scope_digest(state)
         and ws.get("issue") == item["id"]
@@ -183,6 +208,26 @@ def repair_proof(home, binding, key, case, deployed):
     return dict(commit=head, repair=commit, release=release)
 
 
+def _original_run_matches(item, claim, runs, runtime_id):
+    if not runs:
+        return False
+    last = runs[0]
+    pending = rsi_queue.pending(item)
+    failed_infra = (
+        last["status"] == "failed"
+        and pending
+        and pending["reason"] == "infrastructure_retry_exhausted:" + claim["run_id"]
+        and item["metadata"].get("mtw_native_retry_run") == claim["run_id"]
+    )
+    return bool(
+        last["id"] == claim["run_id"] and last.get("agent_id") == claim["agent"]
+        and last.get("runtime_id") == runtime_id and last.get("completed_at")
+        and (last["status"] == "completed" or failed_infra)
+        and {r["id"] for r in runs[1:]} == set(claim["prior_run_ids"])
+        and all(r["status"] in rsi.RUN_TERMINAL for r in runs)
+    )
+
+
 def check_live(home, state, api, item, proof):
     """Recheck live machine, source, active-task history and post-diagnosis intervention evidence."""
     from native_dispatch import parse_issue_workspace_marker
@@ -238,16 +283,7 @@ def check_live(home, state, api, item, proof):
         "工作树归属已变化",
     )
     runs = rsi._read_runs(api, state, item["id"])
-    rsi.require(
-        runs
-        and runs[0]["id"] == claim["run_id"]
-        and runs[0].get("runtime_id") == worker["runtime_id"]
-        and runs[0]["status"] == "completed"
-        and runs[0].get("completed_at")
-        and {r["id"] for r in runs[1:]} == set(claim["prior_run_ids"])
-        and all(r["status"] in rsi.RUN_TERMINAL for r in runs),
-        "原单执行记录已变化",
-    )
+    rsi.require(_original_run_matches(item, claim, runs, worker["runtime_id"]), "原单执行记录已变化")
     links = api("issue", "pull-requests", item["id"])
     rsi.require(
         links.get("pull_requests") == [] and not links.get("auto_complete", {}).get("pull_request_ids"),
@@ -349,7 +385,11 @@ def follow(home, state, binding, data, api, report, authorize, batch):
     """Bound the work to observed technical holds, including deployments from earlier passes."""
     if report.get("hold") or not publication.enabled(binding):
         return
-    targets = {row["issue"] for row in report.get("issues", []) if row.get("cause") == "worker_reported_human"}
+    targets = {
+        row["issue"]
+        for row in report.get("issues", [])
+        if row.get("cause") in ("worker_reported_human", "infrastructure_retry_exhausted")
+    }
     if not targets:
         return
     active = {}

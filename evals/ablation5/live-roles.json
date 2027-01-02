@@ -1,23 +1,23 @@
 {
   "roles/multica-devbot-fixer.txt": {
     "selected_sha256": "b403ac5588e092fd6046acaf21d5e92a9a1fdbaeca6ce7502fa8fb389d595a26",
-    "live_sha256": "11459bc19a695de2eb88c41e758511610efe1b565ed31ee931925af1ed0b4f9e",
-    "reason": "按单加载优化差分步骤，补充授权撤权恢复自测、Windows 定向 pytest 短路径及公开素材夹具提审说明。"
+    "live_sha256": "9bb4ca0d4f008b0769ff5f942f5a158a524a5c88fff17a544793adf4222e10c8",
+    "reason": "按单加载优化差分步骤，补充授权撤权恢复自测、Windows 定向 pytest 短路径、公开素材夹具及移动端分阶段验收，精简冗余提示词。"
   },
   "roles/multica-issuebot-intake.txt": {
     "selected_sha256": "f9931b8b6f0d66e06f9b19c4f6c25f92fb820074f9b134b571c001cb8f59bfa2",
-    "live_sha256": "46599b9b924522945662e2f474030d32782259e64dd72e796110b5e1eb1b1d67",
-    "reason": "复查草案可复用已看过的清单，受管交接 finalize done 后禁重复发评论回执。"
+    "live_sha256": "ad55c04d9ad9e8885b0bc142081c0e25fff738eef6cf21de058bf35e6705ca85",
+    "reason": "复查草案可复用已看过的清单，受管交接 finalize done 后禁重复发评论回执，保留移动端已确认验收阶段。"
   },
   "roles/multica-qabot-runner.txt": {
     "selected_sha256": "22d1961bbde306a442d84be36ff01a483fb8f299115ea7d44a454b263e157030",
-    "live_sha256": "40b184a10b95da0d4ba0165e3a81380f77460f21f3e0a630127f1767ef54db3f",
-    "reason": "区分暂缓、技术排障和授权请求，优先复用已有答复，保留排班和隔离约束。"
+    "live_sha256": "0832764768f8e64d5180e3bfb854807842554cb00ba1333d76baa5c21b822f29",
+    "reason": "区分暂缓、技术排障和授权请求，优先复用已有答复，保留排班和隔离约束，精简统一入口冗余提示词。"
   },
   "roles/multica-reviewbot-reviewer.txt": {
     "selected_sha256": "f464fdf2299f60c02519a6691c32db0fd38bdc0efcc71187ca3a8f2438fba5c7",
-    "live_sha256": "d5e136205c4959dd4eedf5894008bf7198a261585d52222ead96bbf65f6c86bb",
-    "reason": "仅优化单加载差分对照细节，补充授权撤权恢复路径核验。"
+    "live_sha256": "0ec07b29974617a1b7ccb2e2bb0c344b8422058dfb3a130f6e7501eb7372e5cf",
+    "reason": "优化单加载差分对照细节，补充授权撤权恢复路径核验并精简冗余提示词。"
   },
   "roles/multica-scanbot-catalog.txt": {
     "selected_sha256": "c093430aa014ec0b312bd1aed48a2027557ae4181f7279e8a293edd032e80d1e",
@@ -31,7 +31,7 @@
   },
   "roles/multica-verifybot-gatekeeper.txt": {
     "selected_sha256": "9041ae7bc85e0ac125d167b88b5dcc6fff4f926c249506c7d42a25bdde286e53",
-    "live_sha256": "f033cf40f357c6ab1627ab299195d556ea90a417f65945b9ea9ce13189130daf",
-    "reason": "完成验收预检后按阶段提供波动排查和基线报告格式，区分业务决定、授权及技术环境。"
+    "live_sha256": "d01bac95243effe60cb9f8ed86ff4dbb922b93c2f9bd36307d1ac65a9e69ac01",
+    "reason": "完成验收预检后按阶段提供波动排查、基线报告格式及移动端后置签收核验，精简冗余提示词。"
   }
 }

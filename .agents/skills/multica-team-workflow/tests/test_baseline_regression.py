@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,6 +14,7 @@ import test_native_verify as fx
 import baseline_regression as baseline
 import differential
 import dispatch_runtime
+import multica_api
 
 
 LABEL_CATALOG = [
@@ -846,6 +848,28 @@ class BaselineRegression(unittest.TestCase):
         self.assertTrue(fres["comment_posted"])
         self.assertEqual([e[0] for e in events], ["comment", "mtw_result"])
         self.assertEqual(events[0][1], "新增失败，退回修复")
+
+    def test_cached_description_cannot_confirm_a_closed_followup(self):
+        self.io.cli = multica_api.cli
+        for same_source in (True, False):
+            source = fx.ISSUE_ID if same_source else "other"
+            row = dict(id="followup", project_id=fx.PROJ, workspace_id=fx.WS, status="todo",
+                       labels=LABEL_CATALOG, metadata={"mtw_native_scope": self.worker.scope},
+                       creator_type="agent", creator_id=fx.VER_ID)
+            description = f"MTW_BASELINE {source} {fx.SHA_BASE}\nMTW_TEST {next(iter(self.cases))}"
+
+            def transport(command, **kwargs):
+                if "list" in command:
+                    data = dict(issues=[row], has_more=False)
+                else:
+                    self.assertIn("followup", command)
+                    data = dict(row, description=description)
+                    row["status"] = "done"  # Closed by another worker after description hydration.
+                return subprocess.CompletedProcess(command, 0, json.dumps(data), "")
+
+            with self.subTest(source=source), multica_api.api_session(), patch.object(subprocess, "run", transport):
+                with self.assertRaisesRegex(ValueError, "follow-up mismatch"):
+                    baseline.tracking_issue(self.worker, {}, fx.SHA_BASE, self.cases)
 
     def test_tracking_issue_hydrates_description_when_issue_list_omits_it(self):
         self.assertTrue(self.checks()["ok"])

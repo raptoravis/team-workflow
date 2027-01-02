@@ -226,13 +226,14 @@ def check_files(path, row, include_caches, *, rules, snapshot):
     return None
 
 
-def local_check(repo, path, row, include_caches, *, rules, snapshot=False):
-    entries = registered(repo)
+def local_check(repo, path, row, include_caches, *, rules, snapshot=False, entries=None, repo_common=None):
+    entries = registered(repo) if entries is None else entries
     entry = entries.get(path)
     if not entry or "locked" in entry or "prunable" in entry:
         return "未登记、已锁定或登记失效"
+    expected_common = common(repo) if repo_common is None else repo_common
     if (path == repo or path.resolve() != path or Path.cwd().is_relative_to(path) or not (path / ".git").is_file()
-            or (path / ".git").is_symlink() or common(path) != common(repo)
+            or (path / ".git").is_symlink() or common(path) != expected_common
             or Path(git(path, "rev-parse", "--show-toplevel")).resolve() != path):
         return "当前目录或仓库归属异常"
     ref = "refs/heads/" + row["branch"]
@@ -292,9 +293,9 @@ def _is_merged_sha(repo, sha, target_sha, item, *, allow_open_merged=False):
     return False
 
 
-def _check_branch_only(repo, row, *, snapshot=False):
+def _check_branch_only(repo, row, *, snapshot=False, entries=None):
     """Validate state when the worktree directory was already removed in a prior partial cleanup."""
-    entries = registered(repo)
+    entries = registered(repo) if entries is None else entries
     ref = "refs/heads/" + row["branch"]
     if any(other.get("branch") == ref for other in entries.values()):
         return "另一工作树正在使用本地分支"
@@ -306,7 +307,8 @@ def _check_branch_only(repo, row, *, snapshot=False):
     return None
 
 
-def plan_branches(repo, config, item, record, path, row, include_caches, *, cached_refs=None, policy_cache=None):
+def plan_branches(repo, config, item, record, path, row, include_caches, *, cached_refs=None, policy_cache=None,
+                  entries=None, repo_common=None):
     target = config["branch"]
     remote = workspace_names(item, record)["remote"]
     row["remote"] = remote
@@ -330,9 +332,10 @@ def plan_branches(repo, config, item, record, path, row, include_caches, *, cach
         except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
             return POLICY_UNAVAILABLE
         row["cleanup_policy"] = rules["digest"]
-        reason = local_check(repo, path, row, include_caches, rules=rules, snapshot=True)
+        reason = local_check(repo, path, row, include_caches, rules=rules, snapshot=True,
+                             entries=entries, repo_common=repo_common)
     else:
-        reason = _check_branch_only(repo, row, snapshot=True)
+        reason = _check_branch_only(repo, row, snapshot=True, entries=entries)
     if reason:
         return reason
     if default in (row["branch"], remote):
@@ -756,6 +759,8 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False, local_only=Fa
                 pass
     policy_cache = {}
     cached_refs = batch_remote_heads(repo, config["branch"], candidate_remotes) if candidate_remotes else None
+    cached_entries = registered(repo) if paths else None
+    cached_common = common(repo) if paths else None
     for path in paths:
         matches = by_path.get(path, [])
         if selected and not any(selected.intersection({i["id"], (i.get("identifier") or "").casefold()})
@@ -771,7 +776,7 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False, local_only=Fa
         reason = check_issue(item, record, path, config, policy, daemons)
         if not reason:
             reason = plan_branches(repo, config, item, record, path, row, include_caches, cached_refs=cached_refs,
-                                   policy_cache=policy_cache)
+                                   policy_cache=policy_cache, entries=cached_entries, repo_common=cached_common)
         if not reason and local_only:
             reason = merged_history_guard(repo, item, row)
         if not reason and apply:
@@ -797,6 +802,8 @@ def cleanup(home, *, issues=(), apply=False, include_caches=False, local_only=Fa
                 output["failed"].append(dict(row, reason="清理中断，请核实已完成步骤及远端状态后重新预览"))
                 break
             output["removed"].append(row)
+            if cached_entries is not None:
+                cached_entries.pop(path, None)
         else:
             output["eligible"].append(row)
     if local_only and apply:

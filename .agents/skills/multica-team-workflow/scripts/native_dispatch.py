@@ -6,6 +6,7 @@ metadata). No local mutable state file or background daemon is created or read.
 
 import argparse
 import base64
+import copy
 import hashlib
 import heapq
 import json
@@ -809,6 +810,9 @@ class NativeDispatcher:
         self._retry_tags = {}
         self._drain_started_in_pass = False
         self._work_window_notified = False
+        self._all_issues_cache = None
+        self._last_qa_tip = None
+        self._explore_intake_created = False
 
     def _compute_write_limit(self):
         if self.mode in ("qa", "qa_handoff"):
@@ -1542,11 +1546,20 @@ class NativeDispatcher:
 
     def _list_issues(self, *, include_closed=False):
         cli = getattr(self.io, "_cli", None)
-        return multica_api.paginate_issues(
-            cli if multica_api.is_real_cli(cli) else self.io.cli,
+        real = multica_api.is_real_cli(cli)
+        session = multica_api.current_session() if real else None
+        cache_epoch = (session, self.writes, session.versions["issue"] if session is not None else -1)
+        cached = getattr(self, "_all_issues_cache", None)
+        if include_closed and real and cached is not None and cached[0] == cache_epoch:
+            return copy.deepcopy(cached[1])
+        rows = multica_api.paginate_issues(
+            cli if real else self.io.cli,
             project=self.project, include_closed=include_closed, parallel_pages=True,
             statuses=None if include_closed else OPEN_STATUSES, fields=ISSUE_LIST_FIELDS,
         )
+        if include_closed and real:
+            self._all_issues_cache = (cache_epoch, copy.deepcopy(rows))
+        return rows
 
     def _issue_runs(self, issue_id, *, active=False):
         args = ["issue", "runs", issue_id]
@@ -1563,6 +1576,7 @@ class NativeDispatcher:
     def _agent_active_tasks(self, agent_id, *, first_only=False):
         tasks = []
         history = None if first_only else self._routing_history.get(agent_id)
+        # A long-running task can be older than the routing history window.
         for rows in multica_api.agent_task_pages(self.io.cli, agent_id):
             for row in rows:
                 if not isinstance(row, dict) or not row.get("id"):
@@ -3768,9 +3782,14 @@ class NativeDispatcher:
         """Keys safe to delete before writing a handoff marker, claim or merge record."""
         keep = set((extra_meta or {}).keys())
         keys = []
-        for k in ("mtw_observation_wait", "mtw_native_preflight", "mtw_human_action"):
+        for k in ("mtw_observation_wait", "mtw_native_preflight", "mtw_human_action", "mtw_native_superseded"):
             if k in meta and k not in keep:
                 keys.append(k)
+        consumed_same = bool(meta.get("mtw_ticket") and meta.get("mtw_ticket") == meta.get("mtw_consumed"))
+        if emergency or consumed_same or next_status == "done":
+            for k in ("mtw_submit_comment", "mtw_qa_reads", "mtw_qa_retry_reason"):
+                if k in meta and k not in keep:
+                    keys.append(k)
         if (extra_meta or {}).get("mtw_native_retries") == "0":
             for k in ("mtw_native_retry_run", "mtw_native_retry_until"):
                 if k in meta and k not in keep:
@@ -5516,24 +5535,43 @@ class NativeDispatcher:
             raise GitHubReadUnavailable("Invalid target branch tip SHA from GitHub")
         return sha
 
+    def _gh_compare_data(self, base_sha, head_sha):
+        gh_cache = getattr(self, "_gh_cache", None)
+        cmp_key = ("compare", base_sha, head_sha)
+        if gh_cache is not None and cmp_key in gh_cache:
+            return gh_cache[cmp_key]
+        cmp_data = self._read_github("api", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
+        if (gh_cache is not None and valid_sha(base_sha) and valid_sha(head_sha) and isinstance(cmp_data, dict)
+                and cmp_data.get("status") in ("ahead", "behind", "diverged", "identical")):
+            gh_cache[cmp_key] = cmp_data
+        return cmp_data
+
     def _gh_is_ancestor(self, base_sha, head_sha):
         if base_sha == head_sha:
             return True
+        gh_cache = getattr(self, "_gh_cache", None)
         key = ("ancestor", base_sha, head_sha)
-        if key in self._gh_cache:
-            return self._gh_cache[key]
-        cmp_data = self._read_github("api", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
+        if gh_cache is not None and key in gh_cache:
+            return gh_cache[key]
+        cmp_data = self._gh_compare_data(base_sha, head_sha)
         result = comparison_is_ancestor(cmp_data)
-        if valid_sha(base_sha) and valid_sha(head_sha):
-            self._gh_cache[key] = result
+        if gh_cache is not None and valid_sha(base_sha) and valid_sha(head_sha):
+            gh_cache[key] = result
         return result
 
     def _gh_pr_view(self, pr_num):
-        return self._read_github(
+        gh_cache = getattr(self, "_gh_cache", None)
+        key = ("pr_view", int(pr_num) if str(pr_num).isdigit() else pr_num)
+        if gh_cache is not None and key in gh_cache:
+            return copy.deepcopy(gh_cache[key])
+        data = self._read_github(
             "pr", "view", str(pr_num),
             "--repo", self.repo,
             "--json", "number,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,mergeCommit,isCrossRepository",
         )
+        if gh_cache is not None and isinstance(data, dict) and data.get("state"):
+            gh_cache[key] = copy.deepcopy(data)
+        return data
 
     def _gh_pr_checks(self, pr_num):
         if self.ci_policy["ci_mode"] == "verify-only":
@@ -5639,7 +5677,7 @@ class NativeDispatcher:
         if base_sha == head_sha:
             return []
         try:
-            cmp_data = self._read_github("api", f"repos/{self.repo}/compare/{base_sha}...{head_sha}")
+            cmp_data = self._gh_compare_data(base_sha, head_sha)
         except (AssertionError, GitHubReadUnavailable):
             return None
         if not isinstance(cmp_data, dict) or cmp_data.get("status") != "ahead":
@@ -5681,6 +5719,10 @@ class NativeDispatcher:
         return is_disjoint_drift_paths(pr_paths, drift_paths)
 
     def _gh_read_file_at_sha(self, sha, path):
+        gh_cache = getattr(self, "_gh_cache", None)
+        cache_key = ("file_at_sha", sha, path)
+        if gh_cache is not None and valid_sha(sha) and cache_key in gh_cache:
+            return copy.deepcopy(gh_cache[cache_key])
         endpoint = f"repos/{self.repo}/contents/{quote(path, safe='/')}?ref={sha}"
         for attempt in range(4):
             try:
@@ -5694,7 +5736,10 @@ class NativeDispatcher:
         if not isinstance(data, dict) or data.get("type") != "file" or not isinstance(data.get("content"), str):
             raise ValueError(f"Not a regular file at {sha}:{path}")
         raw = base64.b64decode(data["content"].encode("ascii")).decode("utf-8")
-        return json.loads(raw, object_pairs_hook=unique_keys)
+        parsed = json.loads(raw, object_pairs_hook=unique_keys)
+        if gh_cache is not None and valid_sha(sha):
+            gh_cache[cache_key] = copy.deepcopy(parsed)
+        return parsed
 
     # ------------------------------------------------------------------
     # DEV lane (Bug / Feature / Optimization / CI-repair / PR merge)
@@ -5909,7 +5954,7 @@ class NativeDispatcher:
         role, ticket = claim["role"], claim["ticket"]
         qa = role == "qa"
         action, other = ("mtw_qa_action", "mtw_human_action") if qa else ("mtw_human_action", "mtw_qa_action")
-        if (not self.runtime_home or self.dry_run or self._maintenance or self._intake_closed()
+        if (not self.runtime_home or self.dry_run or self._maintenance or not rsi_queue.allowed(self, item["id"])
                 or role not in ("dev", "review", "scan", "testcase", "qa", "verify")
                 or meta.get(action) != ticket + ":environment" or meta.get("mtw_result") != ticket + ":human"
                 or meta.get("mtw_native_retries", "0") != "0"
@@ -5945,7 +5990,7 @@ class NativeDispatcher:
 
     def _retry_environment_if_current(self, item, claim, run):
         with multica_api.uncached_reads():
-            if (self._check_control_safe_for_write() or self._maintenance or self._intake_closed()
+            if (self._check_control_safe_for_write() or self._maintenance or not rsi_queue.allowed(self, item["id"])
                     or self._issue_runs(item["id"], active=True)
                     or not self._handoff_current(item, item["status"], claim["agent"])):
                 self.report["waiting"] += 1
@@ -6071,11 +6116,10 @@ class NativeDispatcher:
 
         if plan["action"] == "wait":
             wait_kind = plan["wait"]
+            extra_wait_meta = {"mtw_native_retries": "0"}
             if meta.get("mtw_native_wait") != wait_kind:
-                if not self._has_inflight_merge_request(meta, ticket):
-                    self._release_merge_slot_if_held(ticket)
-                self._escalate_human(item, f"missing_wait_marker:{wait_kind}", ticket=ticket, consume=True)
-                return
+                extra_wait_meta["mtw_native_wait"] = wait_kind
+                self._note("healed_missing_wait_marker", issue=item["id"], wait=wait_kind)
             # Waiting for CI (or manual merge without an inflight request) must not keep holding the merge slot.
             if (pr_state == "OPEN" and not self._has_inflight_merge_request(meta, ticket)
                     and wait_kind in ("ci", "merge")):
@@ -6087,7 +6131,7 @@ class NativeDispatcher:
                 next_status="in_review",
                 next_key=next_val,
                 unassign=True,
-                extra_meta={"mtw_native_retries": "0"},
+                extra_meta=extra_wait_meta,
                 clear_meta=("mtw_candidate_files",) if pr_state == "MERGED" else (),
             )
             if pr_state == "MERGED" and self._maintenance != "handoff-only":
@@ -6339,10 +6383,24 @@ class NativeDispatcher:
                         if not mt:
                             raise ValueError("Missing commit tree")
                         commit_tree, merged_tree = ct, mt
-                        if ct != mt:
-                            file_overlap = self._gh_merge_file_overlap(base, commit, ct, mt, data.get("parents"))
                     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                         self._note("merge_evidence_unavailable", issue=iid, error=type(exc).__name__)
+                    else:
+                        if ct != mt:
+                            try:
+                                file_overlap = self._gh_merge_file_overlap(base, commit, ct, mt, data.get("parents"))
+                            except ValueError as exc:
+                                now_ts = int(self.io.now().timestamp())
+                                since = self._observation_since(item, "merge_file_evidence_pending", None, now_ts)
+                                if since is not None and now_ts - since >= MERGE_OBSERVATION_SECONDS:
+                                    # Persistent deterministic tree/parent anomalies (e.g. multi-commit rebase or
+                                    # oversized >100k tree) cannot prove disjointness; route to stage-2 instead of deadlocking.
+                                    file_overlap = True
+                                    self._note("merge_overlap_fallback_stage2", issue=iid, error=type(exc).__name__)
+                                else:
+                                    self._note("merge_evidence_unavailable", issue=iid, error=type(exc).__name__)
+                            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                                self._note("merge_evidence_unavailable", issue=iid, error=type(exc).__name__)
             plan = post_merge_plan(
                 pr_state="MERGED",
                 base=base,
@@ -6458,7 +6516,7 @@ class NativeDispatcher:
         if ci_res == "reject":
             self._release_merge_slot_if_held(meta.get("mtw_ticket", ""))
             attempts = parse_attempt(labels_set) + 1
-            if attempts >= POLICY["failure_budget"]:
+            if attempts >= POLICY["failure_budget"] + attempt_grant(meta):
                 self._escalate_human(item, "ci_reject_budget_exhausted")
             else:
                 return self._complete_handoff(
@@ -7039,8 +7097,26 @@ class NativeDispatcher:
                 status = item.get("status")
                 stages = labels_set & STAGE_LABELS
                 if len(stages) > 1:
-                    self._escalate_human(item, "conflicting_stage_labels")
-                    continue
+                    next_parts = str(meta.get("mtw_next") or "").split("|", 2)
+                    ticket = meta.get("mtw_ticket")
+                    kept = next_parts[1] if len(next_parts) == 3 else None
+                    stale = stages - {kept}
+                    repaired = dict(item, labels=[lab for lab in item["labels"] if lab["name"] not in stale])
+                    if (kept not in stages or not parse_ticket(ticket) or ticket != meta.get("mtw_consumed")
+                            or not self._matches_next(repaired, ticket, meta["mtw_next"])):
+                        self._escalate_human(item, "conflicting_stage_labels")
+                        continue
+                    with multica_api.uncached_reads():
+                        if not self._handoff_current(item, status, None):
+                            continue
+                        for label in sorted(stale):
+                            self._remove_label(item["id"], label)
+                        if not self._handoff_current(repaired, status, None):
+                            continue
+                    item = repaired
+                    labels_set = issue_labels(item)
+                    stages = {kept}
+                    self._note("healed_conflicting_stage_labels", issue=item["id"], kept=kept, removed=sorted(stale))
                 stage = next(iter(stages), None)
 
                 if stage == "mtw:verify:stage-1" and self._verification_blocker(item, escalate_ci_stale=True):
@@ -8161,9 +8237,19 @@ class NativeDispatcher:
         iid = item["id"]
         meta = issue_meta(item)
         ticket = meta.get("mtw_auto_deploy_ticket")
+        if not parse_ticket(ticket) or ticket != meta.get("mtw_ticket"):
+            return
         claim = parse_json_str(meta.get("mtw_native_claim"))
-        if (not ticket or not isinstance(ticket, str) or ticket != meta.get("mtw_ticket")
-                or ticket != meta.get("mtw_consumed") or meta.get("mtw_result") != ticket + ":awaiting_deploy"
+        item_labels = issue_labels(item)
+        allowed_explore_labels = (
+            EXPLORE_LABELS | SOURCE_LABELS | {NEED_HUMAN_LABEL, CREATOR_ROUTE_LABEL}
+            | {lbl for lbl in item_labels if ATTEMPT_RE.fullmatch(lbl)}
+        )
+        ha = meta.get("mtw_human_action")
+        active_human_action = bool(
+            ha and (not isinstance(ha, str) or not parse_ticket(ha.partition(":")[0]) or ha.startswith(ticket + ":"))
+        )
+        if (ticket != meta.get("mtw_consumed") or meta.get("mtw_result") != ticket + ":awaiting_deploy"
                 or meta.get("mtw_native_scope") != self.scope or meta.get("mtw_native_wait") != "deploy"
                 or not isinstance(claim, dict) or claim.get("ticket") != ticket or claim.get("role") != "qa"
                 or not claim.get("run_id") or item.get("creator_type") != "agent"
@@ -8171,9 +8257,9 @@ class NativeDispatcher:
                 or item.get("blocked_count")
                 or item.get("status") not in ("todo", "in_progress", "blocked")
                 or item.get("assignee_id") not in (None, self.tech_lead)
-                or not (is_explore_labels(issue_labels(item)) and NEED_HUMAN_LABEL in issue_labels(item)
-                        and issue_labels(item) <= (EXPLORE_LABELS | {NEED_HUMAN_LABEL, "mtw:attempt:0", ISSUE_BUG_SOURCE_LABEL}))
-                or "mtw_human_action" in meta or str(meta.get("mtw_qa_action", "")).startswith(ticket + ":")
+                or not (is_explore_labels(item_labels - {NEED_HUMAN_LABEL}) and NEED_HUMAN_LABEL in item_labels
+                        and item_labels <= allowed_explore_labels)
+                or active_human_action or str(meta.get("mtw_qa_action", "")).startswith(ticket + ":")
                 or self._qa_repair_pending(item) or rsi_queue.PENDING in meta
                 or meta.get("mtw_native_handoff") or self.dry_run or self._maintenance):
             return
@@ -8609,6 +8695,19 @@ class NativeDispatcher:
                 or self.writes >= self.write_limit or self._maintenance or self._exploration_closed()
                 or self._control_meta.get("mtw_native_qa_session") or self.report.get("quota_recovery_pending")):
             return
+        qa_health = parse_json_str(self._control_meta.get("mtw_native_qa_health"))
+        if isinstance(qa_health, dict):
+            qa_utc = parse_iso(qa_health.get("utc"))
+            if qa_utc is not None and 0 <= (self.io.now() - qa_utc).total_seconds() < 1500:
+                if qa_health.get("deployment_wait") or qa_health.get("qa_catalog_error"):
+                    return
+                idle_tip = qa_health.get("idle_tip")
+                if valid_sha(idle_tip):
+                    try:
+                        if self._gh_branch_tip() == idle_tip:
+                            return
+                    except GitHubReadUnavailable:
+                        pass
         # Pool inspection can be skipped on an entirely empty dispatch queue.
         if not self._pool_status:
             self._inspect_pools()
@@ -8655,6 +8754,7 @@ class NativeDispatcher:
             self._note("unified_intake_pending_existing")
             return
         tip = self._gh_branch_tip()
+        self._last_qa_tip = tip
         drafts = self._collect_probe_drafts(tip, open_issues, qa_items)
         probe_count = len(drafts)
         explore_slots = self._explore_slots(open_issues, qa_items)
@@ -8717,6 +8817,7 @@ class NativeDispatcher:
             percent = parse_explore_percent(self._control_meta.get(EXPLORE_PERCENT_KEY))
             self._note("explore_scaled", percent=percent, eligible=eligible, kept=keep)
         if drafts:
+            self._explore_intake_created = True
             self._create_explore_intake_carrier(drafts=drafts, tip=tip)
 
     def _settle_and_dispatch_explore_items(self, open_issues, qa_items, creation_clear, pending):
@@ -8736,12 +8837,17 @@ class NativeDispatcher:
         if not previous and ((self.repository, self.branch) != qa_paths.DOKI or not path
                              or path["profile"] == "guest" or claim.get("isolated_case")):
             return self._handle_terminal_without_result(item, claim, run)
-        daemon = self._runtimes_by_id.get(run.get("runtime_id"), {}).get("daemon_id")
+        # An agent can move after the run. Only the run's runtime proves the original machine.
+        runtime_id = run.get("runtime_id")
+        daemon = runtime_id and self._runtimes_by_id.get(runtime_id, {}).get("daemon_id")
+        if not daemon:
+            self._blocked_handoff(item, "qa_resume_machine_unknown")
+            return
         if previous and claim.get("qa_restart") is True:
             target = self._qa_restart(item, previous)
             if target and target["agent"] == claim["agent"] and target["daemon"] == daemon:
                 previous = None
-        if not daemon or (previous and (previous["agent"] != claim["agent"] or previous["daemon"] != daemon)):
+        if previous and (previous["agent"] != claim["agent"] or previous["daemon"] != daemon):
             self._blocked_handoff(item, "qa_resume_machine_unknown")
             return
         # Replay a partially written handoff once. A new ticket after manual release starts a new budget.
@@ -9809,6 +9915,9 @@ class NativeDispatcher:
             health["qa_waits"] = {k: len(v) for k, v in self.report.get("qa_waits", {}).items()}
             gaps = self.report.get("qa_gaps", {})
             health.update(qa_gap_count=len(gaps), qa_gaps=dict(list(gaps.items())[:10]))
+            if (self.mode == "qa" and valid_sha(self._last_qa_tip) and not self._explore_intake_created
+                    and not self.report.get("dispatched") and not self.report.get("eligible")):
+                health["idle_tip"] = self._last_qa_tip
         else:
             health["dev_bypasses"] = self._dev_bypasses
         health["recoveries"] = {}
@@ -9846,6 +9955,10 @@ class NativeDispatcher:
 
     def run(self):
         started = time.perf_counter()
+        self._gh_cache.clear()
+        self._all_issues_cache = None
+        self._last_qa_tip = None
+        self._explore_intake_created = False
         ws_token = multica_api.workspace_id.set(self.workspace)
         prof_token = multica_api.profile.set(self.config.get("profile") or None)
         try:

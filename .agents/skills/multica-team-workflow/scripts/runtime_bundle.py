@@ -109,8 +109,18 @@ def _files(root, *, use_cache=True):
     if use_cache:
         if root_path not in _SOURCE_CACHE and len(_SOURCE_CACHE) >= 8:
             _SOURCE_CACHE.pop(next(iter(_SOURCE_CACHE)))
-        _SOURCE_CACHE[root_path] = (sig_key, dict(result))
+        _SOURCE_CACHE[root_path] = (sig_key, dict(result), _version(result))
     return result
+
+
+def _files_and_version(root, *, use_cache=True):
+    root_path = Path(root)
+    files = _files(root_path, use_cache=use_cache)
+    if use_cache:
+        cached = _SOURCE_CACHE.get(root_path)
+        if cached and len(cached) >= 3 and cached[1] == files:
+            return files, cached[2]
+    return files, _version(files)
 
 
 def _version(files):
@@ -159,8 +169,8 @@ def installed_home(script):
 def runtime_scripts(home, *, apply, source=SOURCE, import_env=None, expected_version=None):
     """Preview only computes the path. Publish complete trees by same-volume rename."""
     releases = Path(home).absolute() / "releases"
-    files = _files(source, use_cache=expected_version is None)
-    version = _version(files)
+    use_cache = expected_version is None
+    files, version = _files_and_version(source, use_cache=use_cache)
     if expected_version is not None and version != expected_version:
         raise ValueError("运行代码与已验证版本不符")
     target = releases / version

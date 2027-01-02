@@ -445,26 +445,37 @@ def load_general_config(home, *, raise_on_decrypt_error=False):
             or not all(app[k] for k in ("app_id", "app_secret", "chat_id"))
             or any(str(app[k]).strip().lower().startswith("env:") for k in ("app_id", "app_secret", "chat_id"))):
         return None
-    if app["app_secret"].startswith("dpapi:"):
+    raw_secret = app["app_secret"]
+    if raw_secret.startswith("dpapi:"):
         try:
-            app["app_secret"] = dpapi_decrypt(app["app_secret"][6:]).strip()
+            decrypted_secret = dpapi_decrypt(raw_secret[6:]).strip()
         except ValueError:
             if raise_on_decrypt_error:
                 raise
             return None
-        if not app["app_secret"]:
+        if not decrypted_secret:
             if raise_on_decrypt_error:
                 raise ValueError("Empty decrypted DPAPI app_secret")
             return None
+    else:
+        decrypted_secret = raw_secret.strip()
     try:
-        credentials = resolve_app_credentials(config)
+        base_url = _validate_url(app["base_url"], "app.base_url")
     except ValueError:
         if raise_on_decrypt_error:
             raise
         return None
-    if not credentials or not credentials["chat_id"]:
+    app_id = str(app["app_id"]).strip()
+    chat_id = str(app["chat_id"]).strip()
+    if not (app_id and decrypted_secret and chat_id):
         return None
-    config["app"] = credentials
+    config["app"] = {
+        "app_id": app_id,
+        "app_secret": decrypted_secret,
+        "chat_id": chat_id,
+        "receive_id_type": app["receive_id_type"],
+        "base_url": base_url,
+    }
     return config
 
 
@@ -1533,13 +1544,13 @@ class FeishuNotifier:
             with nullcontext():
                 _write_merged()
             return
-        for attempt in range(5):
+        for attempt in range(8):
             try:
                 with installation_lock(self.state_path.parent / "feishu-state", "feishu notify state"):
                     _write_merged()
                 return
             except ValueError as exc:
-                if (attempt < 4 and isinstance(exc.__cause__, OSError)
+                if (attempt < 7 and isinstance(exc.__cause__, OSError)
                         and "Another administrator operation owns" in str(exc)):
                     time.sleep(0.05 * (attempt + 1))
                     continue

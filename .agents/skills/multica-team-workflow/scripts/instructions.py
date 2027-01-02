@@ -173,72 +173,58 @@ def template(name: str) -> str:
         content += ("drain 期间停止探索新问题和建单，继续正常调度已有工单直至完成。"
                     "若返回 work_window_paused 且含 drain，汇报总数和 deferred 的每个工单号及原因，明确这些工单未完成。\n")
     if name == "multica-devbot-fixer":
-        content += AUTHORIZATION_LIFECYCLE_HINT + "提审前覆盖该用例，记录命令与结果。\n"
-        content += ("\n功能单建树前按 acceptance_preparation 填树外 JSON，preflight 加 --acceptance-file，缺资源恢复后更新，缺失不得提审。"
-                    "移动端验收按已确认的阶段登记。合入前所需环境填 resources，验收步骤填 criteria；"
-                    "已明确同意后置的项目才填 post_merge，保留待验条件、负责人和可追踪位置。"
+        content += AUTHORIZATION_LIFECYCLE_HINT + "提审前覆盖并记命令与结果。\n"
+        content += ("\n功能单建树前按 acceptance_preparation 填树外 JSON，preflight 加 --acceptance-file，缺资源恢复后更新，缺失禁提审。"
+                    "移动端按已确认阶段登记：合入前所需环境填 resources、步骤填 criteria；已明确同意后置的项目才填 post_merge（含条件、负责人与追踪位置）。"
                     + RESOLUTION_HINT + "\n")
         content += (
-            "优化单既有失败按 differential_format 加 --baseline-report 和 --expected-tree TREE，列完整明细及树外证据。"
-            "必测及差分均过报 review，新增或恶化先修复。下载故障 outcome=retry 留日志报 retry。缺证补测，禁删报告重试。\n"
-            '\nWindows 上定向运行 pytest 且用例将生成嵌套临时文件时，在首次调用加 --basetemp "<短路径>"。'
-            "使用受管临时区内本次调用独占的短路径，保留原用例和断言。"
-            "\n定向自测后用 dev_checks.py 跑标准门禁。改共享工具或处理 [基线回归] 单先 git grep 调用方并复测。"
-            "处理 [基线回归] 单且本机 OS 与复测环境不同时，先在 BASE 核实本机可复现同特征失败并确认是否涉及 OS 专属路径/API，在提审说明中写明平台无关性依据。"
-            "依项目锁文件选工具，禁混用包管理器覆盖依赖。Windows 工作树仅用 Windows Git。"
-            "性能优化单可将可复现 A/B 基准脚本留在树外或评论给出最小复现命令，便于 Verify 审计后直接复跑。"
-            "若本单改动了应用启动方式、端口、环境变量、迁移/seed 或核心端到端入口且仓库存在 .mtw/verify/SKILL.md，同步更新 .mtw/verify/（严禁写入凭据或弱化已有验证路径）。"
-            "若本地验收依赖另备的发行登记或公开素材映射，在提审评论绑定候选 TREE，注明隔离夹具版本、公开映射来源、Verify 可访问的脱敏文件或零 dotenv 的复建步骤，以及预期进场信号。"
-            "合并只读命令，等待时勿发空进度。\n"
+            "优化单既有失败按 differential_format 加 --baseline-report 与 --expected-tree TREE 附完整明细及树外证据；"
+            "必测及差分均过报 review，新增/恶化先修；下载故障留日志报 retry，缺证补测禁删报告重试。\n"
+            '\nWindows 上定向运行 pytest 且生成嵌套临时文件时，首次加 --basetemp "<短路径>"（受管临时区内本次调用独占短路径，保留原用例和断言）。'
+            "\n定向自测后用 dev_checks.py 跑标准门禁。改共享工具或 [基线回归] 单先 git grep 调用方复测；"
+            "本机 OS 与复测环境不同时，先在 BASE 复现同特征失败并核实是否涉及 OS 专属路径/API，提审写明平台无关性依据。"
+            "依锁文件选工具禁混用包管理器；Windows 树仅用 Windows Git；性能单留树外或评论最小 A/B 基准命令供 Verify 复跑。"
+            "改启动/端口/环境变量/迁移/seed/E2E 入口且有 .mtw/verify/SKILL.md 时同步更新 .mtw/verify/（禁写凭据或弱化验证）。"
+            "本地验收依赖发行登记或公开素材映射时，提审评论绑定 TREE，注明夹具版本、公开映射来源、脱敏文件或零 dotenv 的复建步骤及进场信号。"
+            "合并只读命令，勿发空进度。\n"
         )
     if name == "multica-reviewbot-reviewer":
-        content += AUTHORIZATION_LIFECYCLE_HINT + "批准前核对候选测试与实测证据，疑点按定向测试预算核验。\n"
-        content += "\n沿用 acceptance 与 rework_checklist；submit reject 必须加 --checklist-file，按 rework_report 一次列全已知阻塞、相邻入口及未测范围，同类失败沿用原 ID。\n"
+        content += AUTHORIZATION_LIFECYCLE_HINT + "批准前核对候选测试与实测证据，疑点定向核验。\n"
+        content += "\n沿用 acceptance 与 rework_checklist；submit reject 须加 --checklist-file（rework_report）一次列全阻塞、相邻入口与未测范围，同类沿用原 ID。\n"
         content += (
-            "优化单指定套件有失败时，核对 mtw_differential、候选和 Dev 两轮逐项明细，检查原始断言、未执行路径和覆盖范围。"
-            "不因无关且稳定的既有失败退回。漏项、弱化、新增、恶化或证据不足报 reject，独立复测交 Verify。\n"
-            "\n静态读 diff 为主，复现疑点仅跑定向单测，单次不超 60 秒。扩展回归及性能对照交 Verify。Windows 工作树仅用 Windows Git。"
-            "若候选差异修改了 .mtw/verify/，重点核查不得写入凭据、不得删除或弱化已有验证路径以绕过门禁。"
-            "审查 [基线回归] 单时，若失败属平台无关的业务逻辑或单测预期且已在当前 OS 的 BASE 复现并修复，勿要求一阶段 Verify 跨 OS 复测原单复测环境中的宿主机；仅确属 OS 专属缺陷时才要求原 OS 复测。"
-            "合并只读命令，等待时勿发空进度。\n"
+            "优化单套件有失败时核 mtw_differential、候选与 Dev 两轮明细、原断言及覆盖；不因无关稳定既有失败退回，漏项/弱化/新增/恶化/缺证报 reject，独立复测交 Verify。\n"
+            "\n静态读 diff 为主，疑点仅跑定向单测（单次不超 60 秒）；扩展回归与性能交 Verify；Windows 树仅用 Windows Git。"
+            "修改 .mtw/verify/ 严查禁写凭据、禁删改弱化验证路径。"
+            "[基线回归] 单属平台无关逻辑/单测预期且已在当前 OS BASE 复现修复时，勿要求一阶段 Verify 跨 OS 复测原单复测环境中的宿主机；仅确属 OS 专属缺陷时才要求原 OS 复测。"
+            "合并只读命令，勿发空进度。\n"
         )
     if name == "multica-verifybot-gatekeeper":
         failures = "、".join(f"{stage} → {outcome}" for stage, outcome in work_handoff.VERIFY_FAILURES.items())
         content += f"\n{failures}，均附 --checklist-file 树外 JSON（rework_report）。"
-        content += ("\n分目标留日志。finalize 返 reported=false 且仅缺回执/报告时，核本人活动票据、计划目标未变、无必测失败与写入后，"
-                    "可安全补齐检查/回放/报告再 finalize 一次；禁复用旧回执或重报。"
-                    "本地回执无时长 TTL，绑定当前 mtw_native_preflight、checks.json 及日志摘要（勿改原日志）；"
-                    "重跑 preflight 会刷新它并使旧回执失效，故 stage-1 切勿在 run-checks 与 finalize 间再 preflight。"
-                    "遇 missing_or_stale_check_receipt 时按上规换新 --evidence-dir 重跑一次 run-checks 再立即 finalize，禁伪造回执。"
-                    "stage-1/2 非 ready 即停；stage-2 原工作树逐目标完整检查，stage2-target ready 核 target/tree，"
-                    "有 replay 先回放回读，身份/计划变即停。"
-                    "stage-1 preflight/stage2-plan 含 threads，缺漏或截断才补读。人工专项核完整 SHA/tree、原命令、原生平台及全过无跳过日志；须匹配目标，漂移补验，标准检查/replay 必跑。"
-                    "返回 stop_immediately=true 或 stale_ownership=true 时立即静默退出，禁读源码、复查工单或发长评。"
-                    "stage-2 遇疑似上游引入的 run-checks 失败加 --allow-upstream-baseline 核对 merged^1，"
-                    "同特征则 finalize --baseline-report（base=parent）建跟踪单并通过，勿报 human。"
-                    "禁丢弃 stderr（禁 2>$null）。"
-                    "报告写树外文件随 --comment-file 发布（可用 {{MTW_BASELINE_ISSUE}} 占位），写入后禁重报。"
-                    "勿跨系统混用构建产物。"
-                    "性能单审计并复跑 Dev 只读基准。"
-                    "扩展失败先单次复跑并用 git archive 导出完整 BASE 树对照：BASE 过而候选败报 reject/regression；"
-                    "testcase 一阶段属测试自身缺陷（含选择器/等待错误）留证报 reject 退回，缺权限/环境/决策仍停。"
-                    "二阶段同特征走 --baseline-report；等待勿发多余回合。"
-                    "补测勿与构建、安装或标准门禁重叠。按 ready 返回的 acceptance_retry 隔离波动。"
-                    "report-failure --outcome human 附 --human-action access（缺授权）、decision（业务）、workspace（工作树）或 environment（环境）。"
-                    "[基线回归]（MTW_BASELINE / mtw:source:verifybot）单的一阶段复验绑定登记工作树，无法跨 OS 切换主机；"
-                    "若原失败属平台无关的业务逻辑或单测预期问题，在当前 OS 核实完整 BASE 复现同特征失败且候选修复通过（含标准检查），"
-                    "注明跨 OS 复验范围即可 finalize，不得仅因宿主机 OS 与复测环境不同而报 human；"
+        content += ("\n分目标留日志。finalize 返 reported=false 且仅缺回执/报告时，核活动票据、目标未变、无必测失败与写入后补齐并再 finalize 一次；禁复用旧回执或重报。"
+                    "本地回执无时长 TTL，绑定 mtw_native_preflight、checks.json 及日志摘要（勿改原日志）；"
+                    "重跑 preflight 会刷新它并使旧回执失效，故 stage-1 切勿在 run-checks 与 finalize 间再 preflight；"
+                    "遇 missing_or_stale_check_receipt 时换新 --evidence-dir 重跑一次 run-checks 再立即 finalize，禁伪造回执。"
+                    "stage-1/2 非 ready 即停；stage-2 原树逐目标检查，stage2-target ready 核 target/tree，有 replay 先回放回读，身份/计划变即停。"
+                    "stage-1 preflight/stage2-plan 含 threads，缺漏才补读。人工专项核完整 SHA/tree、原命令、原生平台及无跳过全绿日志（漂移补验），标准检查/replay 必跑。"
+                    "返 stop_immediately=true 或 stale_ownership=true 立即静默退出，禁读源码、复查或发长评。"
+                    "stage-2 疑上游失败加 --allow-upstream-baseline 核 merged^1，同特征则 finalize --baseline-report（base=parent）建单通过勿报 human。"
+                    "禁丢 stderr（禁 2>$null）；报告写树外随 --comment-file 发布（支持 {{MTW_BASELINE_ISSUE}}），写后禁重报；禁跨系统混用产物；性能单审计复跑 Dev 基准。"
+                    "扩展失败先复跑一次并用 git archive 导 BASE 对照：BASE 过候选败报 reject/regression；"
+                    "testcase 一阶段测试自身缺陷留证报 reject，缺权限/环境/决策仍停；二阶段同特征走 --baseline-report；等待勿多发回合。"
+                    "补测勿与构建、安装或标准门禁重叠，按 acceptance_retry 隔离波动。"
+                    "report-failure --outcome human 附 --human-action access|decision|workspace|environment。"
+                    "[基线回归]（MTW_BASELINE / mtw:source:verifybot）一阶段绑定登记树，无法跨 OS 切换主机；"
+                    "属平台无关的业务逻辑或单测预期问题时，当前 OS 核 BASE 复现同特征失败且候选及标准检查通过后注明范围 finalize，不得仅因宿主机 OS 与复测环境不同报 human；"
                     "若失败确属 OS 专属行为或无法在当前 OS 的 BASE 复现相同失败，仍保留证据报 human。"
-                    "仅 stage-1/2 需运行态/UI/E2E 且返回 verify_skill 时读 .mtw/verify/SKILL.md（deliver/ci/单测禁读），"
+                    "仅 stage-1/2 需运行态/UI/E2E 且返 verify_skill 时读 .mtw/verify/SKILL.md（deliver/ci/单测禁读），"
                     "其零 .env/合成账号/临时目录隔离步骤在 task_recipes 为空时可直接执行（禁触实站/真号/凭据，勿因此报 human），"
-                    "按 Launch→Doctor→Drive→Evidence→Cleanup 留证树外；漂移记【Verify Skill 漂移】禁私改弱化，阻必测再报 human。"
-                    "隔离栈运行态偶发未复现 5xx 先查隔离栈脱敏前后端日志，区分真实后端异常与 代理 keep-alive 竞态；"
-                    "禁止弱化门禁或放过可复现/含后端异常的失败；若候选复跑与 BASE 均稳过且后端无异常，留证报 --outcome retry 冷却复验，勿首轮直报 human。\n")
-        content += ("\n项目专项仅按 ready preflight/stage2-target 的 task_recipes 执行，"
-                    "禁按标题/正文/旧评自选，不授额外权限；仍须标准检查、身份核验与独立验收，票据/候选/目标变须重取禁复用。\n")
-        content += ("涉及移动端真机时，沿用当前工单已确认的 post_merge，逐项回报待验状态、负责人和追踪位置。"
-                    "回填部署 SHA/run、完整包及设备版本时须有对应实测证据。模拟通过不能替代真机签收，"
-                    "合入前必测仍须通过。阶段未确认时沿用原验收并指出待确认项。\n")
+                    "按 Launch→Doctor→Drive→Evidence→Cleanup 留证树外；漂移记【Verify Skill 漂移】禁私改弱化，阻必测报 human。"
+                    "隔离栈偶发未复现 5xx 查隔离栈脱敏前后端日志区分后端异常与 keep-alive 竞态；"
+                    "禁止弱化门禁或放过可复现/含后端异常的失败；候选复跑与 BASE 均稳过且无后端异常时留证报 --outcome retry 冷却复验，勿首轮直报 human。\n")
+        content += "\n项目专项仅按 ready preflight/stage2-target 的 task_recipes 执行，禁按标题/正文/旧评自选，不授额外权限；仍须标准检查与独立验收，票据/目标变须重取。\n"
+        content += ("移动端真机沿用当前工单已确认的 post_merge 回报待验状态、负责人与追踪位置；"
+                    "回填部署 SHA/run、完整包及设备版本须附实测证据；模拟通过不能替代真机签收，合入前必测仍须通过；未确认时沿用原验收并列待决项。\n")
         content += "下列排查仅适用于 stage-1 和 stage-2 未上报结果的验收。" + RECOVERY_POLICY
     if name == "multica-qabot-runner":
         content = (
@@ -550,7 +536,7 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
         return _render_qa(
             '核对目标派单 SHA 与受管本地版本，再确认 catalog_sha 与 deployed_sha 一致且为完整 SHA。'
             '若版本更新，核对原票用例和 0005 迁移在两版之间是否有变更，并解释验证范围。\n'
-            'python "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
+            'python "{{scripts}}isolated_qa.py" --repo-dir "{{repo}}" '
             '--case pack-seed-migration --expected-sha DEPLOYED_SHA\n'
             '回读 result.json 中两个参数场景、DATABASE_URL 保持及 SQLite 连接关闭的结果。'
             '单列 GREYSTONE 主键冲突和冲突后原记录保留证据。'
@@ -562,7 +548,7 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
     if key == qa_paths.MIGRATION_GUIDANCE and claim.get("supplemental_case") == key:
         return _render_qa(
             '先核验本地 catalog_sha 与 deployed_sha 均为同一完整 SHA，再运行\n'
-            'python "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
+            'python "{{scripts}}isolated_qa.py" --repo-dir "{{repo}}" '
             '--case remote-migration-guidance --expected-sha DEPLOYED_SHA\n'
             '在凭据排除的临时快照中安装锁定的 Python 依赖，使用独立 SQLite 执行原票的十个 pytest 文件、'
             '两项上游 Node kill-port 用例及 README 的 Alembic 首启与 PACK_FIXTURE_DIR 验证。'
@@ -573,7 +559,7 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
     if key == qa_paths.DEV_QA_PAIRED_GRANTS and claim.get("supplemental_case") == key:
         return _render_qa(
             '先确认本地 catalog_sha 与 deployed_sha 均为同一完整 SHA，再运行\n'
-            'python "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
+            'python "{{scripts}}isolated_qa.py" --repo-dir "{{repo}}" '
             '--case dev-qa-paired-grants --expected-sha DEPLOYED_SHA\n'
             '回读 result.json，核对配对与设备授权 5 项、H5 权限 3 项及 SQLite 隔离、禁网、禁子进程证据。'
             '分别记录预期 HTTP 拒绝、故障注入与恢复。若原 Node 回执与本次 SHA 不同，'
@@ -586,7 +572,7 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
     if key == qa_paths.H5_PACKAGE_VALIDATION and claim.get("supplemental_case") == key:
         return _render_qa(
             '核验受管本地 catalog_sha 与 deployed_sha 为同一完整 SHA，然后运行 '
-            '\npython "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
+            '\npython "{{scripts}}isolated_qa.py" --repo-dir "{{repo}}" '
             '--case h5-package-validation --expected-sha DEPLOYED_SHA --package-preview\n'
             '记录 HTML 与 ZIP 原始文件字节、上传摘要、超出条目或解包大小后的 422、作品列表及恢复结果。'
             'Windows 文件锁仅供单进程合成夹具。另保留同 SHA CLI 请求记录。核对 http_verified 和 browser_verified，'
@@ -609,7 +595,7 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
     if key == qa_paths.H5_PHONE_LOBBY and claim.get("supplemental_case") == key:
         return _render_qa(
             '核验受管本地 catalog_sha 与 deployed_sha 为同一完整 SHA，然后运行 '
-            '\npython "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
+            '\npython "{{scripts}}isolated_qa.py" --repo-dir "{{repo}}" '
             '--case h5-phone-lobby --expected-sha DEPLOYED_SHA\n'
             '记录后端与两个前端文件的用例结果，以及四类合成身份、续租、技术授权吊销、初审角色撤销和重授、运营下架。'
             '分别判读三阶段回执；后端读取 pytest、collected，浏览器读取 browser_collected 与逐场景 status、last_stage。'
@@ -626,7 +612,7 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
     if key == qa_paths.CABINET_PUBLIC_CATALOG and claim.get("supplemental_case") == key:
         return _render_qa(
             '先核验本地 catalog_sha 与 deployed_sha 均为同一完整 SHA，再运行 '
-            '\npython "{{scripts}}/isolated_qa.py" --repo-dir "{{repo}}" '
+            '\npython "{{scripts}}isolated_qa.py" --repo-dir "{{repo}}" '
             '--case cabinet-public-catalog --expected-sha DEPLOYED_SHA\n'
             '读取 cabinet_proof 中全新库、普通旧库、预建空卡表及停用 observe 样本各两次 GET 的状态和目录 ID。'
             '在同 SHA 的受管网页中新开匿名浏览器上下文，进入可匿名游玩的剧本页面并等待动作目录 GET 完成。'
@@ -698,48 +684,42 @@ def worker_template(skill: str, role: str, *, qa_surface: str = "web", doki=Fals
             if role == "dev":
                 parts[0] = parts[0].replace(
                     "缺命名即停。",
-                    "若尚未登记且 needs_english_slug 为 true，先将工单标题意译为简短英文 kebab-case，执行 "
+                    "未登记且 needs_english_slug=true 时，将标题意译为简短英文 kebab-case 执行 "
                     'python "__SCRIPTS__/issue_workspace.py" --issue ISSUE_UUID --slug "<英文slug>"'
-                    "（有 identifier 加 --identifier IDENTIFIER，有 regression_pr 加 --after-pr PR）"
-                    "生成纯英文、总长不超 80 的 workspace_names；禁止使用中文目录或分支名。缺命名即停。",
+                    "（含 identifier 加 --identifier IDENTIFIER，含 regression_pr 加 --after-pr PR）"
+                    "生成纯英文<=80字符的 workspace_names（禁用中文名）。缺命名即停。",
                 )
             if role == "review":
-                parts[0] += "\n一次写清结论、风险和证据，不凑字数。git fetch 临时网络或 TLS 超时重试一次，仍超时报 retry。\n"
+                parts[0] += "\n一次写清结论、风险与证据；git fetch 网络/TLS 超时复试一次，仍超时报 retry。\n"
             parts.append(
-                "人工请求标明【需要人工】和复验方法，附 --human-action CODE 写回读 mtw_human_action=TICKET:CODE。"
-                "缺授权用 access，业务裁决用 decision，工作树归属或数据风险用 workspace，节点环境故障用 environment。"
+                "人工请求标【需要人工】与复验法，附 --human-action CODE（mtw_human_action=TICKET:CODE：授权 access、业务 decision、工作树/数据风险 workspace、环境故障 environment）。"
             )
         else:
             parts.append(
-                "按 P0 核心/鉴权/计费、P1 重要、P2 边缘顺序，前 60% 调用预算优先核心验收。必测全过且临近软限时记录次要未展开项，按草案情况收尾。"
-                "预留至少 2 张截图读取预算复证异常或版本变化，禁超限。SHA 漂移且读图耗尽（qa_budget_exhausted）导致无法复证，无权限、账号、计费或决策阻塞时，"
-                "原单记旧/新 SHA、进度、复现路径和待复证异常，提交 --outcome retry（mtw_result=TICKET:retry）由 Dispatch 续票。"
-                "禁止仅为了签新票而报 human，禁凭旧图判通过或提未复证缺陷。续测耗尽优先交 RSI，无可用 RSI 时超重试上限仍自动转人工。"
-                "续票先读上轮评论，直奔疑似异常在最新部署 SHA 复证，再补关键未测项。"
-                "retry 在【QA 续测】写卡点、脱敏证据、处理人和复验条件。按实测附 --qa-retry-reason "
-                + ("save_read（存档读取失败）、story_load（剧本加载失败）、" if doki else "")
-                + "version_drift（版本漂移）或 service_timeout（请求超时），不匹配则省略。"
-                + ("仅当 claim.qa_restart_reason 与本次原因一致，且同 SHA 的 .mtw/qa/cases.json 中 routing.restart 允许本路径，"
-                   "且确认历次未进入游戏、未写入、无需原账号或进度，先关闭浏览器再附 --qa-restart-safe。无法确认则省略。" if doki else "")
+                "按 P0 核心/鉴权/计费、P1 重要、P2 边缘顺序，前 60% 预算优先核心，必测全过临近软限记次要未展开项收尾。"
+                "预留至少 2 张截图读取预算复证异常或版本变化，禁超限。SHA 漂移且读图耗尽（qa_budget_exhausted）无权限/账号/计费/决策阻塞时，"
+                "原单记旧/新 SHA、进度、路径与待复证项，提交 --outcome retry（mtw_result=TICKET:retry）由 Dispatch 续票；"
+                "禁止仅为了签新票而报 human，禁凭旧图判过或提未复证缺陷（续测耗尽交 RSI，无 RSI 时超重试上限仍自动转人工）。"
+                "续票读上轮评论，直奔疑似异常在最新部署 SHA 复证再补未测项。"
+                "retry 在【QA 续测】写卡点、脱敏证据、处理人与复验条件，按实测附 --qa-retry-reason "
+                + ("save_read、story_load、" if doki else "")
+                + "version_drift 或 service_timeout（不符省略）。"
+                + ("仅 claim.qa_restart_reason 一致、同 SHA .mtw/qa/cases.json routing.restart 允许，且历次未进游戏/未写入/无需原号或进度时，关浏览器附 --qa-restart-safe（存疑省略）。" if doki else "")
                 + "测试站部署接口短暂 502/503/超时先稍候复试一次，发布滚动期间按 awaiting_deploy 处理而非报 human。"
             )
         if role in ("dev", "review"):
             submit_hint = "（review 附 --base BASE --expected-tree TREE）" if role == "dev" else ""
             parts.append(
-                "统一入口，禁止手写 metadata："
-                f"加 --action preflight --role {role} --agent 本人UUID 一次写回读 preflight；"
-                f"加 --action submit --role {role} --agent 本人UUID --outcome RESULT --comment-file 树外评论文件{submit_hint}一次完成登记、评论、写回读 结果与唤醒 Dispatch 后立即结束 Run。"
-                "Dev 在本单工作树执行。非默认配置加 --profile PROFILE。若已手动写完结果，省略 --action 仅唤醒一次。唤醒失败由定时巡检接手，禁止重报或自行派单。\n"
+                f"统一入口（禁手写 metadata；非默认加 --profile PROFILE）：预检加 --action preflight --role {role} --agent 本人UUID；"
+                f"提交加 --action submit --role {role} --agent 本人UUID --outcome RESULT --comment-file 树外文件{submit_hint}（Dev 在本单树执行）后立即结束 Run。"
+                "已写完结果省略 --action 仅唤醒一次；唤醒失败由巡检接手，禁重报或自派单。\n"
                 + _RUNTIME
             )
         else:
             parts.append(
-                "下列统一入口按需加参数，非默认配置加 --profile PROFILE。"
-                "预检加 --action preflight --role qa --agent 本人UUID。"
-                "收尾加 --action submit --role qa --agent 本人UUID --outcome RESULT --comment-file 树外评论文件，"
-                "报 human 可附 --qa-action CODE。"
-                "done 以 closed=true 为准，其他结果自动唤醒 Dispatch。已手动写完非 done 结果时，省略 --action 仅唤醒一次。"
-                "成功后立即结束 Run，勿重复发评。\n"
+                "统一入口（非默认加 --profile PROFILE）：预检加 --action preflight --role qa --agent 本人UUID；"
+                "收尾加 --action submit --role qa --agent 本人UUID --outcome RESULT --comment-file 树外评论文件（报 human 可附 --qa-action CODE）。"
+                "done 以 closed=true 为准，其余自动唤醒 Dispatch；已写完非 done 结果省略 --action 仅唤醒一次，成功后立即结束禁重发评。\n"
                 + _RUNTIME
             )
     if role in ("dev", "review", "verify"):

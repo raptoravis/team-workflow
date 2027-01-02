@@ -1,5 +1,8 @@
 """Task recipes follow trusted scope, candidate and native acceptance gates."""
+import io
+import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,6 +19,17 @@ import test_native_verify as vf
 
 
 class RecipeContracts(unittest.TestCase):
+    def test_supplement_timeout_overrides_success_receipt_written_before_exit(self):
+        def stalled_exit(command, **kwargs):
+            receipt = Path(command[command.index("_pytest-child") + 1])
+            receipt.write_text('{"exit_code":0,"collected":1,"counts":{"passed":1}}', encoding="utf8")
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with patch.object(subprocess, "run", stalled_exit), patch.object(sys, "stdout", io.StringIO()) as output:
+            code = recipes._supplement_cli(["tests/test_example.py"])
+        self.assertEqual(code, 124)
+        self.assertEqual(json.loads(output.getvalue()), {"exit_code": 124, "error": "pytest_timeout"})
+
     def test_portrait_recipe_requires_exact_review_and_no_extra_paths(self):
         item = dict(id=recipes.PORTRAIT_ISSUE, identifier="DOKI-521")
         cand = dict(base=recipes.PORTRAIT_BASE, tree=recipes.PORTRAIT_TREE)

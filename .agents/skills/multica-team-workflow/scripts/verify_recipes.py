@@ -303,19 +303,32 @@ def _supplement_cli(args):
     if not args or not all(_TEST_NODE.fullmatch(node) for node in args):
         print(json.dumps(dict(exit_code=4, error="expected_relative_test_files_or_names")))
         return 4
+    data = None
     try:
-        with tempfile.TemporaryDirectory(prefix="mtw-verify-pytest-") as directory:
-            receipt = Path(directory) / "receipt.json"
+        tmp = tempfile.TemporaryDirectory(prefix="mtw-verify-pytest-")
+    except OSError:
+        data = dict(exit_code=3, error="pytest_receipt_unavailable")
+    else:
+        try:
+            receipt = Path(tmp.name) / "receipt.json"
             child = subprocess.run(
                 [sys.executable, "-B", str(Path(__file__).resolve()), "_pytest-child", str(receipt), *args],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=900, check=False,
             )
-            code = child.returncode
             data = (json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file()
-                    else dict(exit_code=code or 3, error="pytest_receipt_missing"))
-    except (OSError, ValueError):
-        data = dict(exit_code=3, error="pytest_receipt_unavailable")
-    print(json.dumps(data))
+                    else dict(exit_code=child.returncode or 3, error="pytest_receipt_missing"))
+        except subprocess.TimeoutExpired:
+            # The child can write its receipt and then hang during interpreter shutdown.
+            data = dict(exit_code=124, error="pytest_timeout")
+        except (OSError, ValueError):
+            data = dict(exit_code=3, error="pytest_receipt_unavailable")
+        finally:
+            try:
+                tmp.cleanup()
+            except OSError:
+                pass
+    print(json.dumps(data, separators=(",", ":")))
     return data["exit_code"]
 
 

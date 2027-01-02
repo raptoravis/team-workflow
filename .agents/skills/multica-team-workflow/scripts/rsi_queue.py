@@ -81,14 +81,15 @@ def drain_waiting(d, window, rows):
     state = load(d.runtime_home / "native.json")
     if scope_digest(state) != d.scope:
         return set()
-    cases = _latest_cases(journal(d.runtime_home, state))
+    raw_journal = journal(d.runtime_home, state)
+    cases = _latest_cases(raw_journal)
     waiting = set()
     for item in candidates:
         fp = fingerprint(item)
         case = cases.get((item["id"], fp))
         if (not case or case["status"] in {"reserved", "running", "submitted", "needs_revision", "patch_pending", "qa_restarting"}
                 or (case["status"] == "waiting" and case.get("report", {}).get("action") != "handoff")
-                or case.get("application") == "requires_decision"):
+                or _promotable_case(item, pending(item, prepared=True), case, raw_journal["cases"])):
             waiting.add(item["id"])
         elif not case.get("reverify_checked"):
             from project_rsi_reverify import candidate
@@ -148,8 +149,12 @@ def eligible(d, item, notice):
         if not (role == "scan" and reason == "worker_reported_human:scan"
                 and m.get("mtw_delivery_resumed") and m.get("mtw_human_action") == ticket + ":workspace"):
             return False
-    # Never turn a real request for consent into a retry.
-    if m.get("mtw_human_action") not in (None, ticket + ":environment", ticket + ":workspace"):
+    # Never turn a real request for consent into a retry; ignore stale actions from prior tickets.
+    ha = m.get("mtw_human_action")
+    if ha and (not isinstance(ha, str) or (
+            ha not in (ticket + ":environment", ticket + ":workspace")
+            and (not parse_ticket(ha.partition(":")[0]) or ha.startswith(ticket + ":"))
+    )):
         return False
     qa = m.get("mtw_qa_action")
     if qa and (not isinstance(qa, str) or qa not in (ticket + ":art", ticket + ":model", ticket + ":environment")
@@ -258,14 +263,50 @@ def _finish_promotion(d, item, entry, notice):
         d._note("rsi_promotion_recovered", issue=iid)
 
 
+def _promotable_case(source, entry, case, all_cases):
+    """True when RSI finished analyzing this snapshot and cannot recover it automatically."""
+    if not case or not entry or not case.get("analysis_run") or case.get("resumed"):
+        return False
+    status = case.get("status")
+    application = case.get("application")
+    action = (case.get("report") or {}).get("action")
+    if entry.get("reason") == "transition_human:review:reject" and action == "patch":
+        # The workflow repair is complete, but rework still needs an administrator's grant.
+        from project_rsi_cases import retired_patch
+        if (status == "applied" and application == "deployed") or retired_patch(case):
+            return True
+    if status == "diagnosed" and application == "requires_decision" and action == "needs_human":
+        return True
+    if status == "diagnosed" and application in ("verification_failed", "revision_budget_exhausted"):
+        return True
+    if status == "failed" and case.get("report_rejected") is True:
+        return True
+    if (case.get("push") or {}).get("status") in ("ci_failed", "ci_stopped"):
+        return True
+    if (status == "diagnosed" and application == "diagnosis_recorded" and action == "diagnosed"
+            and not (entry.get("reason") == "qa_resume_exhausted" and qa_paths.exhausted_resume(source))):
+        from project_rsi_cases import MAX_AUTO_ROUNDS, budget_kind, missed_start
+        now_ts = case.get("at", 0)
+        auto_rounds = sum(
+            1 for k, c in (all_cases or {}).items()
+            if c.get("issue") == source["id"] and c.get("at", 0) > now_ts - 86400
+            and not c.get("previous") and not missed_start(c) and not c.get("automatic_retest")
+            and budget_kind({"cases": all_cases}, k) == "automatic"
+        )
+        if auto_rounds >= MAX_AUTO_ROUNDS:
+            return True
+    return False
+
+
 def reconcile(d, items):
-    """Complete interrupted intake. Only a verified RSI decision may promote a queued ticket."""
+    """Complete interrupted intake. Promote queued tickets when RSI reaches a terminal non-recovering outcome."""
     if d.dry_run or not d.runtime_home or not d.require_live_trigger or d._maintenance:
         return
     from multica_api import load, uncached_reads
     from project_rsi_cases import fingerprint, journal
     from rsi_catalog import candidate as catalog_stop
     data = None
+    raw_journal = None
     for row in items:
         if (PENDING not in (row.get("metadata") or {}) or d.writes + 6 > d.write_limit
                 or not allowed(d, row["id"])):
@@ -284,14 +325,13 @@ def reconcile(d, items):
                 state = load(d.runtime_home / "native.json")
                 if scope_digest(state) != d.scope:
                     return
-                data = _latest_cases(journal(d.runtime_home, state))
+                raw_journal = journal(d.runtime_home, state)
+                data = _latest_cases(raw_journal)
             fp = fingerprint(source)
             case = data.get((item["id"], fp), {})
-            if (case.get("status") != "diagnosed" or case.get("application") != "requires_decision"
-                    or (case.get("report") or {}).get("action") != "needs_human" or not case.get("analysis_run")
-                    or case.get("resumed") or not available(d)):
+            if not _promotable_case(source, entry, case, raw_journal["cases"]) or not available(d):
                 continue
-            if catalog_stop(source) and not case.get("branch_check_failed"):
+            if (case.get("report") or {}).get("action") == "needs_human" and catalog_stop(source) and not case.get("branch_check_failed"):
                 continue  # RSI must examine the stale branch before an operator is needed.
             with uncached_reads():
                 if promotion:

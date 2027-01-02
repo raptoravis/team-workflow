@@ -182,7 +182,15 @@ def plan(spec, repository, paths, *, ordinary, existing=None):
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], timeout=45, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE).decode("utf8")
+    cmd = ["git", *(() if args[:1] == ("write-tree",) else ("--no-optional-locks",)), *args]
+    for delay in (0.05, 0.15, None):
+        try:
+            return subprocess.check_output(cmd, timeout=45, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE).decode("utf8")
+        except subprocess.CalledProcessError as exc:
+            err = (exc.stderr or b"").decode("utf8", "replace").lower()
+            if delay is None or "index.lock" not in err:
+                raise
+            time.sleep(delay)
 
 
 def snapshot(base):
@@ -582,9 +590,14 @@ def main():
         if (selected["mode"] == "full" and ordinary and previous and valid_sha(previous["tree"])
                 and before.get("rework_paths") and cache.has_dev_full(previous["tree"], spec_digest)):
             rework_paths = before["rework_paths"]
-            rework_candidate = plan(spec, args.repository, rework_paths, ordinary=True, existing=existing)
+            existing_rework = existing | {
+                p for p in rework_paths
+                if SAFE_PATH.fullmatch(p) and ".." not in p.split("/")
+                and (cwd_resolved / p).is_file() and (cwd_resolved / p).resolve() == cwd_resolved / p
+            }
+            rework_candidate = plan(spec, args.repository, rework_paths, ordinary=True, existing=existing_rework)
             safe_rework_delta = all(
-                SAFE_PATH.fullmatch(p) and ".." not in p.split("/") and p in existing and not SENSITIVE.search(p)
+                SAFE_PATH.fullmatch(p) and ".." not in p.split("/") and p in existing_rework and not SENSITIVE.search(p)
                 for p in rework_paths
             )
             if rework_candidate["mode"] == "focused" or (

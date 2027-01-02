@@ -165,6 +165,46 @@ class RsiFirst(unittest.TestCase):
         self.assertIsNone(self.item["assignee_id"])
         self.alert.notify.assert_not_called()
 
+    def test_deployed_workflow_patch_cannot_grant_another_rejected_review(self):
+        self.ticket = "200.rev.review.agent-review"
+        claim = dict(ticket=self.ticket, role="review", stage="mtw:review:pending", agent="agent-review",
+                     input=self.meta["mtw_candidate"], state="assigned", run_id="review-run")
+        self.item.update(status="in_review", assignee_id="agent-review", revision=3)
+        self.item["labels"] = [dict(name=n) for n in (
+            "mtw:type:feature", "mtw:source:issuebot", "mtw:review:pending", "mtw:attempt:2")]
+        self.meta.update(mtw_ticket=self.ticket, mtw_result=self.ticket + ":reject",
+                         mtw_native_claim=json.dumps(claim), mtw_native_retries="0")
+        run = dict(self.io.runs["feature"][0], id="review-run", agent_id="agent-review")
+        self.io.runs["feature"] = [run]
+        self.d._process_dev_handoff(self.item, claim, run)
+        self.assertEqual(queue.pending(self.item)["reason"], "transition_human:review:reject")
+
+        key, version = "b" * 32, "a" * 24
+        case = dict(issue="feature", at=10, analysis_run="rsi", status="patch_pending",
+                    report=dict(action="patch"), verified_release=version,
+                    fingerprint=cases.fingerprint(self.item), packet=dict(facts=dict(self.meta)))
+        root = cases.case_dir(self.home, key)
+        root.mkdir(parents=True)
+        cases.save(root / "patch-receipt.json", dict(status="deployed", release=version, verified_release=version))
+        cases.save(self.home / cases.JOURNAL, dict(scope=self.d.scope, cases={key: case}))
+
+        def api(*args):
+            if args[:2] == ("agent", "get"):
+                return dict(id=args[2], instructions=f"/releases/{version}/scripts/worker.py")
+            return self.io.cli(*args)
+
+        with patch.object(rsi, "control", return_value=({}, None)):
+            cases.apply_report(self.home, self.state, {}, api, key, case, {}, self.io.now(), lambda: None)
+        self.assertEqual((case["status"], case["application"]), ("applied", "deployed"))
+        self.assertFalse(case.get("resumed"))
+        cases.save(self.home / cases.JOURNAL, dict(scope=self.d.scope, cases={key: case}))
+        queue.reconcile(self.d, [self.item])
+        self.assertNotIn(queue.PENDING, self.meta)
+        self.assertIn(queue.HUMAN, nd.issue_labels(self.item))
+        self.assertEqual(self.item["assignee_id"], self.d.tech_lead)
+        self.assertEqual(self.meta["mtw_result"], self.ticket + ":reject")
+        self.assertNotIn("mtw_attempt_grant", self.meta)
+
     def test_no_promotion_for_stale_pending_or_unsuccessful_case(self):
         self.stop()
         fp = cases.fingerprint(self.item)

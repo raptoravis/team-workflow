@@ -49,7 +49,7 @@ class SnapshotChanged(ValueError):
     """A moving offset may hide an issue, even when no IDs repeat."""
 
 
-def _scan_once(cli, project):
+def _scan_once(cli, project, *, hydrate_predicate=None):
     rows = {}
     seen = set()
     total = None
@@ -84,7 +84,7 @@ def _scan_once(cli, project):
         if not page["has_more"]:
             break
     values = list(rows.values())
-    multica_api.hydrate_descriptions(values, cli)
+    multica_api.hydrate_descriptions(values, cli, predicate=hydrate_predicate)
     return dict(issues=values, snapshot=_snapshot(project, values)), paginated
 
 
@@ -93,7 +93,8 @@ def scan(cli, project):
     result, paginated = _scan_once(cli, project)
     if paginated:
         # A removal and an insertion can cancel out in the server's total.
-        confirmed, _ = _scan_once(cli, project)
+        with multica_api.uncached_reads():
+            confirmed, _ = _scan_once(cli, project)
         if confirmed["snapshot"] != result["snapshot"]:
             raise SnapshotChanged("Open issues changed during pagination")
         return confirmed
@@ -127,7 +128,8 @@ def submit(cli, project, scope, control, agent, snapshot, title, description, ki
     title = multica_api.issue_title(title, kind)
 
     def pending():
-        return reservations(cli, project, scope, control)
+        with multica_api.uncached_reads():
+            return reservations(cli, project, scope, control)
 
     existing = pending()
     if existing:
@@ -179,7 +181,14 @@ def submit(cli, project, scope, control, agent, snapshot, title, description, ki
         inventory = None
         for attempt in range(3):
             try:
-                inventory, _ = _scan_once(cli, project)
+                inventory, _ = _scan_once(
+                    cli,
+                    project,
+                    hydrate_predicate=lambda r: (
+                        (created_id and r.get("id") == created_id)
+                        or (not created_id and r.get("title") == title and r.get("creator_id") == agent)
+                    ),
+                )
                 break
             except SnapshotChanged:
                 if attempt == 2:
@@ -243,10 +252,11 @@ def main(argv=None):
                             priority=args.priority)
         except queue_drain.IntakeClosed:
             result = dict(status="draining")
-    print(json.dumps(result, ensure_ascii=False))
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     return 0 if result.get("status") in (None, "created") else 2
 
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
-    sys.exit(main())
+    with multica_api.api_session():
+        sys.exit(main())

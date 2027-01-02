@@ -347,6 +347,29 @@ class QAPathTests(unittest.TestCase):
         pool.insert(0, dict(pool[0], id="spare", runtime_id="rt-2"))
         return io, issue
 
+    def test_account_retry_never_substitutes_current_machine_for_unknown_run_runtime(self):
+        io, issue = self._two_machine_retry()
+        io.runs[issue["id"]][0]["runtime_id"] = "retired-runtime"
+        dispatch(io)
+        self.assertNotIn("mtw_qa_resume", issue["metadata"])
+
+    def test_missing_run_runtime_blocks_account_continuation_after_agent_migration(self):
+        io, issue = self._two_machine_retry()
+        run = io.runs[issue["id"]][0]
+        del run["runtime_id"]
+        for agents in (io.agents, io.config["pools"]["qa"]):
+            next(a for a in agents if a["id"] == "agent-qa")["runtime_id"] = "rt-2"
+        ticket = issue["metadata"]["mtw_ticket"]
+        for _ in range(2):
+            report = dispatch(io)
+            self.assertIn(dict(id=issue["id"], reason="qa_resume_machine_unknown"), report["blocked"])
+            self.assertNotIn("mtw_qa_resume", issue["metadata"])
+            self.assertNotEqual(issue["metadata"].get("mtw_consumed"), ticket)
+            self.assertEqual(len(io.runs[issue["id"]]), 1)
+        run["runtime_id"] = "rt-1"
+        dispatch(io)
+        self.assertEqual(qa_paths.resume_record(issue)["daemon"], "daemon-1")
+
     def test_account_retry_waits_for_original_machine_then_issues_new_ticket(self):
         for profile in ("creator", "gameplay"):
             with self.subTest(profile=profile):

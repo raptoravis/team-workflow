@@ -283,6 +283,30 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
         self.cli.runs["qa-sess-1"].append({"id": "run-qa-1", "issue_id": "qa-sess-1", "agent_id": "qa-1", "status": "running"})
         return qa_ticket
 
+    def test_stage_checks_whole_metadata_before_posting_another_draft(self):
+        ticket = self._start_qa_session()
+        iid = "qa-sess-1"
+        meta = self.cli.issues[iid]["metadata"]
+
+        def stage(title):
+            return intake_handoff.stage_finding(
+                self.cli, project="proj-1", scope=self.scope, issue_id=iid,
+                ticket=ticket, agent="qa-1", kind="bug", title=title, description="steps",
+            )
+
+        self.assertEqual(stage("first")["status"], "staged")
+        first = meta["mtw_intake_requests"]
+        meta["other"] = ""
+        used = len(json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf8"))
+        meta["other"] = "x" * (8192 - used - 200)
+        for platform in ("win32", "linux"):
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform):
+                result = stage("中" * 80)
+                self.assertEqual((result["status"], result["count"]), ("error", 1))
+                self.assertEqual(meta["mtw_intake_requests"], first)
+                self.assertEqual(len(self.cli.comments[iid]), 1)
+        self.assertEqual(stage("short")["count"], 2)
+
     @patch.object(sys, "platform", "win32")
     def test_windows_stage_checks_metadata_before_comment_and_hands_off_only_registered_drafts(self):
         ticket = self._start_qa_session()
@@ -331,7 +355,9 @@ class UnifiedIntakeHandoffTest(unittest.TestCase):
             payload = json.loads(first)
             payload["items"] *= 2
             probe[probe.index("--value") + 1] = intake_handoff._compact_json(payload)
-            boundary = title + "x" * (32767 - units(probe))
+            # Fill the command line outside metadata so the 8 KiB limit is also respected.
+            argv[argv.index("--profile") + 1] += "x" * (32767 - units(probe))
+            boundary = title
             for _ in range(2):
                 error = stage(boundary + "x", 2)
                 self.assertEqual(error["status"], "error")

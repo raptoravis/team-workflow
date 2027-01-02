@@ -74,7 +74,8 @@ class DispatchRegression(unittest.TestCase):
     def test_worker_occupancy_respects_page_cursor_and_rejects_cycles(self):
         runner = NativeDispatcher(self.io.config, mode="dev", io=self.io)
         active = {"id": "live", "status": "running"}
-        first = {"tasks": [{"id": "old", "status": "completed"}], "next_cursor": "next", "has_more": True}
+        first = {"tasks": [{"id": "old", "status": "completed", "created_at": "2020-01-01T00:00:00Z"}],
+                 "next_cursor": "next", "has_more": True}
         with patch.object(self.io, "cli", side_effect=[first, {"tasks": [active], "has_more": False}]) as cli:
             self.assertEqual(runner._agent_active_tasks("agent"), [active])
             self.assertEqual(cli.call_args.args[-2:], ("--before", "next"))

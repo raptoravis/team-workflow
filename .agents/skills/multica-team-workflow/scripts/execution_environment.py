@@ -156,14 +156,26 @@ def environment_marker(caps):
     return _marker(CAPABILITIES_MARKER, normalized)
 
 
+_LOCAL_CAPS_CACHE: tuple | None = None
+
+
 def local_capabilities():
     """Observe this interpreter and executable availability without starting any tool."""
+    global _LOCAL_CAPS_CACHE
+    import os
+
     os_name = {"win32": "windows", "darwin": "macos", "linux": "linux"}.get(sys.platform)
     if not os_name:
         return {}
-    return {"version": 1, "os": os_name,
-            "python": ".".join(str(part) for part in sys.version_info[:3]),
-            "tools": sorted(name for name in TOOL_NAMES if shutil.which(name) is not None)}
+    key = (sys.platform, sys.version_info[:3], os.environ.get("PATH", ""), os.environ.get("PATHEXT", ""), shutil.which)
+    cached = _LOCAL_CAPS_CACHE
+    if cached is not None and cached[0] == key:
+        _, py_ver, tools = cached
+        return {"version": 1, "os": os_name, "python": py_ver, "tools": list(tools)}
+    py_ver = ".".join(str(part) for part in sys.version_info[:3])
+    tools = tuple(sorted(name for name in TOOL_NAMES if shutil.which(name) is not None))
+    _LOCAL_CAPS_CACHE = (key, py_ver, tools)
+    return {"version": 1, "os": os_name, "python": py_ver, "tools": list(tools)}
 
 
 def missing(required, caps):

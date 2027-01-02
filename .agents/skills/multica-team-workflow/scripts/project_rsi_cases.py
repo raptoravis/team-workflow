@@ -36,11 +36,10 @@ REPORT_ACTIONS = ("diagnosed", "wait", "handoff", "retry_guard", "patch", "proje
 EDITABLE = {"scripts/native_dispatch.py", "scripts/dispatch_runtime.py", "scripts/worker_context.py",
             "scripts/intake_handoff.py", "scripts/general_followup.py", "scripts/general_metrics.py",
             "scripts/issue_workspace.py", "scripts/instructions.py", "scripts/verify_recipes.py",
+            "scripts/native_verify.py", "scripts/dev_checks.py", "scripts/check_runtime.py",
+            "scripts/verify_skill.py", "scripts/worktree_recovery.py", "scripts/external_intake.py",
             "scripts/doki_qa.mjs", "scripts/doki_local_server.py",
-            "scripts/qa_paths.py", "scripts/isolated_qa.py",
-            *{"templates/" + name + ".tmpl" for name in ("multica-dispatchbot-coordinator",
-                "multica-explorebot-coordinator", "multica-devbot-fixer", "multica-reviewbot-reviewer",
-                "multica-issuebot-intake", "multica-qabot-runner")}}
+            "scripts/qa_paths.py", "scripts/isolated_qa.py"}
 
 
 def validate_report(report):
@@ -780,7 +779,7 @@ def _live_releases(state, api, claim):
 
 
 def _repair_needs_decision(item, case):
-    """Only an exact technical stop still in RSI may use an environment repair."""
+    """Only an exact technical stop still in RSI may use an environment/workspace repair."""
     meta = item.get("metadata") or {}
     if not human_decision(meta):
         return False
@@ -788,11 +787,14 @@ def _repair_needs_decision(item, case):
     claim = obj(meta.get("mtw_native_claim"))
     facts = case["packet"].get("facts", {})
     role = claim.get("role")
-    if (not pending or role not in ("dev", "testcase", "scan") or claim.get("stage")
-            or item.get("status") not in ("in_progress", "todo") or meta.get("mtw_qa_action")
-            or pending["reason"] != "worker_reported_human:" + role
+    is_review = role == "review" and claim.get("stage") == "mtw:review:pending"
+    expected_statuses = ("in_review",) if is_review else ("in_progress", "todo")
+    if (not pending or (not is_review and (role not in ("dev", "testcase", "scan") or claim.get("stage")))
+            or item.get("status") not in expected_statuses or meta.get("mtw_qa_action")
+            or pending["reason"] not in ("worker_reported_human:" + role,
+                                         "infrastructure_retry_exhausted:" + str(claim.get("run_id", "")))
             or meta.get("mtw_human_action") != pending["ticket"] + ":environment"
-            or meta.get("mtw_result") != pending["ticket"] + ":human"
+            or (pending["reason"].startswith("worker_reported_human:") and meta.get("mtw_result") != pending["ticket"] + ":human")
             or obj(facts.get("mtw_native_claim")) != claim
             or any(meta.get(k) != facts.get(k) for k in
                    ("mtw_human_action", "mtw_issue_workspace", rsi_queue.PENDING))):
@@ -803,6 +805,7 @@ def _repair_needs_decision(item, case):
 def restore_repaired_issue(home, state, api, key, case, now, authorize, *, binding=None):
     """Requeue only a verified, deployed repair of the unchanged completed human handoff."""
     from project_rsi import control, reopen
+    from native_contract import parse_candidate
     import general_control
     from multica_api import uncached_reads
     retired = retired_patch(case)
@@ -822,6 +825,7 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize, *, bindi
     item = api("issue", "get", case["issue"])
     m = item.get("metadata") or {}
     claim = obj(m.get("mtw_native_claim"))
+    is_review = claim.get("role") == "review" and claim.get("stage") == "mtw:review:pending"
     intent = case.get("resume_intent")
     if retired and (not scoped(item, state) or item.get("id") != case["issue"]):
         return
@@ -833,7 +837,8 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize, *, bindi
         return
     if intent and intent.get("original_run") != claim.get("run_id"):
         return  # A fresh owner or Run is already responsible for this ticket.
-    if intent and not rsi_queue.held(item) and item["status"] == "todo" and not item.get("assignee_id"):
+    target_resume_status = "in_review" if is_review else "todo"
+    if intent and not rsi_queue.held(item) and item["status"] == target_resume_status and not item.get("assignee_id"):
         case["resumed"] = True
         return
     if not intent and fingerprint(item) != case["fingerprint"]:
@@ -844,6 +849,12 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize, *, bindi
     protected = {"mtw_pr", "mtw_remote", "mtw_published", "mtw_merged", "mtw_delivery", "mtw_native_handoff",
                  "mtw_candidate", "mtw_merge_request", "mtw_ci_origin", "mtw_intake_requests", "mtw_intake_receipt",
                  "mtw_intake_after", "mtw_pending_manual_merge", "mtw_pr_request"}
+    if is_review:
+        cand = parse_candidate(m.get("mtw_candidate"))
+        if (not cand or cand["raw"] != claim.get("input") or cand["remote"] != "-" or cand["merge"] != "-"
+                or "mtw_reviewed" in m or "mtw_tested" in m):
+            return
+        protected.remove("mtw_candidate")
     if retired and _old_qa_draft(m, claim):
         protected.remove("mtw_intake_requests")
     continuation = qa_paths.exhausted_resume(item)
@@ -851,9 +862,16 @@ def restore_repaired_issue(home, state, api, key, case, now, authorize, *, bindi
                          or case["packet"].get("description_digest") != digest(item.get("description") or "")
                          or original != claim):
         return
-    if (not rsi_queue.held(item) or claim.get("role") not in {"qa", "dev", "testcase", "scan"} or claim.get("stage")
-            or (not continuation and m.get("mtw_result") not in {str(m.get("mtw_ticket")) + ":" + code for code in
-                (("human", "wait_guard", "wait_fixture") if claim.get("role") == "qa" else ("human",))})
+    pending_entry = rsi_queue.pending(item)
+    # A workflow patch cannot grant another attempt to a rejected business candidate.
+    exhausted = pending_entry and pending_entry["reason"] == f"infrastructure_retry_exhausted:{claim.get('run_id')}"
+    allowed_results = {
+        str(m.get("mtw_ticket")) + ":" + code
+        for code in (("human", "wait_guard", "wait_fixture") if claim.get("role") == "qa" else ("human",))
+    }
+    if (not rsi_queue.held(item)
+            or (not is_review and (claim.get("role") not in {"qa", "dev", "testcase", "scan"} or claim.get("stage")))
+            or (not continuation and not exhausted and m.get("mtw_result") not in allowed_results)
             or _repair_needs_decision(item, case) or any(k in m for k in protected)):
         return
     data = journal(home, state)
@@ -1022,10 +1040,14 @@ def wake_repaired(home, state, data, api, now, authorize, *, batch=None, at_capa
     for key, case in ready:
         item = api("issue", "get", case["issue"])
         reverify = case.get("resume_intent", {}).get("reverify")
-        stage = "mtw:verify:stage-1"
-        ready_stage = (item["status"] == "in_review" and stage in labels(item)
-                       and obj(item["metadata"].get("mtw_native_claim")).get("stage") == stage
-                       if reverify else item["status"] == "todo")
+        claim_stage = obj(item["metadata"].get("mtw_native_claim")).get("stage")
+        if reverify:
+            stage = "mtw:verify:stage-1"
+            ready_stage = item["status"] == "in_review" and stage in labels(item) and claim_stage == stage
+        elif claim_stage == "mtw:review:pending":
+            ready_stage = item["status"] == "in_review" and "mtw:review:pending" in labels(item)
+        else:
+            ready_stage = item["status"] == "todo"
         if (scoped(item, state) and ready_stage and not item.get("assignee_id")
                 and not rsi_queue.held(item) and obj(item["metadata"].get("mtw_native_claim")).get("run_id")
                 == case.get("resume_intent", {}).get("original_run")):

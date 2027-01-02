@@ -78,7 +78,12 @@ def signed_by(cli, item, scope, project, allowed, *, pending=False):
             item = fresh
         if _valid_comment(cli, item, scope, proof):
             return proof["agent"]
-    except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, OSError, subprocess.SubprocessError):
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise
+    except RuntimeError as exc:
+        if multica_api.is_transient_transport_error(exc):
+            raise
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
         pass
     return None
 
@@ -224,6 +229,8 @@ def main(argv=None):
         nonlocal phase
         phase = " ".join(command[:3] if command[1] in ("comment", "label", "metadata") else command[:2])
         return multica_api.cli(*command, **kwargs)
+
+    cli._is_real_cli = True
 
     try:
         home = installed_home(__file__)

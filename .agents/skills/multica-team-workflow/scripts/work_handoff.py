@@ -262,8 +262,6 @@ def worker_evidence(role, item, *, known=None):
     if not fields:
         return {} if known is None else {"handoff_unchanged": False}
     raw = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    if len(raw) < 512 and known is None:
-        return fields
     ref = hashlib.sha256(raw).hexdigest()[:24]
     if known == ref:
         return {"handoff_unchanged": True}

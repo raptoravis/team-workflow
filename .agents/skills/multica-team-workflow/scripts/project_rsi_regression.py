@@ -205,15 +205,20 @@ def qa_versions(home, state, binding, api):
     releases = home / "releases"
     expected = releases / binding["release"] / GUEST
     require(expected.is_file() and expected.resolve() == expected, "缺少已安装的 QA 入口")
-    pattern = re.escape(releases.as_uri()) + r"/([a-f0-9]{24})/" + re.escape(GUEST)
+    roots = "|".join(re.escape(p) for p in (releases.as_uri(), releases.as_posix()))
+    helper = re.compile(r"(?<![\w./:-])(?:" + roots + r")/([a-f0-9]{24})/" + re.escape(GUEST) + r"(?![\w./-])")
+    expected_bytes = expected.read_bytes()
     versions = set()
     for worker in state["embedded"]["pools"]["qa"]:
         agent = api("agent", "get", worker["id"])
         require(agent["id"] == worker["id"] and agent["workspace_id"] == state["workspace"]
                 and not agent.get("archived_at"), "QA 身份不符")
-        version, = set(re.findall(pattern, agent["instructions"]))
+        instr = agent.get("instructions") or ""
+        found = set(helper.findall(instr.replace("\\", "/")))
+        require(len(found) == 1, "QA 运行版本尚未同步")
+        version = next(iter(found))
         deployed = releases / version / GUEST
-        require(deployed.resolve() == deployed and deployed.read_bytes() == expected.read_bytes(),
+        require(deployed.is_file() and deployed.resolve() == deployed and deployed.read_bytes() == expected_bytes,
                 "QA 运行版本尚未同步")
         versions.add(version)
     require(versions, "没有 QA 节点")

@@ -168,11 +168,16 @@ def outcome(item, role, history, now, seen_runs=None):
         start = int(ticket.split(".")[0])
     except ValueError:
         return "human"
+    ordered = sorted(
+        history,
+        key=lambda r: timestamp(r["created_at"]) if isinstance(r, dict) and r.get("created_at") else 0,
+        reverse=True,
+    )
     if seen_runs is not None:
         run = next(
             (
                 r
-                for r in history
+                for r in ordered
                 if r["agent_id"] == item["assignee_id"] and r.get("id") not in seen_runs
             ),
             None,
@@ -181,7 +186,7 @@ def outcome(item, role, history, now, seen_runs=None):
         run = next(
             (
                 r
-                for r in history
+                for r in ordered
                 if r["agent_id"] == item["assignee_id"] and timestamp(r["created_at"]) >= start
             ),
             None,

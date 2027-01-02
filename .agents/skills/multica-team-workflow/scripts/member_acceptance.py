@@ -167,14 +167,11 @@ def commands(node, probe, challenge):
 
 
 def prompt(cmd, version):
-    return ("本次仅为管理员已授权的单次运行包验收（run_only，无业务工单）。只执行下列固定命令，每条最多一次，"
-            "先 prepare，再 probe；prepare 未返回 MTW_WORKER_READY " + version + " 时立即停止。"
-            "可先用 read 命令读取受管技能。控制端已核验管理员身份、授权密码、签名登记和当前规则归属；"
-            "节点不重复查询 autopilot、Run、工单或其他元数据，命令只执行已核验的同版探针，旧包则附透明全文，无需另取任务描述。"
-            "节点和任务身份由控制端通过真实 Run 绑定核验；探针不读取任何环境变量。"
-            "不自行修改命令、测试或断言，不重试失败；仅受管 prepare 可写入运行包缓存。"
-            "不读 .env、登录文件、TaskEnv 或环境变量全集，不修改业务代码、票据、账号、权限、排班，不启动业务检查。"
-            "probe 以真实安装模块和合成数据执行，Mock 只阻止平台 I/O。最终只返回实际 bootstrap 行、退出码及 probe JSON。\n"
+    return ("管理员授权的单次运行包验收（run_only，无工单）。仅按序执行下方命令各最多一次（可选 read，必先 prepare 再 probe；"
+            "prepare 未输出 MTW_WORKER_READY " + version + " 即停）。"
+            "控制端已通过真实 Run 核验身份与授权：禁查 autopilot/Run/工单元数据，禁改命令或断言，禁重试失败，仅 prepare 可写运行包缓存；"
+            "禁读 .env/登录文件/TaskEnv/环境变量，禁改业务代码/票据/账号/权限/排班或跑业务检查。"
+            "probe 离线合成自检，最终仅返回实际 bootstrap 行、退出码与 probe JSON。\n"
             + "\n".join(key + ":\n```sh\n" + cmd[key] + "\n```" for key in ("read", "prepare", "probe")))
 
 

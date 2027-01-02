@@ -341,7 +341,13 @@ _REAL_CLI = cli
 
 
 def is_real_cli(fn):
-    return fn is _REAL_CLI
+    if fn is _REAL_CLI or getattr(fn, "_is_real_cli", False) is True:
+        return True
+    owner = getattr(fn, "__self__", None)
+    if owner is not None and getattr(fn, "__name__", "") == "cli" and hasattr(owner, "_cli"):
+        inner = getattr(owner, "_cli")
+        return inner is None or is_real_cli(inner)
+    return False
 
 
 def _hydrate_text_field(rows, api, *, field, resource, predicate=None, fetcher=None, parallel=None):

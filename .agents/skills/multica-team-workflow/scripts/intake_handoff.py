@@ -29,6 +29,7 @@ from typing import Any
 
 import dispatch_runtime
 import issue_intake
+import metadata_budget
 import multica_api
 import qa_history
 import queue_drain
@@ -385,20 +386,23 @@ def stage_finding(
         "source": "testcasebot" if role == "testcase" else "qabot",
         "items": items,
     }
+    compact_payload = _compact_json(payload)
     set_requests = ("issue", "metadata", "set", issue_id, "--key", "mtw_intake_requests", "--type", "string", "--value")
-    if sys.platform == "win32":
-        command = multica_api.cli_command(*set_requests, _compact_json(payload))
+    projected = dict(meta, mtw_intake_requests=compact_payload)
+    over_limit = metadata_budget.encoded_size(projected) > metadata_budget.LIMIT
+    if not over_limit and sys.platform == "win32":
+        command = multica_api.cli_command(*set_requests, compact_payload)
         try:
             multica_api.check_command_length(command)
         except ValueError:
-            message = "mtw_intake_requests 超过 Windows 命令行长度上限，未发布本条评论。请缩短标题或功能 ID 后重试。"
-            if len(items) > 1:
-                message += "也可用 handoff 交接已登记的草案。"
-            return {
-                "status": "error",
-                "error": message,
-                "count": len(items) - 1,
-            }
+            over_limit = True
+    if over_limit:
+        message = "mtw_intake_requests 超过命令行/元数据上限，未发布本条评论。请缩短标题或功能 ID，或先用 handoff 交接已登记的草案。"
+        return {
+            "status": "error",
+            "error": message,
+            "count": len(items) - 1,
+        }
 
     comment_header = f"{DRAFT_MARKER_PREFIX}{draft_id} {norm_kind} {formatted_title}"
     comment_body = f"{comment_header}\n\n{body}"
@@ -791,11 +795,18 @@ def submit_as_issuebot(
     explicit_priority = normalize_issue_priority(priority, kind=norm_kind, allow_none=True) if priority is not None else None
     followup_issue: str | None = None
     inherited_priority: str | None = None
+    control_id: str | None = None
     if source_issue is not None:
         _, source_claim, src_meta = _verify_issuebot_owner(
             cli, source_issue, project=project, scope=scope, agent=agent,
             ticket=dispatch_runtime._UNSET if source_ticket is None else source_ticket,
         )
+        raw_ctrl = source_claim.get("control_issue") or (
+            source_claim["dispatch_wake"].get("control")
+            if isinstance(source_claim.get("dispatch_wake"), dict) else None
+        )
+        if isinstance(raw_ctrl, str) and raw_ctrl.strip():
+            control_id = raw_ctrl.strip()
         body = _preserve_staged_requirements(
             cli, project=project, scope=scope, issue_id=source_issue, agent=agent,
             ticket=source_claim["ticket"], meta=src_meta, kind=norm_kind,
@@ -812,7 +823,7 @@ def submit_as_issuebot(
         kind=norm_kind,
     )
     return _create_issuebot_issue(cli, project, scope, agent, norm_kind, formatted_title, body,
-                                  resolved_priority, followup_issue=followup_issue)
+                                  resolved_priority, followup_issue=followup_issue, control_id=control_id)
 
 
 def _create_issuebot_issue(cli, project, scope, agent, norm_kind, formatted_title, body, resolved_priority,
@@ -825,8 +836,10 @@ def _create_issuebot_issue(cli, project, scope, agent, norm_kind, formatted_titl
     create_options = {}
     if followup_issue is not None:
         create_options["followup_issue"] = followup_issue
+    if control_id is not None:
+        create_options["control_id"] = control_id
     if before_create is not None:
-        create_options.update(control_id=control_id, before_create=before_create)
+        create_options["before_create"] = before_create
     created = issue_intake.create(cli, project, scope, formatted_title, body,
                                   priority=resolved_priority, **create_options)
     if isinstance(created, dict) and created.get("status") == "draining":
@@ -1103,6 +1116,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             if args.resume_ref:
                 res["resumed_count"] = len(res.pop("receipt")["results"])
+            elif "receipt" in res:
+                res["recorded_count"] = len(res.pop("receipt")["results"])
     except queue_drain.IntakeClosed:
         res = {"status": "draining"}
     if getattr(args, "group_titles", False):
@@ -1116,4 +1131,5 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
-    raise SystemExit(main())
+    with multica_api.api_session():
+        raise SystemExit(main())

@@ -928,10 +928,10 @@ def base_drift_action(ci_mode, *, same_base, base_is_ancestor, clean_merge=None,
     if ci_mode not in ("configured", "verify-only"):
         return "human"
     if mergeable is not None or merge_state is not None:
-        if mergeable == "UNKNOWN" or merge_state == "UNKNOWN":
-            return "wait"
         if mergeable == "CONFLICTING" or merge_state in ("DIRTY", "BEHIND"):
             return "outdated"
+        if mergeable is None or mergeable == "UNKNOWN" or merge_state == "UNKNOWN":
+            return "wait"
         if mergeable != "MERGEABLE":
             return "human"
         return "outdated" if clean_merge is False else "ok"
@@ -1082,20 +1082,21 @@ def is_disjoint_drift_paths(pr_paths, drift_paths):
         norm = raw.replace("\\", "/")
         while norm.startswith("./"):
             norm = norm[2:]
-        norm_pr.add(norm)
+        norm_pr.add(norm.casefold())
     for raw in drift_list:
         if not isinstance(raw, str) or not raw.strip():
             return False
         norm = raw.replace("\\", "/")
         while norm.startswith("./"):
             norm = norm[2:]
-        if (norm in norm_pr or (norm.casefold().startswith(".mtw/") and not is_metadata_only_paths([norm]))
+        folded = norm.casefold()
+        if (folded in norm_pr or (folded.startswith(".mtw/") and not is_metadata_only_paths([norm]))
                 or norm.startswith("/") or ".." in norm.split("/")):
             return False
-        base = norm.rsplit("/", 1)[-1]
+        base = folded.rsplit("/", 1)[-1]
         if base in SHARED_DRIFT_BASENAMES or base.startswith("next.config."):
             return False
-        if any(norm.startswith(pref) for pref in SHARED_DRIFT_PREFIXES):
+        if any(folded.startswith(pref) for pref in SHARED_DRIFT_PREFIXES):
             return False
     return True
 
