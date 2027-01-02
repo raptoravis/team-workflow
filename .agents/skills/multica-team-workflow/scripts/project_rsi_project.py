@@ -184,7 +184,6 @@ def handoff(home, state, binding, case, key, api, authorize):
     from project_rsi import control, reopen
     from rsi_queue import held
     from general_control import unblock_plan
-    from general_quality import labels
     from project_rsi_cases import JOURNAL, journal_with_case, case_dir
     from resources import save
     from datetime import datetime, timezone

@@ -6,7 +6,6 @@ import sys
 import uuid
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from multica_api import check_scope, cli, hydrate_instructions
@@ -45,7 +44,7 @@ from native_contract import (
     work_window_summary,
 )
 from native_health import (
-    PY_DISPATCH_MARKER, active_rule_plans, control_snapshot, dispatch_instruction_support,
+    PY_DISPATCH_MARKER as PY_DISPATCH_MARKER, active_rule_plans, control_snapshot, dispatch_instruction_support,
     health_summary, load_admin_control_context, pause_managed_rules, protection_state,
     read_histories, release_hold, retired_autopilot_ids,
 )

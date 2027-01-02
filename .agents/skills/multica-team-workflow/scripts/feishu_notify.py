@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 import multica_api
 from native_contract import FEISHU_NOTIFY_MARKER
 from native_autopilots import TITLES as AUTOPILOT_TITLES
-from native_health import PY_DISPATCH_MARKER, check_admin_cache_locks, dispatch_instruction_support
+from native_health import PY_DISPATCH_MARKER as PY_DISPATCH_MARKER, check_admin_cache_locks, dispatch_instruction_support
 from resources import save
 
 

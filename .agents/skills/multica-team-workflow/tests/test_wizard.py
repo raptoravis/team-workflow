@@ -1076,10 +1076,10 @@ class Installation(unittest.TestCase):
         self.assertEqual(len(files), 4)
         self.assertTrue(all(not path.exists() for path in files))
         saved = api.load(self.repo / ".multica/local-node-alex.json")
-        for node in saved["agents"]:
-            agent = next(a for a in self.agents if a["id"] == node["agent_id"])
+        for saved_node in saved["agents"]:
+            agent = next(a for a in self.agents if a["id"] == saved_node["agent_id"])
             self.assertEqual(agent["max_concurrent_tasks"], 1)
-            self.assertEqual(agent["instructions"], Path(node["instructions"]).read_text(encoding="utf8"))
+            self.assertEqual(agent["instructions"], Path(saved_node["instructions"]).read_text(encoding="utf8"))
 
     def test_parallel_worker_defaults_overrides_and_reuse(self):
         args = self.project_dispatch()
@@ -3889,8 +3889,8 @@ class WizardAdminMemberProvisioningEndToEnd(unittest.TestCase):
                       "mtw_ticket": "keep-verify-ticket", "mtw_native_claim": "keep-claim"})
         self.platform.agent_tasks[verify] = [dict(id="live-delivery", issue_id="delivery", agent_id=verify,
                                                 status="running")]
-        for node in state["agents"]:
-            self.platform.agents[node["agent_id"]]["status"] = "working"
+        for saved_node in state["agents"]:
+            self.platform.agents[saved_node["agent_id"]]["status"] = "working"
         self.platform.autopilots[state["qa_autopilot_id"]]["status"] = "paused"
         task = copy.deepcopy(self.platform.issues["delivery"])
         running = copy.deepcopy(self.platform.agent_tasks[verify])

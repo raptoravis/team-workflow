@@ -20,6 +20,7 @@ from native_contract import (
     CATALOG_LABEL,
     CONTROL_HOLDS,
     EXPLORE_LABELS,
+    HUMAN_ACTION_CODES,
     INTAKE_STAGE,
     ISSUE_PRIORITY_RANK,
     TESTCASE_LABEL,
@@ -41,7 +42,6 @@ from native_contract import (
 )
 from native_autopilots import TERMINAL, DEV_INTERVAL_MINUTES, dev_prompt, qa_handoff_prompt
 
-_HUMAN_ACTION_CODES = ("access", "decision", "workspace", "environment")
 _QA_ACTION_CODES = ("environment", "model", "art", "identity", "billing", "decision", "access", "scope")
 _COMMON_OUTCOMES = ("retry", "human", "quota", "provider_limit")
 _QA_OUTCOMES = (
@@ -1126,7 +1126,7 @@ def validate_submission(role: str, outcome: str, *, base=None, expected_tree=Non
         raise ValueError("--checklist-file requires candidate submission or Review reject")
     if baseline_report is not None and (role != "dev" or outcome != "review" or not comment_file):
         raise ValueError("--baseline-report requires Dev review and --comment-file")
-    if human_action is not None and human_action not in _HUMAN_ACTION_CODES:
+    if human_action is not None and human_action not in HUMAN_ACTION_CODES:
         raise ValueError(f"Invalid human_action code: {human_action}")
     if qa_action is not None and qa_action not in _QA_ACTION_CODES:
         raise ValueError(f"Invalid qa_action code: {qa_action}")
@@ -1392,7 +1392,7 @@ def parse_worker_args(argv=None):
     parser.add_argument("--outcome")
     parser.add_argument("--base")
     parser.add_argument("--expected-tree")
-    parser.add_argument("--human-action", choices=_HUMAN_ACTION_CODES)
+    parser.add_argument("--human-action", choices=HUMAN_ACTION_CODES)
     parser.add_argument("--qa-action", choices=_QA_ACTION_CODES)
     parser.add_argument("--qa-retry-reason", choices=qa_paths.RETRY_ACTIONS)
     parser.add_argument("--qa-restart-safe", action="store_true", help="All attempts were read-only, no account state to preserve")

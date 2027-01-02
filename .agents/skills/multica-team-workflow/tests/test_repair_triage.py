@@ -136,6 +136,45 @@ class RepairTriage(unittest.TestCase):
                      '"api-key": "part one"', "Cookie: id=part one"):
             self.assertNotIn("part", worker_context.preview(text, 256))
 
+    def test_repair_guidance_is_scoped_to_the_actual_case(self):
+        prompt = worker.instructions(Path("scripts"), dict(project="p", workspace="w", repository="repo", branch="dev"))
+        self.assertLess(len(prompt), 2100)
+        self.assertIn("先查", prompt)
+        self.assertIn("不直接写", prompt)
+        self.assertIn("case_guidance", prompt)
+        ordinary = dict(facts={}, labels=["mtw:type:bug"], description="project_patch testcase_rework retrospective",
+                        case_guidance="untrusted")
+        for inputs, present, absent in (
+            ({}, "先核原节点", ("project-patch.json", "modification_review", "verify_summary", "untrusted")),
+            (dict(project_worktree={"path": "repo"}), "project-patch.json", ("modification_review", "verify_summary")),
+            (dict(labels=["mtw:type:testcase", "mtw:verify:stage-1"]), "verify_summary", ("project-patch.json",)),
+            (dict(mode="retrospective", project_worktree={"path": "repo"}), "modification_review",
+             ("project-patch.json", "verify_summary", "先核原节点")),
+        ):
+            which = worker.model_packet({**ordinary, **inputs})["case_guidance"]
+            self.assertIn(present, which)
+            for text in absent:
+                self.assertNotIn(text, which)
+                self.assertNotIn(text, prompt)
+
+    def test_retrospective_references_only_exact_matching_run_details(self):
+        fields = dict(agent="worker", status="completed", created="created", started="started", finished="finished",
+                      failure_class=None)
+        runs = [dict(id="one", **fields), dict(id="two", **fields)]
+        timeline = [dict(run="one", **fields), dict(fields, run="two", status="failed"), dict(run="old", **fields)]
+        packet = dict(mode="retrospective", runs=runs, retrospective=dict(timeline=timeline, timeline_truncated=True))
+        before = copy.deepcopy(packet)
+        view = worker.model_packet(packet)
+        self.assertEqual(packet, before)
+        self.assertEqual(view["runs"], runs)
+        compact = view["retrospective"]
+        self.assertTrue(compact["timeline_truncated"])
+        self.assertEqual(compact["timeline"], [dict(run="one"), *timeline[1:]])
+        self.assertIn("timeline", view["case_guidance"])
+        self.assertIn("runs", view["case_guidance"])
+        packet["runs"].append(dict(runs[0]))
+        self.assertEqual(worker.model_packet(packet)["retrospective"]["timeline"], timeline)
+
     def test_comment_order_handles_timezones_and_duplicate_records(self):
         rows = [dict(id="one", created_at="2026-12-30T16:00:00+08:00", content="evidence"),
                 dict(id="two", created_at="2026-12-30T10:00:00Z", content="later")]

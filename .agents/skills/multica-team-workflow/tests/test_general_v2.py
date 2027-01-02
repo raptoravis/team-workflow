@@ -1,6 +1,5 @@
 import copy
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -16,7 +15,6 @@ import generalbot as gb
 import general_delivery as delivery
 import general_quality as quality
 import general_followup as followup
-from native_autopilots import rule_specs
 from test_generalbot import NOW, issue
 
 A, B, C = ("a"*40, "b"*40, "c"*40)

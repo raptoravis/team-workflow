@@ -630,14 +630,36 @@ class NativeVerifyTests(unittest.TestCase):
                     checklist = Path(tmp) / "findings.json"
                     checklist.write_text(json.dumps(finding()), encoding="utf-8")
                     args += ["--checklist-file", str(checklist)]
+                if outcome == "human":
+                    args += ["--human-action", "decision"]
                 with patch.object(nv, "VerifyIO", return_value=io), patch("builtins.print") as output:
                     self.assertEqual(nv.main(args), 0)
                     self.assertTrue(json.loads(output.call_args.args[0])["ok"])
                 self.assertEqual(meta["mtw_result"], f"{ticket}:{outcome}")
+                if outcome == "human":
+                    self.assertEqual(meta["mtw_human_action"], f"{ticket}:decision")
                 self.assertFalse(worker.report_failure(ticket, "human")["ok"])
                 self.assertIn("ticket_already_reported", worker.finalize()["reasons"])
                 self.assertEqual(meta["mtw_result"], f"{ticket}:{outcome}")
                 self.assertNotIn("mtw_consumed", meta)
+
+    def test_verify_human_action_cannot_convert_retry_or_override_an_existing_hold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            io = FakeVerifyIO(tmp)
+            ticket = f"500.n5.verify.{VER_ID}"
+            claim, meta = self._seed_issue(io, stage="mtw:verify:stage-1", ticket=ticket)
+            io.runs[ISSUE_ID].append(dict(id="run", status="running", agent_id=VER_ID))
+            meta["mtw_native_claim"] = json.dumps(dict(claim, run_id="run"))
+            worker = self._make_verifier(io)
+            self.assertEqual(worker.preflight()["outcome"], "ready")
+            for outcome, action in (("retry", "decision"), ("human", "arbitrary")):
+                self.assertFalse(worker.report_failure(ticket, outcome, human_action=action)["ok"])
+                self.assertNotIn("mtw_result", meta)
+                self.assertNotIn("mtw_human_action", meta)
+            meta["mtw_human_action"] = ticket + ":access"
+            self.assertFalse(worker.report_failure(ticket, "human", human_action="environment")["ok"])
+            self.assertEqual(meta["mtw_human_action"], ticket + ":access")
+            self.assertNotIn("mtw_result", meta)
 
     def test_cli_reports_scheduled_wake_without_changing_the_published_result(self):
         with tempfile.TemporaryDirectory() as tmp:

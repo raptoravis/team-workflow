@@ -73,6 +73,8 @@ class StageTwo(unittest.TestCase):
         self.io.cli = cli
         result = self.worker.stage2_plan()
         self.assertEqual(result["outcome"], "ready")
+        self.assertIn("逐文件隔离复跑", result["acceptance_retry"])
+        self.assertIn("每个已验目标树", result["baseline_report_format"])
         record = next(t for t in result["threads"] if t["id"] == human["id"])
         self.assertTrue(record["human"])
         self.assertIn(vf.SHA_MERGED, record["preview"])

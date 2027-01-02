@@ -79,6 +79,11 @@ def _read_marker(text, marker, validate, *, ignore_drafts=False):
         return {}
     if not isinstance(text, str):
         raise ValueError("Execution environment declaration must be text")
+    # Most issues have no declaration. Keep the bare name in the probe so a
+    # malformed or incomplete marker still reaches the strict parser below.
+    name = marker.rstrip()
+    if name not in text:
+        return {}
     found = None
     fence_char, fence_width = "", 0
     lines = text.splitlines()
@@ -108,7 +113,7 @@ def _read_marker(text, marker, validate, *, ignore_drafts=False):
                 draft_end = draft_ends[opening[1]]
                 continue
         declaration = line.lstrip(" \t")
-        if not declaration.startswith(marker.rstrip()):
+        if not declaration.startswith(name):
             continue
         if found is not None or not declaration.startswith(marker):
             raise ValueError("Duplicate or malformed execution environment declaration")

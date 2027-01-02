@@ -45,7 +45,8 @@ class BaselineRegression(unittest.TestCase):
         self.data = dict(ticket=self.ticket, base=fx.SHA_BASE, command="pytest tests/test_old.py",
                          environment="sqlite", baseline=self.cases, targets={fx.SHA_TREE: self.cases})
         self.report.write_text(json.dumps(self.data))
-        self.assertEqual(self.worker.preflight(auto_report=True)["outcome"], "ready")
+        self.preflight = self.worker.preflight(auto_report=True)
+        self.assertEqual(self.preflight["outcome"], "ready")
 
     def checks(self):
         return self.worker.run_checks(checks_file=self.spec, evidence_dir=self.spec.parent / "logs")
@@ -325,7 +326,8 @@ class BaselineRegression(unittest.TestCase):
         self.assertNotIn("mtw_result", self.meta)
 
     def test_policy_states_field_limit(self):
-        self.assertIn(f"不超过 {baseline.MAX_FIELD} 字符", baseline.POLICY)
+        self.assertIn("baseline_report_format", baseline.POLICY)
+        self.assertIn(f"不超过 {baseline.MAX_FIELD} 字符", self.preflight["baseline_report_format"])
 
     def test_required_mtw_test_case_on_current_issue_cannot_be_excused(self):
         self.assertTrue(self.checks()["ok"])

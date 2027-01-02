@@ -88,6 +88,8 @@ def get(url):
 
 
 def healthy(state):
+    if state.get("stop") or state.get("error") or state.get("status") == "starting":
+        return False
     try:
         seen = []
         for key in ("backend_a", "backend_b"):
@@ -96,7 +98,7 @@ def healthy(state):
                 return False
             seen.append(meta["pid"])
         return len(set(seen)) == 2 and get(state["origin"] + state["health"]).get("ok") is True
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
         return False
 
 
@@ -105,24 +107,23 @@ def ensure(repo, sha):
     root.mkdir(parents=True, exist_ok=True)
     marker = root / "fixture.json"
     with local._prepare_lock(root):
-        if (root / "snapshot").is_dir():
-            prepare_assets(root / "snapshot")
+        snapshot = root / "snapshot"
         if marker.is_file():
             state = json.loads(marker.read_text())
-            if healthy(state):
+            if state.get("sha") == sha and snapshot.is_dir() and healthy(state):
+                prepare_assets(snapshot)
                 state["last_used"] = time.time()
                 local.save(marker, state)
                 return state
             if any(local._pid_alive(state.get(k)) for k in ("supervisor_pid", "backend_pid_a", "backend_pid_b", "frontend_pid")):
                 raise ValueError("Existing fixture process needs its recorded cleanup before restart")
-        snapshot = root / "snapshot"
         if not snapshot.exists():
             cfg, paths = extraction_layout(repo, sha)
             paths.extend(cfg[k] for k in ("backend", "frontend", "packages", "scripts"))
             extract_paths(repo, snapshot, sha, [*paths, ".mtw/verify", qa_setup.PATH, qa_project.SERVER])
         prepare_assets(snapshot)
         # Reuse locked dependencies; source and all runtime writes stay in the disposable snapshot.
-        python = local._ensure_backend_venv(root, snapshot, repo)
+        local._ensure_backend_venv(root, snapshot, repo)
         local._ensure_frontend_modules(root, snapshot, repo)
         root.joinpath("logs").mkdir(exist_ok=True)
         local.save(marker, dict(sha=sha, status="starting", last_used=time.time()))
@@ -132,20 +133,22 @@ def ensure(repo, sha):
                            creationflags=local._detached_flags(breakaway=True),
                            start_new_session=os.name != "nt", close_fds=True)
             try:
-                subprocess.Popen(command, **options)
+                supervisor = subprocess.Popen(command, **options)
             except PermissionError:
                 if os.name != "nt":
                     raise
                 options["creationflags"] = local._detached_flags(breakaway=False)
-                subprocess.Popen(command, **options)
+                supervisor = subprocess.Popen(command, **options)
         deadline = time.monotonic() + 240
         while time.monotonic() < deadline:
             if marker.is_file():
                 state = json.loads(marker.read_text())
-                if healthy(state):
-                    return state
                 if state.get("error"):
                     raise ValueError(state["error"])
+                if state.get("sha") == sha and healthy(state) and supervisor.poll() is None:
+                    return state
+            if supervisor.poll() is not None:
+                raise ValueError("Fixture supervisor exited before readiness; inspect its private log")
             time.sleep(2)
         raise ValueError("Fixture stack readiness timed out; inspect its owned logs")
 
@@ -154,8 +157,9 @@ def supervise(repo, sha):
     root = root_for(sha)
     snapshot = root / "snapshot"
     verify = load_verify(snapshot)
-    # Resolve the exact lock-pinned interpreter through the same manager used by ordinary QA.
-    python = local._ensure_backend_venv(root, snapshot, repo)
+    # The parent already prepared dependencies. Recheck the lock before use
+    # without repeating a failed installer when a matching checkout was used.
+    python = local._ensure_backend_venv(root, snapshot, repo, reuse_only=True)
     ports = []
     spec = qa_project.server(snapshot)
     layout = qa_project.layout(snapshot)
@@ -195,7 +199,8 @@ def supervise(repo, sha):
                     if get(f"http://127.0.0.1:{port}" + spec["health"]).get("ok"):
                         break
                 except (OSError, ValueError):
-                    time.sleep(1)
+                    pass
+                time.sleep(1)  # HTTP 200 with ok=false still needs a bounded polling interval.
             else:
                 raise ValueError("Fixture backend startup timeout")
         preload = root / "next_preload.cjs"

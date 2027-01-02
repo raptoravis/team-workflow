@@ -21,7 +21,7 @@ import work_window as ww
 import issue_intake
 import queue_drain
 import worker_context
-from native_autopilots import legacy_scan_spec, rule_specs
+from native_autopilots import legacy_scan_spec
 from native_contract import (
     WORK_MODE_KEY,
     WORK_MODE_MARKER,
@@ -1878,7 +1878,7 @@ class WorkWindowFeishuNotificationTests(unittest.TestCase):
 
     def test_scheduled_resume_handles_drained_run_for_and_pause_at_windows(self):
         from native_health import scheduled_work_window_resume
-        from native_contract import default_work_schedule, encode_work_schedule, encode_work_window, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY
+        from native_contract import encode_work_schedule, encode_work_window, WORK_SCHEDULE_KEY, WORK_WINDOW_KEY
         # Wednesday 09:05 CST (01:05Z) after Tuesday run_for window drained and paused at 18:10 CST (10:10Z)
         now = datetime(2026, 12, 23, 1, 5, 0, tzinfo=timezone.utc)
         meta = {

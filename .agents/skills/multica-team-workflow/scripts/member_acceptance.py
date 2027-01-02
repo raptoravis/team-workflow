@@ -23,6 +23,7 @@ from workflow_admin import require_operator
 
 PREFIX = "mtw:member-acceptance:"
 MARKER = "MTW_REMOTE_RUNTIME_SMOKE "
+PROBE = "scripts/member_acceptance_probe.py"
 MODULES = ("metadata_budget", "native_dispatch", "incident_guidance", "project_rsi_worker", "native_verify")
 CHECKS = frozenset(("installed_byte_identity", "installed_import_origins", "peak_then_cleanup", "wire_escaping",
                     "actual_dry_handoff", "consumed_recovery", "dependency_integrity", "rsi_context_selection",
@@ -94,6 +95,7 @@ def targets(home, state, local, binding, selected):
         require(proof["skill"] in members.attachments(aid), "Member package not attached")
         result.append(dict(agent=aid, role=role, name=agent["name"], runtime=agent["runtime_id"], version=version,
             home=pin["home"], python=pin["python"], skill=pin["skill"], settings=snapshot(agent), source_files=len(files),
+            installed_probe_sha256=hashlib.sha256(files[PROBE]).hexdigest() if PROBE in files else None,
             module_sha256={n: hashlib.sha256(files["scripts/" + n + ".py"]).hexdigest() for n in MODULES}))
     return result
 
@@ -102,19 +104,36 @@ def commands(node, probe, challenge):
     skill_path = '"$CODEX_HOME/skills/' + node["skill"]
     read = "cat " + skill_path + '/SKILL.md"'
     prepare = node["python"] + " -I -B " + skill_path + '/prepare.py" ' + shlex.quote(node["home"]) + " " + node["version"]
-    args = [node["python"], "-I", "-B", "-X", "utf8", "-",
+    body = probe.encode()
+    digest = hashlib.sha256(body).hexdigest()
+    args = [node["python"], "-I", "-B", "-X", "utf8"]
+    if node.get("installed_probe_sha256") == digest:
+        # Execute precisely the bytes just verified, never re-open the path after checking it.
+        code = ('import hashlib,sys;from pathlib import Path;'
+                f'p=Path(sys.argv[1])/"{PROBE}";'
+                f'p.resolve()==p and p.is_file() and p.stat().st_size=={len(body)} or sys.exit("Invalid probe path or size");'
+                f'src=p.read_bytes();hashlib.sha256(src).hexdigest()=="{digest}" or sys.exit("Probe changed");'
+                'exec(compile(src,"<mtw-member-acceptance>","exec"))')
+        args += ["-c", code]
+    else:
+        args += ["-"]
+    args += [
             node["home"] + "/releases/" + node["version"], node["agent"], challenge, node["version"]]
-    return dict(read=read,
-        prepare=prepare + " && printf '\\nMTW_ACCEPTANCE_EXIT prepare 0\\n'",
-        probe=shlex.join(args) + " <<'MTW_MEMBER_ACCEPTANCE_PROBE' && printf '\\nMTW_ACCEPTANCE_EXIT probe 0\\n'\n"
-              + probe.rstrip() + "\nMTW_MEMBER_ACCEPTANCE_PROBE")
+    command = shlex.join(args)
+    if node.get("installed_probe_sha256") == digest:
+        command += " && printf '\\nMTW_ACCEPTANCE_EXIT probe 0\\n'"
+    else:
+        # Keep legacy-package checks visible; opaque payloads caused redundant metadata reads.
+        command += (" <<'MTW_MEMBER_ACCEPTANCE_PROBE' && printf '\\nMTW_ACCEPTANCE_EXIT probe 0\\n'\n"
+                    + probe.replace("\r\n", "\n").rstrip() + "\nMTW_MEMBER_ACCEPTANCE_PROBE")
+    return dict(read=read, prepare=prepare + " && printf '\\nMTW_ACCEPTANCE_EXIT prepare 0\\n'", probe=command)
 
 
 def prompt(cmd, version):
     return ("本次仅为管理员已授权的单次运行包验收（run_only，无业务工单）。只执行下列固定命令，每条最多一次，"
             "先 prepare，再 probe；prepare 未返回 MTW_WORKER_READY " + version + " 时立即停止。"
             "可先用 read 命令读取受管技能。控制端已核验管理员身份、授权密码、签名登记和当前规则归属；"
-            "节点不重复查询 autopilot、Run、工单或其他元数据，透明探针全文已在下方，无需另取任务描述。"
+            "节点不重复查询 autopilot、Run、工单或其他元数据，命令只执行已核验的同版探针，旧包则附透明全文，无需另取任务描述。"
             "节点和任务身份由控制端通过真实 Run 绑定核验；探针不读取任何环境变量。"
             "不自行修改命令、测试或断言，不重试失败；仅受管 prepare 可写入运行包缓存。"
             "不读 .env、登录文件、TaskEnv 或环境变量全集，不修改业务代码、票据、账号、权限、排班，不启动业务检查。"
@@ -207,14 +226,16 @@ def verify_messages(node, messages, task):
         lines = [line[len(MARKER):] for line in output.splitlines() if line.startswith(MARKER)]
         require(len(lines) == 1, "Missing or duplicate probe receipt")
         receipt = json.loads(lines[0])
-        require(receipt.get("schema") == "mtw-remote-runtime-smoke-v1"
+        require(isinstance(receipt, dict) and receipt.get("schema") == "mtw-remote-runtime-smoke-v1"
+                and isinstance(receipt.get("host_fingerprint"), str) and receipt["host_fingerprint"].strip()
                 and receipt.get("agent") == node["agent"] and receipt.get("challenge") == node["challenge"]
                 and receipt.get("release") == node["version"] and receipt.get("task") in (None, task)
                 and receipt.get("release_dir") == node["home"] + "/releases/" + node["version"]
                 and receipt.get("source_files") == node["source_files"]
                 and receipt.get("module_sha256") == node["module_sha256"], "Probe identity or byte evidence mismatch")
         checks = receipt.get("checks") or {}
-        require(checks.keys() == CHECKS and all(value is True for value in checks.values()), "Probe checks incomplete or failed")
+        require(isinstance(checks, dict) and checks.keys() == CHECKS and all(value is True for value in checks.values()),
+                "Probe checks incomplete or failed")
         receipts.append(receipt)
     require(len(ready) == len(receipts) == counts["prepare"] == counts["probe"] == 1, "Acceptance evidence incomplete")
     require(results == calls.keys(), "Tool execution has no complete result")
@@ -265,7 +286,7 @@ class Session:
         existing = existing.get("autopilots", []) if isinstance(existing, dict) else existing
         require(not any(r["title"].startswith(PREFIX) and r["status"] == "active"
                         and r.get("assignee_id") in {n["agent"] for n in nodes} for r in existing), "Unclosed member acceptance exists")
-        probe = Path(__file__).with_name("member_acceptance_probe.py").read_text(encoding="utf-8")
+        probe = Path(__file__).with_name("member_acceptance_probe.py").read_bytes().decode("utf-8")
         for node in nodes:
             node["challenge"] = uuid.uuid4().hex
             node["commands"] = commands(node, probe, node["challenge"])
@@ -303,18 +324,22 @@ class Session:
         for node in self.record["nodes"]:
             node["passed"] = False
             node["terminal"] = False
+            node["untriggered"] = False
             for key in ("error", "receipt", "command_exit_codes", "transcript_sha256"):
                 node.pop(key, None)
             try:
                 require(node["phase"] != "planned", "Node was not launched")
                 self.rule(node)
                 runs = api.cli("autopilot", "runs", node["rule"], "--limit", "100")["runs"]
+                node["untriggered"] = node["phase"] == "create_intent" and runs == []
                 require(len(runs) == 1, "Missing or duplicate acceptance execution; never retrigger")
                 run = runs[0]
                 require(run.get("autopilot_id") == node["rule"] and run.get("source") == "manual", "Acceptance execution source changed")
-                tasks = api.cli("agent", "tasks", node["agent"], "--limit", "200")
-                tasks = tasks.get("tasks", []) if isinstance(tasks, dict) else tasks
-                matches = [t for t in tasks if t["id"] == run["task_id"]]
+                matches = []
+                for tasks in api.agent_task_pages(api.cli, node["agent"]):
+                    matches = [t for t in tasks if t["id"] == run["task_id"]]
+                    if matches:
+                        break
                 require(len(matches) == 1, "Acceptance task missing from member history")
                 task = matches[0]
                 require(task["agent_id"] == node["agent"] and task["runtime_id"] == node["runtime"]
@@ -329,15 +354,16 @@ class Session:
                     require(not any(incoming.get(k) for k in ("has_more", "truncated", "next_cursor")), "Execution evidence truncated")
                     incoming = incoming["messages"]
                 require(all(m["seq"] > since and m["task_id"] == task["id"] for m in incoming), "Invalid incremental evidence")
-                messages.extend(incoming)
-                save(path, messages)
+                if incoming:
+                    messages.extend(incoming)
+                    save(path, messages)
                 require(snapshot(api.cli("agent", "get", node["agent"])) == node["settings"], "Member settings drifted during acceptance")
-                receipt = verify_messages(node, messages, task["id"])
-                require(task["status"] == run["status"] == "completed" and task.get("completed_at"), "Acceptance is not completed")
-                node["receipt"] = receipt
-                node["command_exit_codes"] = dict(prepare=0, probe=0)
-                node["transcript_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-                node["passed"] = True
+                if node["terminal"]:
+                    require(task["status"] == run["status"] == "completed" and task.get("completed_at"), "Acceptance is not completed")
+                    node["receipt"] = verify_messages(node, messages, task["id"])
+                    node["command_exit_codes"] = dict(prepare=0, probe=0)
+                    node["transcript_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                    node["passed"] = True
             except ValueError as error:
                 node["error"] = str(error)
             self.save()
@@ -351,12 +377,11 @@ class Session:
     def finish(self, apply):
         result = self.status()
         if apply:
-            require(all(n["phase"] == "planned" or n.get("terminal") or not n.get("task") for n in self.record["nodes"]),
+            require(all(n["phase"] == "planned" or n["terminal"] or n["untriggered"] for n in self.record["nodes"]),
                     "Active acceptance remains; use status later")
             for node in self.record["nodes"]:
                 if node["phase"] == "planned":
                     continue
-                require(node.get("terminal") or not node.get("task"), "Active acceptance remains; use status later, never cancel unrelated runs")
                 self.authorize()
                 if self.rule(node)["status"] != "paused":
                     api.cli("autopilot", "update", node["rule"], "--status", "paused")

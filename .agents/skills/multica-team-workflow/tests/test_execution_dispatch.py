@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -18,6 +19,7 @@ import worker_context
 import test_dispatch_balance as balance
 import test_native_dispatch as fixtures
 import test_native_verify as verify
+import test_unified_intake as unified
 
 
 def profile(os_name="windows", python="3.12.1", tools=("git",)):
@@ -81,6 +83,92 @@ class ExecutionDispatchTests(unittest.TestCase):
         report = self.fx.dispatcher().run()
         self.assertEqual(report["dispatched"], 1, report)
         self.assertEqual(self.item["assignee_id"], "agent-dev")
+
+    def test_unmatched_qa_waits_without_starving_an_unrelated_session(self):
+        d, cli, cfg = unified.UnifiedTwoStepDispatchAndVerifyTest()._make_dispatcher("dev")
+        scope = cfg["native_scope"]
+        items = []
+        for iid, priority, required in (("windows", "urgent", declaration(os=["windows"])), ("portable", "low", "")):
+            row = cli.add_issue(iid, status="todo", priority=priority, title="mtw:[explore] " + iid,
+                                labels=["mtw:type:explore"], meta={"mtw_native_scope": scope},
+                                desc=f"MTW_QA_SESSION {scope} {iid}\n{required}")
+            row["updated_at"] = row["created_at"] = d.io.now().isoformat()
+            items.append(row)
+        d._settle_and_dispatch_explore_items(items, items, creation_clear=True, pending=None)
+        self.assertEqual(items[1]["assignee_id"], "qa-1")
+        self.assertIsNone(items[0]["assignee_id"])
+        self.assertFalse(cli.runs["windows"])
+        self.assertEqual(d.report["environment_waits"]["windows"]["required"]["os"], ["windows"])
+        self.assertEqual(d.report["dispatched"], 1)
+        self.assertNotIn(dispatch.NEED_HUMAN_LABEL, dispatch.issue_labels(items[0]))
+
+    def test_a_failed_read_of_the_oldest_issue_does_not_abort_the_dev_queue(self):
+        self.item["created_at"] = "2025-01-01T00:00:00Z"
+        other = self.fx.feature("other")
+        original = self.io.cli
+        def read(*args, **kwargs):
+            if args == ("issue", "get", self.item["id"]):
+                raise RuntimeError("502 bad gateway")
+            return original(*args, **kwargs)
+        with patch.object(self.io, "cli", side_effect=read):
+            result = self.fx.dispatcher().run()
+        self.assertEqual(result["exit_reason"], "completed")
+        self.assertIn(dict(id=self.item["id"], reason="issue_io_unavailable"), result["blocked"])
+        self.assertEqual(result["dispatched"], 1)
+        self.assertIsNotNone(other["assignee_id"])
+        self.assertFalse(self.io.runs[self.item["id"]])
+
+    def test_queue_reads_overlap_but_assignment_rechecks_live_requirements(self):
+        other = self.fx.feature("portable")
+        waiting = self.fx.feature("waiting", mtw_native_retry_until=str(int(self.io.now().timestamp()) + 300))
+        barrier = threading.Barrier(2, timeout=2)
+        first = {self.item["id"], other["id"]}
+        original = self.io.cli
+
+        def read(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if args[:2] == ("issue", "get") and args[2] in first:
+                first.remove(args[2])
+                barrier.wait()
+                if args[2] == self.item["id"]:
+                    self.item["description"] = declaration(os=["linux"])
+            return result
+
+        d = self.fx.dispatcher()
+        d.runtime_home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        with patch.object(self.io, "cli", read), patch.object(self.io, "_cli", read, create=True), \
+                patch.object(dispatch.multica_api, "is_real_cli", side_effect=lambda fn: fn is read):
+            result = d.run()
+        self.assertFalse(first)
+        self.assertNotIn(("issue", "get", waiting["id"]), self.io.calls)
+        self.assertEqual(result["dispatched"], 1, result)
+        self.assertFalse(self.io.runs[self.item["id"]])
+        self.assertIsNotNone(other["assignee_id"])
+
+    def test_unreadable_batched_description_never_becomes_an_unconstrained_task(self):
+        for fault in ("incomplete", "foreign", "corrupt"):
+            with self.subTest(fault=fault):
+                fx = balance.DispatchBalanceTests()
+                fx.setUp()
+                first, next_item = fx.feature("first"), fx.feature("next")
+                original = fx.io.cli
+                failed = []
+                def read(*args, **kwargs):
+                    if args == ("issue", "get", "first"):
+                        failed.append(args)
+                        if fault == "corrupt":
+                            raise json.JSONDecodeError("truncated", "{", 1)
+                        return {} if fault == "incomplete" else dict(first, id="foreign")
+                    return original(*args, **kwargs)
+                d = fx.dispatcher()
+                d.runtime_home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+                with patch.object(fx.io, "cli", read), patch.object(fx.io, "_cli", read, create=True), \
+                        patch.object(dispatch.multica_api, "is_real_cli", side_effect=lambda fn: fn is read):
+                    result = d.run()
+                self.assertEqual(len(failed), 1)
+                self.assertFalse(fx.io.runs["first"])
+                self.assertIsNotNone(next_item["assignee_id"])
+                self.assertIn(dict(id="first", reason="issue_io_unavailable"), result["blocked"])
 
     def test_same_machine_companion_must_also_meet_requirements(self):
         for role in ("review", "verify"):

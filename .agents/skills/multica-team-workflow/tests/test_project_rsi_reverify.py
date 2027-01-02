@@ -181,6 +181,26 @@ class Reverify(unittest.TestCase):
             self.resume()
         self.assertEqual(len(self.writes), 1)
 
+    def test_verified_repair_can_requeue_a_typed_environment_stop_but_never_consent(self):
+        self.prepare()
+        facts = self.packet["facts"]
+        pf = dict(json.loads(self.meta["mtw_native_preflight"]), run="last")
+        for code in ("access", "decision", "workspace", "unknown", "environment"):
+            self.meta["mtw_human_action"] = facts["mtw_human_action"] = self.t + ":" + code
+            self.case["fingerprint"] = check.cases.fingerprint(self.i)
+            self.meta["mtw_native_preflight"] = json.dumps(pf)
+            self.assertEqual(check.matches(self.i, self.case, self.state), code == "environment")
+        for change in (dict(run="other"), dict(status="blocked"), dict(reasons=["missing_delivery_authorization"])):
+            with patch.dict(self.meta, mtw_native_preflight=json.dumps(dict(pf, **change))):
+                self.assertFalse(check.matches(self.i, self.case, self.state))
+        with patch.dict(facts, mtw_human_action=self.t + ":decision"):
+            self.assertFalse(check.matches(self.i, self.case, self.state))
+        before = deepcopy(self.i)
+        self.resume()
+        del before["metadata"][rsi_queue.PENDING]
+        self.assertEqual(self.i, before)
+        self.assertEqual(len(self.writes), 1)
+
     def test_late_actions_or_changed_ownership_leave_protection(self):
         self.prepare()
 

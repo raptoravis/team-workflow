@@ -316,10 +316,6 @@ class DecisionResume(unittest.TestCase):
                 self.assertNotIn(th.RESUME_MARKER, human_guidance.render(self.meta, self.ticket, "worker_reported_human:verify"))
 
     def test_sole_blocked_review_reenters_normal_admission_in_one_live_pass(self):
-        from native_autopilots import rule_specs
-
-        self.d.runtime_home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.d.require_live_trigger = True
         stage, ticket = "mtw:review:pending", "301.q.review.agent-review"
         self.claim.update(stage=stage, role="review", agent="agent-review", ticket=ticket, input=self.cand)
         self.run.update(agent_id="agent-review")
@@ -330,6 +326,19 @@ class DecisionResume(unittest.TestCase):
                          mtw_native_claim=json.dumps(self.claim), mtw_human_action=ticket + ":decision")
         self.meta.pop("mtw_reviewed")
         self.decision.update(revision=1, content=f"采用方案 A\n{th.RESUME_MARKER}{stage} {fx.SHA_TREE}")
+        report = self._live_dispatch()
+        self.assertEqual(report["dispatched"], 1, report)
+        self.assertEqual(self.item["assignee_id"], "agent-review")
+        self.assertEqual(self.meta[th.DECISION], ticket + "|c1")
+        self.assertNotEqual(self.meta["mtw_ticket"], ticket)
+        self.assertEqual(json.loads(self.meta["mtw_native_claim"])["input"], self.cand)
+        self.assertNotIn("mtw_reviewed", self.meta)
+
+    def _live_dispatch(self):
+        from native_autopilots import rule_specs
+
+        self.d.runtime_home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.d.require_live_trigger = True
         state = dict(self.cfg, embedded=self.cfg, owner="owner", workflow_version=self.d.config["workflow_version"],
                      autopilot_id="ap-dev")
         (self.d.runtime_home / "native.json").write_text(json.dumps(state))
@@ -352,13 +361,103 @@ class DecisionResume(unittest.TestCase):
             return data
 
         with patch.object(self.io, "cli", side_effect=cli):
-            report = self.d.run()
+            return self.d.run()
+
+    def _before_candidate(self, role="dev", kind="feature"):
+        ticket = f"302.q.{role}.agent-{role}"
+        rid = "54051542-ca86-412a-851f-b71abdbad7cd"
+        self.claim.update(stage=None, role=role, agent=f"agent-{role}", ticket=ticket, run_id=rid, input="")
+        self.run.update(id=rid, agent_id=self.claim["agent"])
+        self.item.update(workspace_id=self.d.workspace)
+        self.item["labels"] = [dict(id="lbl-" + n, name=n) for n in
+                               (nd.NEED_HUMAN_LABEL, "mtw:type:" + kind, "mtw:source:issuebot", "mtw:attempt:0")]
+        self.meta.clear()
+        self.meta.update(mtw_native_scope=self.d.scope, mtw_ticket=ticket, mtw_consumed=ticket,
+                         mtw_result=ticket + ":human", mtw_human_action=ticket + ":decision",
+                         mtw_native_claim=json.dumps(self.claim))
+        marker = f"MTW_RESUME {role} {rid}"
+        self.decision.update(revision=1, content=f"采用方案 A\n{marker}")
+        self.plan_proof.update(run=rid, stage=None,
+                               evidence_revision=general_control.digest([1, self.decision["content"]]))
+        return ticket, marker
+
+    def test_pre_candidate_owner_answer_requeues_dev_once_without_admin_command(self):
+        import human_guidance
+        ticket, marker = self._before_candidate()
+        self.assertIn(marker, human_guidance.render(self.meta, ticket, "worker_reported_human:dev"))
+        report = self._live_dispatch()
         self.assertEqual(report["dispatched"], 1, report)
-        self.assertEqual(self.item["assignee_id"], "agent-review")
         self.assertEqual(self.meta[th.DECISION], ticket + "|c1")
         self.assertNotEqual(self.meta["mtw_ticket"], ticket)
-        self.assertEqual(json.loads(self.meta["mtw_native_claim"])["input"], self.cand)
-        self.assertNotIn("mtw_reviewed", self.meta)
+        self.assertEqual(self.item["assignee_id"], "agent-dev")
+        self.assertEqual(self.item["status"], "in_progress")
+        self.assertEqual(len(self.io.runs[self.item["id"]]), 2)
+        self.assertNotIn(th.INTENT, self.meta)
+        self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(self.item))
+        self.assertNotIn("mtw_candidate", self.meta)
+        self.assertFalse(any(c[:3] == ("issue", "comment", "add") for c in self.io.calls))
+
+    def test_pre_candidate_markers_require_the_original_role_run_and_decision(self):
+        import human_guidance
+        self.d.scan_publish = "split"
+        for role, kind in (("dev", "bug"), ("scan", "catalog"), ("testcase", "testcase")):
+            ticket, marker = self._before_candidate(role, kind)
+            self.assertEqual(self.plan(), (th.DECISION, ticket + "|c1"))
+            if role != "dev":
+                with patch.object(self.d, "scan_publish" if role == "scan" else "test_publish", "deny"):
+                    self.assertIsNone(self.plan())
+            for change in (dict(mtw_human_action=ticket + ":access"), dict(mtw_human_action=ticket + ":environment"),
+                           dict(mtw_human_action=ticket + ":workspace"), dict(mtw_human_action="prior:decision"),
+                           dict(mtw_candidate=self.cand), dict(mtw_intake_requests="pending"), dict(mtw_pr="33"),
+                           dict(mtw_native_claim=json.dumps(dict(self.claim, input=self.cand)))):
+                with self.subTest(role=role, change=change), patch.dict(self.meta, change):
+                    self.assertIsNone(self.plan())
+                    self.assertNotIn(th.RESUME_MARKER, human_guidance.render(
+                        self.meta, ticket, "worker_reported_human:" + role))
+            for content in (marker, "同意", "同意\n" + marker + "1", "同意\n" + marker.replace(role, "review")):
+                with patch.dict(self.decision, content=content):
+                    self.plan_proof["evidence_revision"] = general_control.digest([1, content])
+                    self.assertIsNone(self.plan())
+
+    def test_pre_candidate_workspace_or_node_holds_prevent_a_release(self):
+        self._before_candidate()
+        with patch.dict(self.d._control_meta, {nd.BOT_PAUSE_PREFIX + "agent-dev": ""}):
+            self.assertIsNone(self.plan())
+        for ws in (dict(state="ready", issue="other", scope=self.d.scope),
+                   dict(state="prepared", issue=self.item["id"], scope=self.d.scope)):
+            with patch.dict(self.meta, mtw_issue_workspace=json.dumps(ws)):
+                self.assertIsNone(self.plan())
+
+    def test_an_edit_after_unassignment_keeps_the_hold_even_with_the_same_comment_id(self):
+        self._before_candidate()
+        original = self.io.cli
+        def edit(*args, **kwargs):
+            value = original(*args, **kwargs)
+            if args[:2] == ("issue", "assign") and "--unassign" in args:
+                self.decision.update(revision=2, content=self.decision["content"].replace("方案 A", "方案 B"))
+            return value
+        with patch.object(self.io, "cli", side_effect=edit):
+            report = self._live_dispatch()
+        self.assertEqual(self.decision["revision"], 2)
+        self.assertEqual(report["dispatched"], 0)
+        self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(self.item))
+        self.assertIn(th.INTENT, self.meta)
+
+    def test_outsider_cannot_restart_pre_candidate_work(self):
+        ticket, _ = self._before_candidate()
+        self.decision["author_id"] = "another-member"
+        report = self._live_dispatch()
+        self.assertEqual(report["dispatched"], 0)
+        self.assertEqual(self.meta["mtw_ticket"], ticket)
+        self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(self.item))
+        self.assertNotIn(th.INTENT, self.meta)
+
+    def test_waiting_for_decision_does_not_poll_prs_without_a_marker(self):
+        self.comments.clear()
+        with patch.object(self.io, "cli", wraps=self.io.cli) as calls:
+            self.assertIsNone(self.plan())
+        self.assertFalse(any(c.args[:2] == ("issue", "pull-requests") for c in calls.call_args_list))
+        self.unblock.assert_not_called()
 
     def test_unassigned_resume_requires_both_durable_proofs(self):
         self.item.update(assignee_id=None, status="in_review")

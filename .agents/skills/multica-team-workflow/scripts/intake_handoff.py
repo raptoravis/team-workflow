@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+from os.path import commonprefix
 import re
 import subprocess
 import sys
@@ -148,6 +149,18 @@ def group_titles(view):
                 saved -= len(_compact_json(groups[key])) + 1
             saved += len(prefix) + len(kind)
             groups[key]["rows"].append([number[len(prefix):], title[len(kind):]])
+    for group in groups.values():
+        rows = group["rows"]
+        if len(rows) < 2:
+            continue
+        # Work only on the redacted view. The same two concatenations restore
+        # every title, including identical titles in different issue states.
+        shared = commonprefix([title for _, title in rows])
+        if shared:
+            group["title_prefix"] += shared
+            saved += (len(rows) - 1) * len(shared)
+            for row in rows:
+                row[1] = row[1][len(shared):]
     if saved <= 0:
         return view
     return dict({k: v for k, v in view.items() if k not in ("open", "closed")}, groups=list(groups.values()))
@@ -505,9 +518,11 @@ def _extract_explorebot_draft_body(description: str, item: dict[str, Any]) -> st
 
 def inspect_handoff(
     cli, *, project: str, scope: str, issue_id: str, agent: str, ticket: Any = dispatch_runtime._UNSET,
-    with_inventory=False, draft_id=None,
+    with_inventory=False, draft_id=None, known=None,
 ) -> dict[str, Any]:
     """Read staged findings and full descriptions for an Issuebot intake handoff run."""
+    if known is not None and not with_inventory:
+        raise ValueError("--known requires --with-inventory for inspect")
     issue, bound, meta = _verify_issuebot_owner(
         cli, issue_id, project=project, scope=scope, ticket=ticket, agent=agent,
     )
@@ -520,14 +535,13 @@ def inspect_handoff(
         return dict(issue_id=issue_id, identifier=issue.get("identifier"), ticket=bound["ticket"],
                     resume_ref=_resume_ref(bound, meta, reqs))
 
-    comments_by_id: dict[str, str] = {}
-    missing: set[str] = set()
     drafts = [entry for entry in reqs["items"] if draft_id is None or entry["id"] == draft_id]
     if not drafts:
         raise ValueError("Unknown staged draft")
     requested = {entry["comment_id"] for entry in drafts if entry.get("comment_id") and not entry.get("body")}
-    if requested:
-        raw_comments = [] if draft_id is not None else cli("issue", "comment", "list", issue_id) or []
+    def read_comments():
+        comments_by_id: dict[str, str] = {}
+        raw_comments = [] if len(requested) == 1 else cli("issue", "comment", "list", issue_id) or []
         if isinstance(raw_comments, dict):
             raw_comments = raw_comments.get("comments") or []
         for c in raw_comments:
@@ -550,6 +564,19 @@ def inspect_handoff(
         missing = requested - comments_by_id.keys()
         if missing:
             comments_by_id.update(multica_api.parallel_reads({cid: lambda c=cid: fetch_root(c) for cid in missing}))
+        return comments_by_id
+
+    def read_inventory():
+        return inventory(cli, project, open_only=_only_open(reqs), known=known)
+
+    # Inspect is read-only. submit_staged still scans the live inventory first,
+    # then rechecks the exact draft, Run, controller and ownership before creation.
+    index = None
+    if requested and with_inventory and multica_api.is_real_cli(cli):
+        found = multica_api.parallel_reads(dict(comments=read_comments, inventory=read_inventory))
+        comments_by_id, index = found["comments"], found["inventory"]
+    else:
+        comments_by_id = read_comments() if requested else {}
 
     carrier_desc = str(issue.get("description") or "")
     hydrated = []
@@ -593,7 +620,7 @@ def inspect_handoff(
         "items": hydrated,
     }
     if with_inventory:
-        result["inventory"] = inventory(cli, project, open_only=_only_open(reqs))
+        result["inventory"] = index if index is not None else read_inventory()
     return result
 
 
@@ -950,6 +977,7 @@ def main(argv: list[str] | None = None) -> int:
                            help="Optional expected current Issuebot ticket, checked against the active claim")
     p_inspect.add_argument("--with-inventory", action="store_true",
                            help="Include a compact project title index and references to reviewed drafts")
+    p_inspect.add_argument("--known", help="With --with-inventory, omit titles only when this snapshot still matches")
 
     p_inventory = sub.add_parser("inventory", help="Review issue titles without emitting full JSON pages")
     p_inventory.add_argument("--open-only", action="store_true")
@@ -1033,6 +1061,7 @@ def main(argv: list[str] | None = None) -> int:
                 ticket=args.ticket,
                 agent=args.agent,
                 with_inventory=args.with_inventory,
+                known=args.known,
             )
         elif args.action == "inventory":
             res = inventory(multica_api.cli, args.project, open_only=args.open_only, known=args.known)

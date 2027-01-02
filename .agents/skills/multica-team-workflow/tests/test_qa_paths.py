@@ -374,6 +374,44 @@ class QAPathTests(unittest.TestCase):
                 dispatch(io)
                 self.assertNotIn("mtw_qa_resume", meta)
 
+    def test_same_account_continuation_surfaces_original_progress_in_the_existing_context_read(self):
+        from types import SimpleNamespace
+        import worker_context
+        io, issue = self._two_machine_retry()
+        meta = issue["metadata"]
+        old = meta["mtw_ticket"]
+        meta["mtw_qa_retry_reason"] = old + ":service_timeout"
+        dispatch(io)
+        dispatch(io)
+        issue["workspace_id"] = io.config["workspace"]
+        args = SimpleNamespace(issue=issue["id"], project=issue["project_id"], workspace=issue["workspace_id"],
+                               scope=io.scope, agent=issue["assignee_id"], role="qa")
+        prior = io.runs[issue["id"]][0]["id"]
+        rows = [dict(id="progress", source_task_id=prior, author_type="agent",
+                     content="【QA 续测】已核实入口，等待读取\ntoken=secret")]
+        rows += [dict(id=f"bot-{i}", content="更新", author_type="agent") for i in range(6)]
+        reads = []
+        def cli(*command):
+            if command[:3] == ("issue", "comment", "list"):
+                reads.append(command)
+                return rows
+            return io.cli(*command)
+        result = worker_context.context(cli, args)
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(result["retry_guidance"]["category"], "service_timeout")
+        self.assertEqual(result["retry_guidance"]["prior_reports"], 1)
+        self.assertTrue(result["retry_guidance"]["advisory_only"])
+        self.assertEqual(len(result["threads"]), 4)
+        self.assertTrue(result["threads"][0]["prior_run"])
+        self.assertIn("已核实入口", result["threads"][0]["preview"])
+        self.assertNotIn("secret", json.dumps(result))
+        with patch.dict(meta, mtw_qa_retry_reason=old + ":run_secret_command"):
+            clean = worker_context.context(cli, args)
+            self.assertNotIn("run_secret_command", json.dumps(clean))
+        stale = dict(json.loads(meta[qa_paths.RESUME_KEY]), run="wrong")
+        with patch.dict(meta, {qa_paths.RESUME_KEY: json.dumps(stale)}):
+            self.assertNotIn("retry_guidance", worker_context.context(cli, args))
+
     def test_failed_run_does_not_pin_an_account(self):
         io, issue = self._two_machine_retry(status="failed")
         issue["metadata"]["mtw_native_retries"] = "0"

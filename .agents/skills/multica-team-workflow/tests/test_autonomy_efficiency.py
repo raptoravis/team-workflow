@@ -123,8 +123,22 @@ class AutonomyEfficiency(unittest.TestCase):
         self.assertIn("existing scope", thread["replies"][0]["preview"])
         self.assertNotIn("replies_unavailable", thread)
         self.assertNotIn("private", json.dumps(result))
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 2)  # One bounded read can include the answer and recent status.
         self.assertEqual(calls[-1][-3:], ("--tail", "16", "--summary"))
+
+    def test_two_accepted_answers_share_the_reply_budget_when_both_are_relevant(self):
+        roots = [dict(id=str(i), reply_count=2, question_answer_comment_id=f"a{i}") for i in range(3)]
+        calls = []
+        def read(*args):
+            calls.append(args)
+            if "--roots-only" in args:
+                return roots
+            key = args[5]
+            return [roots[int(key)], dict(id=f"a{key}", parent_id=key, content="answer"),
+                    dict(id=f"bot{key}", parent_id=key, content="ack")]
+        result = context.recent_threads(read, "issue")
+        self.assertEqual([r["id"] for row in result["threads"] for r in row.get("replies", [])], ["a1", "a2"])
+        self.assertEqual(len(calls), 3)
 
     def test_evidence_references_are_lossless_and_do_not_change_the_source(self):
         evidence = "verify-ticket:" + "review-ticket:" + "a" * 2000

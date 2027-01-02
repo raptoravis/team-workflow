@@ -80,8 +80,8 @@ HUMAN_ACTIONS = {
     "access": "请环境负责人确认置顶评论所列操作的授权范围，提供限定测试环境的验证入口或明确拒绝。",
     "scope": "请派单负责人按已测证据缩小剩余验收范围，明确下次只测哪条路径。",
 }
-QA_RESUME = ("满足置顶评论的验收前提后，在原单记录结果。确认没有活动 Run 和其他阻塞，"
-             "设为 Todo、清空负责人，最后移除 mtw:need-human，等 Dispatch 签新票。不要重跑旧 Run。")
+QA_RESUME = ("满足验收前提后在原单记录结果。已转人工且无活动 Run 或其他阻塞时，管理员用 general_control.py --unblock "
+             "核验。脚本恢复 Todo、清空负责人，最后移除人工标记。等 Dispatch 签新票，勿重跑旧 Run。")
 
 
 def human_hint(metadata, ticket):
@@ -97,22 +97,19 @@ def worker_policy(*, doki=False):
                 "按同 SHA 功能清单引用的 .mtw/qa/profiles.json 核实身份和前置条件。")
     return (
         f"{PATH_MARKER}\n有 MTW_QA_PATH 只验指定 id。{profiles}"
-        "先检查 requires，路径不授予权限。旧单按原范围，先测独立部分。仅常规任务且 claim.qa_paths=1 时，"
-        f"{waits} 可暂缓。先试一次允许的等价入口，仍受限评论【QA 暂缓】附 Run、路径、脱敏证据、"
-        "未测项与恢复条件，同因无新证据不重复评论。按原因写回并复核 mtw_result=TICKET:wait_fixture 等，"
-        "不关单、不消费、不改派。此规则优先于通用阻塞规则。身份、授权、账单异常或需求冲突仍报 human。"
+        "核 requires，路径不授权。旧单按原范围，先测独立部分。仅常规任务且 claim.qa_paths=1 时，"
+        f"{waits} 可暂缓。先试一次获准等价入口，仍受限评论【QA 暂缓】附 Run、路径、脱敏证据、未测项及恢复条件。"
+        "同因无新证据不重复评论，用 submit 核对本票 wait_*。不关单、不消费、不改派。身份、授权、账单异常或需求冲突报 human。"
         "\n网络诊断含资源计时，输出前只留预定义接口类别、方法、状态码和次数，禁贴或截取 URL、路径、标识或异常原文。"
         "按实测版配置与 SDK 用途确认公开项目标识（如 PostHog project token），不得仅凭前缀或前端可见性判定。"
         "误显公开标识或其片段、无关统计被拦截时，脱敏继续原用例，不因此报 human 或 wait_guard。拦截阻断必测项仍按暂缓规则。"
         "权限不明先停采集并核实，禁止试探权限。疑似私密凭据泄露或仍无法排除风险，立即停止相关操作并按凭据保护规则脱敏报 human。"
-        "\n报 human 的置顶评论首行写【QA 阻塞】请具体角色完成具体动作。证据前列出「请谁做什么」「完成标准」"
-        "「如何恢复」。写明操作入口、作用范围、要提供的测试数据或要决定的选项、如何验证及回填哪些非敏感信息。"
-        "不要只说请排查。恢复步骤如下。" + QA_RESUME +
-        "仅在适用时，写结果前写并回读 mtw_qa_action=TICKET:CODE，CODE 选 "
+        "\n置顶【QA 阻塞】先写「请谁做什么」「完成标准」「如何恢复」，列入口、范围、数据或选项、复验及脱敏回填要求。"
+        + QA_RESUME +
+        "human 用 --qa-action 由 submit 写回读 mtw_qa_action=TICKET:CODE。"
         "environment 运行环境、model 模型配置、art 缺图草稿、identity 身份、billing 账单、decision 验收决策、access 授权、scope 拆分范围。"
-        "受管运行包未同步、依赖缺失或已授权验证入口在本节点不可用，使用 environment，附节点与版本证据，先交技术修复流程。"
-        "access 仅用于确实需要新增授权或改变权限范围的决定，不能用来表示运行包或依赖问题。"
-        "缺测试数据可自动暂缓时仍优先 wait_fixture，勿为通知升级人工。"
+        "受管运行包未同步、缺依赖或已授权入口不可用选 environment，附节点及版本先交技术修复。"
+        "access 仅用于确实需要新增授权或变更权限。缺数据优先 wait_fixture。"
     )
 
 

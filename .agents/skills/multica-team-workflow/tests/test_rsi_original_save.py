@@ -1,5 +1,4 @@
 import env_isolation  # noqa: F401
-import copy
 from pathlib import Path
 import unittest
 from unittest.mock import patch

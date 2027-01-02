@@ -196,10 +196,32 @@ def issue_meta(issue) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
+HUMAN_ACTION_CODES = ("access", "decision", "workspace", "environment")
+
+
 def ticket_actions(meta, ticket):
     """Return only explicit requests belonging to this exact ticket, including partial reports."""
     return {key: meta[key] for key in ("mtw_human_action", "mtw_qa_action")
             if ticket and isinstance(meta.get(key), str) and meta[key].startswith(ticket + ":")}
+
+
+def stage_one_environment_stop(meta, claim):
+    """An explicit local failure after a successful preflight, before testing or delivery."""
+    ticket = meta.get("mtw_ticket")
+    pf = parse_json_str(meta.get("mtw_native_preflight"))
+    reviewed = meta.get("mtw_reviewed")
+    if (not isinstance(ticket, str) or not isinstance(pf, dict) or not isinstance(reviewed, str)
+            or claim.get("ticket") != ticket or claim.get("state") != "assigned" or claim.get("role") != "verify"
+            or claim.get("stage") != "mtw:verify:stage-1" or not claim.get("run_id") or not claim.get("agent")
+            or meta.get("mtw_human_action") != ticket + ":environment" or meta.get("mtw_result") != ticket + ":human"
+            or "mtw_qa_action" in meta or "mtw_tested" in meta or "mtw_issue_workspace" not in meta
+            or pf.get("status") != "ready" or pf.get("reasons")
+            or (pf.get("ticket"), pf.get("run"), pf.get("agent")) != (ticket, claim["run_id"], claim["agent"])):
+        return False
+    reviewer, _, candidate = reviewed.partition(":")
+    return bool((parse_ticket(reviewer) or {}).get("role") == "review"
+                and reviewed == claim.get("input") == meta.get("mtw_review_input")
+                and candidate == meta.get("mtw_candidate") and parse_candidate(candidate))
 
 
 def effective_issue_priority_rank(item) -> int:

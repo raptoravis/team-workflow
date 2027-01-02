@@ -62,6 +62,12 @@ class InstructionContracts(unittest.TestCase):
         self.assertNotIn("differential_format", work_handoff.guidance("dev", dict(id="bug", labels=[dict(name="mtw:type:bug")])))
         opt = work_handoff.guidance("dev", dict(id="opt", labels=[dict(name="mtw:type:optimization")]))
         self.assertIn("差分用 --baseline-report", opt["differential_format"])
+        for role in ("dev", "review"):
+            guidance = work_handoff.guidance(role, dict(id="opt", labels=[dict(name="mtw:type:optimization")]))
+            self.assertIn("同命令、依赖、数据、环境各跑两轮", guidance["differential_instructions"])
+            self.assertNotIn("同命令、依赖、数据、环境各跑两轮", roles[role])
+            self.assertNotIn("differential_instructions", work_handoff.guidance(
+                role, dict(id="bug", labels=[dict(name="mtw:type:bug")])))
         self.assertIn("mtw_differential", roles["review"])
         self.assertIn("differential_required", roles["verify"])
         self.assertNotIn("仅限额外扩展回归", roles["verify"])

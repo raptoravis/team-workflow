@@ -3,7 +3,7 @@
 import re
 
 import qa_paths
-from native_contract import POLICY, parse_candidate, parse_json_str
+from native_contract import POLICY, parse_json_str
 
 
 _ROLES = {"qa": "QA", "dev": "开发", "review": "审查", "verify": "验收",
@@ -158,15 +158,13 @@ REWORK_RESUME = (
 
 
 def _resume_marker(meta, ticket):
-    """Offer the in-thread release only for a stage a person can clear, bound to its exact candidate tree."""
-    from technical_handoff import decision_allowed
-    claim, candidate = parse_json_str(meta.get("mtw_native_claim")), parse_candidate(meta.get("mtw_candidate"))
-    if (not isinstance(claim, dict) or claim.get("ticket") != ticket or not candidate or not candidate["tree"]
-            or claim.get("stage") not in ("mtw:review:pending", "mtw:verify:stage-1")
-            or meta.get("mtw_result") != ticket + ":human" or not decision_allowed(meta, ticket)):
+    """Only emit the exact release marker the dispatcher can validate."""
+    from technical_handoff import RESUME_MARKER, decision_target
+    target = decision_target(meta, parse_json_str(meta.get("mtw_native_claim")))
+    if not target or ticket != meta.get("mtw_ticket"):
         return ""
-    return (f" 管理员、技术负责人或有权的提单人也可在原单新建根评论说明决定，单独一行写 "
-            f"`MTW_RESUME {claim['stage']} {candidate['tree']}`，Dispatch 核验后自动解阻，重新执行本阶段检查。")
+    return ("管理员、技术负责人或有权的提单人在原单新建根评论说明决定，单独一行写 "
+            f"`{RESUME_MARKER}{target[0]} {target[1]}`。Dispatch 核验后自动解阻并按原流程重新派单。")
 
 
 def render(meta, ticket, reason, *, merge_pending=False, legacy=False):
@@ -177,7 +175,7 @@ def render(meta, ticket, reason, *, merge_pending=False, legacy=False):
     elif not legacy and ticket and meta.get("mtw_auto_deploy_ticket") == ticket:
         resume = "在本单记录测试站版本，等待巡检确认部署后恢复派测。"
     elif not legacy and reason.startswith("qa_"):
-        resume = "在本单记录复验结果。确认无活动运行及其他阻塞后，设为 Todo、清空负责人，最后移除 `mtw:need-human`，等待重新派测。"
+        resume = qa_paths.QA_RESUME
     elif not legacy and ticket and meta.get("mtw_consumed") == ticket and reason in REWORK_REASONS:
         resume = REWORK_RESUME
     elif not legacy and reason.partition(":")[0] in _CI_STALE_REASONS:
@@ -186,8 +184,9 @@ def render(meta, ticket, reason, *, merge_pending=False, legacy=False):
         resume = ("原 CI 问题已修复请直接关闭本单。仍需落地修复（如 diff 范围检查漏检的假绿）时，在本单评论记录需修复的范围，"
                   "设为 Todo、清空负责人，最后移除 `mtw:need-human` 恢复派发。勿重跑旧任务或重复发布。")
     elif not legacy and ticket and meta.get("mtw_consumed") == ticket:
-        resume = ("请管理员或技术负责人在本单新建评论记录处理结果。确认无活动运行和其他阻塞后，由管理员用 `general_control.py --unblock` 核对阶段并解阻。勿重跑旧任务。"
-                  + _resume_marker(meta, ticket))
+        marker = _resume_marker(meta, ticket)
+        resume = ((marker + "若仍未恢复，" if marker else "请管理员或技术负责人在本单新建评论记录处理结果。")
+                  + "确认无活动运行和其他阻塞后，由管理员用 `general_control.py --unblock` 核对阶段并解阻。勿重跑旧任务。")
     else:
         resume = "在本单记录处理结果。仍需继续时，由管理员核对阶段、确认无活动运行和其他阻塞后解阻。勿重跑旧任务或重复发布。"
     lines = ["【需要人工】自动派发已暂停", "", f"**阻塞原因**　{cause}", "", f"**人工操作**　{action}", "", f"**如何恢复**　{resume}"]

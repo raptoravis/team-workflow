@@ -128,6 +128,8 @@ class RecipeContracts(unittest.TestCase):
                 result = worker.preflight()
             self.assertNotIn("task_recipes", result)
             self.assertNotIn("pytest_supplement_guidance", result)
+            self.assertNotIn("acceptance_retry", result)
+            self.assertNotIn("baseline_report_format", result)
             loader.assert_not_called()
 
     def test_native_handoff_binds_recipe_to_ticket_candidate_and_actual_target(self):

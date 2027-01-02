@@ -15,6 +15,34 @@ from unittest.mock import patch
 
 
 class SharedFixtureObjectsTests(unittest.TestCase):
+    def test_dead_supervisor_is_detected_without_waiting_for_the_readiness_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "snapshot").mkdir()
+            with (patch.object(server, "root_for", return_value=root),
+                  patch.object(server, "prepare_assets") as assets,
+                  patch.object(server.local, "_ensure_backend_venv"),
+                  patch.object(server.local, "_ensure_frontend_modules"),
+                  patch.object(server.subprocess, "Popen") as launch,
+                  patch.object(server.time, "sleep", side_effect=AssertionError("waiting on exited process"))):
+                launch.return_value.poll.return_value = 3
+                with self.assertRaisesRegex(ValueError, "supervisor exited"):
+                    server.ensure(root, "a" * 40)
+                self.assertEqual(assets.call_count, 1)
+                self.assertEqual(launch.call_count, 1)
+
+    def test_failed_or_stopping_stack_cannot_be_reused_even_with_responsive_ports(self):
+        sha = "a" * 40
+        state = dict(sha=sha, run_id="r", backend_a="a", backend_b="b", origin="front", health="/health")
+        def get(url):
+            if url == "front/health":
+                return dict(ok=True)
+            return dict(head_sha=sha, run_id="r", pid=1 if url.startswith("a") else 2)
+        with patch.object(server, "get", side_effect=get):
+            self.assertTrue(server.healthy(state))
+            self.assertFalse(server.healthy(dict(state, stop=True)))
+            self.assertFalse(server.healthy(dict(state, error="failed worker")))
+
     def test_changed_fixture_code_gets_a_new_stack_without_reusing_a_stale_process(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

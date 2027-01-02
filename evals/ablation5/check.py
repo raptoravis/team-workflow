@@ -165,19 +165,33 @@ def replay(z):
                               and not any(r["opened"] for r in by_arm.values())])
 
 
+def check_live_roles(selected, bodies, changes):
+    """Pin later role edits separately. The frozen experiment still grades its original bytes."""
+    expected = {k: v for k, v in selected.items() if k.startswith("roles/")}
+    assert set(bodies) == set(expected), "Rendered role inventory changed"
+    for name, change in changes.items():
+        assert name in expected, f"Unknown role revision: {name}"
+        assert change["selected_sha256"] == expected[name], f"Stale selection: {name}"
+        live = change["live_sha256"]
+        assert re.fullmatch("[0-9a-f]{64}", live) and live != expected[name], name
+        assert change["reason"].strip(), name
+        expected[name] = live
+    for name, digest in expected.items():
+        assert exp.sha(bodies[name].encode()) == digest, f"Changed selected instruction: {name}"
+
+
 def check_selection(z, summary):
     assert summary["schedule"]["winner"] == "C" and summary["handoff"]["winner"] == "B"
     assert not (exp.ROOT/"AGENTS.md").exists()
     with contextlib.redirect_stdout(io.StringIO()) as rendered:
         exp.render(exp.ROOT/exp.PKG)
     bodies = json.loads(rendered.getvalue())
-    for name, digest in read_lock(z)["texts"]["B"].items():
-        if name.startswith("roles/"):
-            data = bodies.pop(name).encode()
-        else:
+    selected = read_lock(z)["texts"]["B"]
+    check_live_roles(selected, bodies, exp.read(HERE / "live-roles.json"))
+    for name, digest in selected.items():
+        if not name.startswith("roles/"):
             data = (exp.ROOT/name).read_bytes().replace(b"\r\n", b"\n")
-        assert exp.sha(data) == digest, f"Changed selected instruction: {name}"
-    assert not bodies
+            assert exp.sha(data) == digest, f"Changed selected instruction: {name}"
 
 
 def read_lock(z):

@@ -55,6 +55,11 @@ class VerifyTransientFlakeRetryTests(unittest.TestCase):
         worker = instructions.worker_template("multica-verifybot-gatekeeper", "verify")
         self.assertTrue(worker.startswith(role))
         self.assertLess(len(role), 4500)
+        self.assertIn("acceptance_retry", worker)
+        with tempfile.TemporaryDirectory() as tmp:
+            _, verifier, _, _ = self._stage1_verifier(tmp, f"558.n1.verify.{tnv.VER_ID}")
+            ready = verifier.preflight(auto_report=True)
+        self.assertEqual(ready["outcome"], "ready")
         for expected in (
             "补测避开 run-checks 和依赖安装",
             "瞬时定时/并发峰值/超时波动",
@@ -62,9 +67,14 @@ class VerifyTransientFlakeRetryTests(unittest.TestCase):
             "保持原阈值不删改或跳过门禁",
             "换新 --evidence-dir 干净重跑一次",
             "留证报 --outcome retry 交调度冷却自动复验，勿直接报 human",
-            "确属候选回归、确定性环境故障或重试耗尽再分别报 reject/regression 或 human",
+            "候选回归报 reject/regression",
+            "确定性环境故障查证后报 human --human-action environment",
+            "重试次数由调度器核验",
         ):
-            self.assertIn(expected, role)
+            self.assertIn(expected, ready["acceptance_retry"])
+            self.assertNotIn(expected, worker)
+        self.assertIn("每个已验目标树", ready["baseline_report_format"])
+        self.assertNotIn("缺证据、波动或无法判断报 human", worker)
 
     def test_stage1_report_failure_retry_posts_evidence_and_requires_ready_preflight(self):
         with tempfile.TemporaryDirectory() as tmp:
