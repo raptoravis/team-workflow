@@ -20,22 +20,26 @@ class Service:
     def __init__(self, nodes):
         self.agents = {n["agent"]: dict(id=n["agent"], name=n["agent"], workspace_id="ws", owner_id="member",
             runtime_id=n["runtime"], status="idle", model="fixed", instructions="fixed") for n in nodes}
-        self.rules, self.runs, self.tasks, self.messages = {}, {}, {}, {}
+        self.rules, self.archived, self.triggers = {}, {}, {}
+        self.runs, self.tasks, self.messages = {}, {}, {}
         self.writes = []
         self.lost_create = self.lost_trigger = self.drift_on_create = False
 
-    def __call__(self, *args):
+    def __call__(self, *args, json_output=True):
         op = args[:2]
         if op == ("agent", "get"):
             return copy.deepcopy(self.agents[args[2]])
         if op == ("agent", "tasks"):
             return [copy.deepcopy(t) for t in self.tasks.values() if t["agent_id"] == args[2]]
         if op == ("autopilot", "list"):
-            return list(copy.deepcopy(self.rules).values())
+            return dict(autopilots=list(copy.deepcopy(self.rules).values()), total=len(self.rules))
         if op == ("autopilot", "get"):
-            return dict(autopilot=copy.deepcopy(self.rules[args[2]]), triggers=[])
+            rid = args[2]
+            rule = self.rules[rid] if rid in self.rules else self.archived[rid]
+            return dict(autopilot=copy.deepcopy(rule), triggers=copy.deepcopy(self.triggers.get(rid, [])), collaborators=[])
         if op == ("autopilot", "runs"):
-            return dict(runs=copy.deepcopy(self.runs.get(args[2], [])))
+            runs = self.runs.get(args[2], [])
+            return dict(runs=copy.deepcopy(runs), total=len(runs))
         if op == ("issue", "run-messages"):
             return [copy.deepcopy(m) for m in self.messages.get(args[2], []) if m["seq"] > int(args[4])]
         self.writes.append(args)
@@ -44,7 +48,7 @@ class Service:
             rid = "rule" + str(len(self.rules))
             self.rules[rid] = dict(id=rid, title=flags["--title"], description=flags["--description"],
                 assignee_id=flags["--agent"], project_id="p", workspace_id="ws", created_by_id="owner",
-                execution_mode="run_only", status="active")
+                execution_mode="run_only", status="active", assignee_type="agent", subscribers=[])
             if self.drift_on_create:
                 self.agents[flags["--agent"]]["model"] = "edited"
             if self.lost_create:
@@ -63,6 +67,12 @@ class Service:
         if op == ("autopilot", "update"):
             self.rules[args[2]]["status"] = args[4]
             return self.rules[args[2]]
+        if op == ("autopilot", "delete"):
+            if json_output:
+                raise AssertionError("autopilot delete does not support --output json")
+            rid = args[2]
+            self.archived[rid] = dict(self.rules.pop(rid), status="archived")
+            return f"Autopilot {rid} deleted."
         raise AssertionError(args)
 
     def complete(self, node):
@@ -124,6 +134,9 @@ class MemberAcceptance(unittest.TestCase):
         self.session.start(self.nodes, True)
         return self.session.record["nodes"][0]
 
+    def reopen(self):
+        return acceptance.Session(self.home, self.evidence, self.state, self.binding)
+
     def test_preview_performs_no_remote_or_local_writes(self):
         result = self.session.start(self.nodes, False)
         self.assertFalse(result["apply"])
@@ -140,14 +153,22 @@ class MemberAcceptance(unittest.TestCase):
         self.api.complete(node)
         self.assertTrue(self.session.status()["passed"])
         self.assertEqual(node["receipt"]["source_files"], 313)
+        before = len(self.api.writes)
         self.assertFalse(self.session.finish(False)["apply"])
+        self.assertEqual(len(self.api.writes), before)
         self.assertEqual(self.api.rules[node["rule"]]["status"], "active")
         self.assertTrue(self.session.finish(True)["passed"])
+        self.assertNotIn(node["rule"], self.api.rules)
         report = json.loads((self.evidence / "acceptance.json").read_text(encoding="utf-8"))
         self.assertEqual(report["physical_hosts_observed"], 1)
+        self.assertTrue(report["nodes"][0]["deleted"])
+        self.assertEqual(report["nodes"][0]["rule"], node["rule"])
         self.assertEqual(report["nodes"][0]["command_exit_codes"], dict(prepare=0, probe=0))
         before = len(self.api.writes)
-        self.assertTrue(self.session.finish(True)["passed"])
+        resumed = self.reopen()
+        self.assertTrue(resumed.status()["nodes"][0]["deleted"])
+        self.assertTrue(resumed.finish(True)["passed"])
+        self.assertEqual(json.loads((self.evidence / "acceptance.json").read_text(encoding="utf-8")), report)
         self.assertEqual(len(self.api.writes), before)
 
     def test_lost_trigger_is_read_back_without_retrigger(self):
@@ -162,16 +183,17 @@ class MemberAcceptance(unittest.TestCase):
             resumed.start(self.nodes, True)
         self.assertEqual(sum(c[:2] == ("autopilot", "trigger") for c in self.api.writes), 1)
 
-    def test_lost_create_is_reconciled_and_paused_without_triggering(self):
+    def test_lost_create_is_reconciled_and_deleted_without_triggering(self):
         self.api.lost_create = True
         with self.assertRaises(RuntimeError):
             self.session.start(self.nodes, True)
         resumed = acceptance.Session(self.home, self.evidence, self.state, self.binding)
         self.assertFalse(resumed.finish(True)["passed"])
-        self.assertEqual(self.api.rules["rule0"]["status"], "paused")
+        self.assertNotIn("rule0", self.api.rules)
+        self.assertFalse(self.reopen().finish(True)["passed"])
         self.assertEqual(sum(c[:2] == ("autopilot", "trigger") for c in self.api.writes), 0)
 
-    def test_missing_task_after_trigger_does_not_authorize_pause_or_retrigger(self):
+    def test_missing_task_after_trigger_does_not_authorize_cleanup_or_retrigger(self):
         self.api.lost_trigger = True
         with self.assertRaises(RuntimeError):
             self.session.start(self.nodes, True)
@@ -221,8 +243,12 @@ class MemberAcceptance(unittest.TestCase):
         self.api.complete(node)
         tid = self.api.runs[node["rule"]][0]["task_id"]
         self.api.messages[tid][-1]["output"] = acceptance.MARKER + json.dumps(dict(receipt(node, tid), checks={}))
-        self.assertFalse(self.session.finish(True)["passed"])
-        self.assertEqual(self.api.rules[node["rule"]]["status"], "paused")
+        result = self.session.finish(True)
+        self.assertFalse(result["passed"])
+        self.assertNotIn(node["rule"], self.api.rules)
+        self.assertTrue(result["nodes"][0]["deleted"])
+        self.assertTrue(result["nodes"][0]["error"])
+        self.assertEqual(self.reopen().status()["nodes"], result["nodes"])
 
     def test_new_duplicate_execution_cannot_reuse_previous_terminal_state(self):
         node = self.launched()
@@ -232,6 +258,143 @@ class MemberAcceptance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Active acceptance"):
             self.session.finish(True)
         self.assertEqual(self.api.rules[node["rule"]]["status"], "active")
+
+    def test_failed_run_is_cleaned_up_without_changing_the_result_or_other_rules(self):
+        node = self.launched()
+        rid = node["rule"]
+        self.api.rules["other"] = dict(self.api.rules[rid], id="other", status="paused")
+        self.api.rules["business"] = dict(self.api.rules[rid], id="business", title="mtw:Dispatchbot")
+        keep = {k: copy.deepcopy(self.api.rules[k]) for k in ("other", "business")}
+        run = self.api.runs[rid][0]
+        task = self.api.tasks[run["task_id"]]
+        run["status"] = task["status"] = "failed"
+        task["completed_at"] = "2027-01-02T01:01:00Z"
+        result = self.session.finish(True)
+        self.assertFalse(result["passed"])
+        self.assertTrue(result["nodes"][0]["deleted"])
+        self.assertEqual(self.api.rules, keep)
+        report = json.loads((self.evidence / "acceptance.json").read_text(encoding="utf-8"))
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["nodes"][0]["task"]["status"], "failed")
+
+    def test_finish_refuses_to_delete_when_a_run_appears_during_pause(self):
+        node = self.launched()
+        self.api.complete(node)
+        rid = node["rule"]
+
+        def concurrent_run(*args, **kwargs):
+            response = self.api(*args, **kwargs)
+            if args[:2] == ("autopilot", "update"):
+                self.api.runs[rid].append(dict(id="late", task_id="late", autopilot_id=rid, status="running"))
+            return response
+
+        with patch.object(acceptance.api, "cli", side_effect=concurrent_run), self.assertRaises(ValueError):
+            self.session.finish(True)
+        self.assertIn(rid, self.api.rules)
+        self.assertEqual(self.api.archived, {})
+
+    def test_changed_or_shared_rules_are_never_cleaned_up(self):
+        node = self.launched()
+        self.api.complete(node)
+        rid = node["rule"]
+        rule = self.api.rules[rid]
+        before = len(self.api.writes)
+        for edit in (dict(id="different"), dict(description="edited"), dict(assignee_id="other"),
+                     dict(project_id="other"), dict(subscribers=["another-user"])):
+            with self.subTest(edit=edit), patch.dict(rule, edit), self.assertRaises(ValueError):
+                self.session.finish(True)
+        self.api.triggers[rid] = [dict(kind="schedule")]
+        with self.assertRaises(ValueError):
+            self.session.finish(True)
+        self.assertEqual(len(self.api.writes), before)
+
+    def test_unconfirmed_deletion_is_not_success_and_can_be_retried(self):
+        node = self.launched()
+        self.api.complete(node)
+
+        def no_effect(*args, **kwargs):
+            if args[:2] == ("autopilot", "delete"):
+                return "deleted"
+            return self.api(*args, **kwargs)
+
+        with patch.object(acceptance.api, "cli", side_effect=no_effect), self.assertRaises(ValueError):
+            self.session.finish(True)
+        self.assertEqual(self.api.rules[node["rule"]]["status"], "paused")
+        self.assertTrue(self.reopen().finish(True)["passed"])
+        self.assertNotIn(node["rule"], self.api.rules)
+
+    def test_lost_delete_reply_is_reconciled_without_repeating_the_write(self):
+        node = self.launched()
+        self.api.complete(node)
+
+        def lost_reply(*args, **kwargs):
+            response = self.api(*args, **kwargs)
+            if args[:2] == ("autopilot", "delete"):
+                raise RuntimeError("lost acknowledgement")
+            return response
+
+        with patch.object(acceptance.api, "cli", side_effect=lost_reply):
+            self.assertTrue(self.session.finish(True)["passed"])
+        self.assertEqual(self.api.rules, {})
+        self.assertTrue(self.reopen().status()["nodes"][0]["deleted"])
+        self.assertEqual(sum(call[:2] == ("autopilot", "delete") for call in self.api.writes), 1)
+
+    def test_partial_inventory_cannot_confirm_cleanup(self):
+        node = self.launched()
+        self.api.complete(node)
+
+        def partial(*args, **kwargs):
+            if args[:2] == ("autopilot", "delete"):
+                return "deleted"
+            if args[:2] == ("autopilot", "list"):
+                return dict(autopilots=[], total=1)
+            return self.api(*args, **kwargs)
+
+        with patch.object(acceptance.api, "cli", side_effect=partial), self.assertRaises(ValueError):
+            self.session.finish(True)
+        self.assertIn(node["rule"], self.api.rules)
+        self.assertFalse(self.reopen().status()["nodes"][0]["deleted"])
+        self.assertTrue(self.reopen().finish(True)["nodes"][0]["deleted"])
+
+    def test_previously_archived_rule_is_not_updated_or_deleted_again(self):
+        node = self.launched()
+        self.api.complete(node)
+        self.api("autopilot", "delete", node["rule"], json_output=False)
+        before = len(self.api.writes)
+        result = self.reopen().finish(True)
+        self.assertTrue(result["passed"])
+        self.assertTrue(result["nodes"][0]["deleted"])
+        self.assertEqual(len(self.api.writes), before)
+
+    def test_interrupted_cleanup_resumes_without_replaying_deletes_or_losing_evidence(self):
+        second = dict(self.nodes[0], agent="b", name="dev", role="dev")
+        self.nodes.append(second)
+        self.api.agents["b"] = dict(self.api.agents["a"], id="b", name="b")
+        second["settings"] = acceptance.snapshot(self.api.agents["b"])
+        self.binding["member_sync"]["b"] = "signed"
+        (self.home / acceptance.BINDING).write_text(json.dumps(self.binding))
+        first = self.launched()
+        self.api.complete(first)
+        with self.assertRaises(ValueError):
+            self.session.finish(True)
+        self.assertEqual(len(self.api.rules), 2)
+        self.api.complete(second)
+
+        def interrupt(*args, **kwargs):
+            response = self.api(*args, **kwargs)
+            if args[:2] == ("autopilot", "delete"):
+                raise KeyboardInterrupt
+            return response
+
+        with patch.object(acceptance.api, "cli", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.session.finish(True)
+        self.assertEqual(len(self.api.rules), 1)
+        self.assertTrue(self.reopen().finish(True)["passed"])
+        self.assertEqual(self.api.rules, {})
+        report = json.loads((self.evidence / "acceptance.json").read_text(encoding="utf-8"))
+        self.assertEqual({row["agent"] for row in report["nodes"] if row["deleted"] and row["receipt"]}, {"a", "b"})
+        deletes = [call[2] for call in self.api.writes if call[:2] == ("autopilot", "delete")]
+        self.assertCountEqual(deletes, [first["rule"], second["rule"]])
 
     def test_controller_rejects_wrong_node_or_runtime_despite_valid_probe_output(self):
         node = self.launched()
@@ -244,7 +407,7 @@ class MemberAcceptance(unittest.TestCase):
             task[key] = original
         self.assertTrue(self.session.status()["passed"])
 
-    def test_other_owner_rule_is_never_paused(self):
+    def test_other_owner_rule_is_never_modified(self):
         node = self.launched()
         self.api.complete(node)
         self.api.rules[node["rule"]]["created_by_id"] = "other"

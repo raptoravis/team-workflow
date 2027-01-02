@@ -47,7 +47,11 @@ python .agents/skills/multica-team-workflow/scripts/member_acceptance.py status 
 python .agents/skills/multica-team-workflow/scripts/member_acceptance.py finish --state-dir <套件状态目录> --evidence-dir <本次证据目录>
 ```
 
-`status` 只读取服务，按序号保存增量工具证据；`finish` 默认预览，加 `--apply` 才暂停本次规则并生成 `acceptance.json`，验收未通过则退出码为 2。断点后沿用同一证据目录，使用 `status`/`finish`；响应丢失只回读，不重放创建或触发。已有会话禁止再次 `start`。结果未知时保留记录并查证，不能换目录盲目重试。活动 Run 未结束时不收尾，不取消其他任务；失败的已结束验收也会暂停本次规则，保留失败证据。
+`status` 只读取服务，按序号保存增量工具证据。`finish` 默认预览。所有节点都已结束或确认未触发后，执行 `finish --apply` 会自动暂停并删除本次验收的临时自动化。脚本逐条核对规则归属、触发器和运行记录，遇到活动 Run、来源不明或规则被改动时停止清理。其他会话的规则和正式排班保持不变。
+
+清理后，Multica 保留运行历史。证据目录中的 `acceptance.json` 记录各节点的验收结果、规则 ID 和清理状态。`deleted: true` 表示已确认规则从列表移除。已结束的失败验收也会清理，失败证据保留，退出码为 2。
+
+如果收尾中断或删除结果未确认，沿用原证据目录运行 `status`，再执行 `finish --apply`。脚本会先回读删除结果，跳过已清理的规则。不要重新执行 `start` 或更换目录重试，以免重复触发验收。
 
 成员包和管理员探针逐字节相同时，验收命令只携带预期摘要。节点先核对实际文件路径、大小和摘要，再执行刚核验的内容。旧包缺少同版探针时，使用带引号 heredoc 携带透明的管理员探针全文。两条路径执行相同检查。运行中尚无完整回执时继续记录进度，任务退出最近一页后按游标查找。已请求触发但暂时查不到任务时，保留现场，后续只回查同一会话。
 

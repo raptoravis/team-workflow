@@ -1,4 +1,4 @@
-"""Preview, launch, inspect and close synthetic acceptance runs on enrolled POSIX members."""
+"""Run POSIX member acceptance checks. Use finish --apply to delete the session's temporary autopilots."""
 import argparse
 from contextlib import nullcontext
 import hashlib
@@ -6,12 +6,14 @@ import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shlex
+from subprocess import TimeoutExpired
 import sys
 import uuid
 
 import multica_api as api
 import member_sync as members
 from installation_lock import installation_lock
+from native_autopilots import execution_history
 from native_contract import RUN_TERMINAL
 from node_refresh import installation
 from password_gate import require_update_authorization
@@ -59,6 +61,41 @@ def snapshot(agent):
 
 def fingerprint(value):
     return hashlib.sha256(members.encoded(value)).hexdigest()
+
+
+def listed_rules():
+    page = api.cli("autopilot", "list")
+    rows = page.get("autopilots") if isinstance(page, dict) else page
+    require(isinstance(rows, list) and len({r["id"] for r in rows}) == len(rows), "Invalid autopilot inventory")
+    if isinstance(page, dict):
+        require(page.get("total", len(rows)) == len(rows)
+                and not any(page.get(k) for k in ("has_more", "next_cursor", "truncated")), "Incomplete autopilot inventory")
+    return rows
+
+
+def execution(node, workspace):
+    """Bind the only manual Run to this member, including a fresh check after pausing."""
+    runs = execution_history(api.cli, node["rule"])
+    if node["phase"] == "create_intent" and not runs:
+        return None, None
+    require(node["phase"] in ("trigger_intent", "triggered") and len(runs) == 1,
+            "Missing or duplicate acceptance execution; never retrigger")
+    run = runs[0]
+    require(run.get("source") == "manual" and run.get("task_id") and not run.get("trigger_id")
+            and not run.get("issue_id"), "Acceptance execution source changed")
+    if node.get("task"):
+        require(run["id"] == node.get("run_id", run["id"]) and run["task_id"] == node["task"]["id"],
+                "Acceptance execution changed")
+    matches = []
+    for tasks in api.agent_task_pages(api.cli, node["agent"]):
+        matches = [t for t in tasks if t["id"] == run["task_id"]]
+        if matches:
+            break
+    require(len(matches) == 1, "Acceptance task missing from member history")
+    task = matches[0]
+    require(task["agent_id"] == node["agent"] and task["runtime_id"] == node["runtime"]
+            and task.get("workspace_id") == workspace and not task.get("issue_id"), "Acceptance task identity changed")
+    return run, {k: task.get(k) for k in ("id", "status", "created_at", "completed_at")}
 
 
 def targets(home, state, local, binding, selected):
@@ -261,19 +298,22 @@ class Session:
         require_operator(api.cli, self.state["owner"])
 
     def rule(self, node):
+        require(node["agent"] in self.binding["member_sync"] and re.fullmatch("[0-9a-f]{32}", node["challenge"])
+                and node["title"] == PREFIX + node["role"] + ":" + node["challenge"], "Not a member acceptance rule")
         if not node.get("rule"):
             # Read back a lost create response. Never create or trigger again.
-            rows = api.cli("autopilot", "list")
-            rows = rows.get("autopilots", []) if isinstance(rows, dict) else rows
-            found = [r for r in rows if r["title"] == node["title"]]
+            require(node["phase"] == "create_intent", "Missing acceptance rule ID")
+            found = [r for r in listed_rules() if r["title"] == node["title"]]
             require(len(found) == 1, "Creation unconfirmed; preserve session and inspect service")
             node["rule"] = found[0]["id"]
         detail = api.cli("autopilot", "get", node["rule"])
         rule = detail["autopilot"]
-        require(admin_owned(rule, self.state["owner"], workspace=self.state["workspace"])
+        require(admin_owned(rule, self.state["owner"]) and rule.get("workspace_id") == self.state["workspace"]
+                and rule["id"] == node["rule"] and rule.get("assignee_type") == "agent"
                 and rule["project_id"] == self.state["project"] and rule["assignee_id"] == node["agent"]
                 and rule["title"] == node["title"] and rule["execution_mode"] == "run_only"
-                and rule["description"] == node["prompt"] and not detail.get("triggers"), "Acceptance rule ownership or content changed")
+                and rule["description"] == node["prompt"] and detail.get("triggers") == []
+                and not detail.get("collaborators") and not rule.get("subscribers"), "Acceptance rule ownership or content changed")
         return rule
 
     def start(self, nodes, apply):
@@ -282,10 +322,8 @@ class Session:
         if not apply:
             return dict(action="start", apply=False, nodes=[{k: n[k] for k in ("agent", "role", "version", "python")} for n in nodes])
         self.authorize()
-        existing = api.cli("autopilot", "list")
-        existing = existing.get("autopilots", []) if isinstance(existing, dict) else existing
         require(not any(r["title"].startswith(PREFIX) and r["status"] == "active"
-                        and r.get("assignee_id") in {n["agent"] for n in nodes} for r in existing), "Unclosed member acceptance exists")
+                        and r.get("assignee_id") in {n["agent"] for n in nodes} for r in listed_rules()), "Unclosed member acceptance exists")
         probe = Path(__file__).with_name("member_acceptance_probe.py").read_bytes().decode("utf-8")
         for node in nodes:
             node["challenge"] = uuid.uuid4().hex
@@ -322,6 +360,9 @@ class Session:
     def status(self):
         require(self.record is not None, "No acceptance session; preview start first")
         for node in self.record["nodes"]:
+            # Do not discard the captured result when the remote rule is already gone.
+            if node.get("deleted") or (node.get("delete_pending") and self.confirm_deletion(node)):
+                continue
             node["passed"] = False
             node["terminal"] = False
             node["untriggered"] = False
@@ -330,21 +371,10 @@ class Session:
             try:
                 require(node["phase"] != "planned", "Node was not launched")
                 self.rule(node)
-                runs = api.cli("autopilot", "runs", node["rule"], "--limit", "100")["runs"]
-                node["untriggered"] = node["phase"] == "create_intent" and runs == []
-                require(len(runs) == 1, "Missing or duplicate acceptance execution; never retrigger")
-                run = runs[0]
-                require(run.get("autopilot_id") == node["rule"] and run.get("source") == "manual", "Acceptance execution source changed")
-                matches = []
-                for tasks in api.agent_task_pages(api.cli, node["agent"]):
-                    matches = [t for t in tasks if t["id"] == run["task_id"]]
-                    if matches:
-                        break
-                require(len(matches) == 1, "Acceptance task missing from member history")
-                task = matches[0]
-                require(task["agent_id"] == node["agent"] and task["runtime_id"] == node["runtime"]
-                        and task.get("workspace_id") == self.state["workspace"] and not task.get("issue_id"), "Acceptance task identity changed")
-                node["task"] = {k: task.get(k) for k in ("id", "status", "created_at", "completed_at")}
+                run, task = execution(node, self.state["workspace"])
+                node["untriggered"] = run is None
+                require(run is not None, "Acceptance was not triggered")
+                node.update(run_id=run["id"], run_status=run["status"], task=task)
                 node["terminal"] = task["status"] in RUN_TERMINAL and run["status"] in RUN_TERMINAL
                 path = self.directory / (node["agent"] + "-messages.json")
                 messages = api.load(path) if path.exists() else []
@@ -371,30 +401,63 @@ class Session:
 
     def summary(self):
         nodes = self.record["nodes"]
-        return dict(passed=all(n.get("passed") for n in nodes), nodes=[
-            {k: n.get(k) for k in ("agent", "role", "version", "phase", "task", "passed", "paused", "error")} for n in nodes])
+        fields = ("agent", "role", "version", "phase", "task", "passed", "paused", "delete_pending", "deleted", "error")
+        return dict(passed=all(n.get("passed") for n in nodes), nodes=[{k: n.get(k) for k in fields} for n in nodes])
+
+    def confirm_deletion(self, node):
+        with api.uncached_reads():
+            if any(r["id"] == node["rule"] and r["status"] != "archived" for r in listed_rules()):
+                return False
+        node.pop("delete_pending", None)
+        node["deleted"] = True
+        self.save()
+        return True
+
+    def delete_rule(self, node):
+        with api.uncached_reads():
+            self.authorize()
+            status = self.rule(node)["status"]
+            if status == "archived":
+                require(self.confirm_deletion(node), "Rule deletion unconfirmed")
+                return
+            if status == "active":
+                api.cli("autopilot", "update", node["rule"], "--status", "paused")
+            require(self.rule(node)["status"] == "paused", "Rule pause unconfirmed")
+            node["paused"] = True
+            self.authorize()
+            run, task = execution(node, self.state["workspace"])
+            require((node["untriggered"] and run is None) or (
+                node["terminal"] and run is not None and run["status"] == node["run_status"] and task == node["task"]),
+                "Acceptance execution changed during cleanup")
+            require(self.rule(node)["status"] == "paused", "Rule changed before deletion")
+            # Persist evidence and intent first. A lost reply must not cause a blind replay.
+            node["delete_pending"] = True
+            self.save()
+            try:
+                api.cli("autopilot", "delete", node["rule"], json_output=False)
+            except (RuntimeError, OSError, TimeoutExpired):
+                if not self.confirm_deletion(node):
+                    raise
+            else:
+                require(self.confirm_deletion(node), "Rule deletion unconfirmed")
 
     def finish(self, apply):
         result = self.status()
         if apply:
             require(all(n["phase"] == "planned" or n["terminal"] or n["untriggered"] for n in self.record["nodes"]),
-                    "Active acceptance remains; use status later")
+                    "Active acceptance or unverified execution remains; inspect status")
             for node in self.record["nodes"]:
-                if node["phase"] == "planned":
+                if node["phase"] == "planned" or node.get("deleted"):
                     continue
-                self.authorize()
-                if self.rule(node)["status"] != "paused":
-                    api.cli("autopilot", "update", node["rule"], "--status", "paused")
-                require(self.rule(node)["status"] == "paused", "Rule pause unconfirmed")
-                node["paused"] = True
-                self.save()
+                self.delete_rule(node)
             result = self.summary()
-            result["passed"] = result["passed"] and all(n.get("paused") for n in self.record["nodes"])
+            result["passed"] = result["passed"] and all(n.get("deleted") for n in self.record["nodes"])
             report = dict(schema="mtw-member-acceptance-report-v1", scope=self.record["scope"],
                 passed=result["passed"], node_count=len(self.record["nodes"]),
                 physical_hosts_observed=len({n["receipt"]["host_fingerprint"] for n in self.record["nodes"] if n.get("receipt")}),
-                nodes=[{k: n.get(k) for k in ("agent", "role", "runtime", "version", "rule", "task", "passed", "paused",
-                    "error", "receipt", "command_exit_codes", "transcript_sha256")} for n in self.record["nodes"]])
+                nodes=[{k: n.get(k) for k in ("agent", "role", "runtime", "version", "rule", "run_id", "run_status", "task",
+                    "passed", "paused", "deleted", "error", "receipt", "command_exit_codes", "transcript_sha256")}
+                    for n in self.record["nodes"]])
             save(self.directory / "acceptance.json", report)
         return dict(action="finish", apply=apply, **result)
 
@@ -435,5 +498,5 @@ if __name__ == "__main__":
             sys.exit(2)
     except ValueError as error:
         sys.exit(str(error))
-    except (RuntimeError, OSError):
+    except (RuntimeError, OSError, TimeoutExpired):
         sys.exit("Service operation unconfirmed; inspect saved session with status. Do not repeat start or trigger.")
