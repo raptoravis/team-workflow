@@ -485,9 +485,7 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
             and description.count("qa_mode=") == 1):
         return ""
     handbook = (binding or {}).get("handbook") or _legacy_handbook(repo)
-    if not handbook:
-        return ""
-    if context is not None:
+    if handbook and context is not None:
         evidence = None
         if binding and "handbook" in binding:
             import qa_project
@@ -501,7 +499,31 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
     target = qa_paths.session_target(item, scope, binding)
     if not target:
         return ""
-    feature, path, _ = target
+    feature, path, requirements = target
+    if (feature == "map-travel" and path == dict(id="travel-preview", profile="gameplay", requires=["story_zh"])
+            and requirements == ["story_zh"] and not claim.get("isolated_case") and not claim.get("supplemental_case")
+            and qa_paths.isolated_case(*target, binding) is None
+            and qa_paths.supplemental_case(*target, binding) is None
+            and (Path(scripts_dir) / "doki_travel_verify.mjs").is_file()):
+        from setup_workflow import repository_id
+
+        try:
+            doki_repo = binding is not None or repository_id(repo) == qa_paths.DOKI[0]
+        except RuntimeError:
+            doki_repo = False
+        if doki_repo:
+            return _render_qa(
+                '先核验受管本地 catalog_sha 与 deployed_sha 为同一完整 SHA，并按本票检查 story_zh。'
+                '若基准稿缺少可见受限目的地、非零车资或途中暂停，在同一 SHA 补跑受管合成夹具。\n'
+                'node "{{scripts}}doki_travel_verify.mjs" "{{repo}}" DEPLOYED_SHA\n'
+                '调用前退出先前的网页会话并释放槽位。查 result.json 的 sha、isolated、passed、'
+                '始末双 worker 及 12 项检查，核对取消和拒绝后存档不变、暂停续程与车资只结算一次。'
+                '按本票分别记录基准稿与合成证据，并列出未覆盖项。若入口不可用或夹具证据不全且原票缺夹具，'
+                '在 wait_fixture 中记录具体缺项和失败阶段。沿用原票授权及验收条件。',
+                repo, scripts_dir, python=python,
+            )
+    if not handbook:
+        return ""
     isolated = claim.get("isolated_case")
     if isolated:
         if claim.get("supplemental_case") or isolated != qa_paths.isolated_case(*target, binding):
