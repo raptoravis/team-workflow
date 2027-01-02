@@ -20,6 +20,7 @@ from native_contract import (
     matches_control,
     parse_candidate,
     parse_json_str,
+    ticket_actions,
     effective_work_mode,
     work_schedule_summary,
     work_window_summary,
@@ -33,6 +34,13 @@ RECOVERY = {
     "runtime": "核对原执行节点、工作树和进程，确认上次任务已结束后从已验证的进度继续。",
     "environment": "先检查受管环境、依赖和已安装的工具，复用核验有效的缓存。依赖下载与测试失败分开处理。",
     "model": "先核对当前节点和模型可用性。保持授权与模型配置，仍不可用时按原规则交回调度器。",
+}
+
+QA_RECHECKS = {
+    "save_read": "先核对原账号的存档列表读取和最后已确认进度，不重做存档写入。",
+    "story_load": "先核对原剧本版本和加载阶段，从最后已确认的入口复测。",
+    "version_drift": "先核对当前部署 SHA，优先复证原异常，旧版本证据不算通过。",
+    "service_timeout": "先区分连接、响应和正文读取超时。核对服务端已完成的步骤，不重放结果不明的写入。",
 }
 
 
@@ -118,29 +126,35 @@ def _comment_time(raw):
     return (1, parsed) if parsed else (0, str(raw or ""))
 
 
-def _thread_selection(rows, pinned):
+def _answer_id(row):
+    answer = row.get("question_answer_comment_id")
+    if isinstance(answer, str) and re.fullmatch(r"[\w.-]{1,80}", answer) and not row.get("question_dismissed"):
+        return answer
+
+
+def _thread_selection(rows, pinned, decision_id, prior_run):
     """Reserve room for an answer and a human clarification behind recent bot reports."""
     distinct = {r["id"]: r for r in rows}
     ordered = sorted(distinct.values(), key=lambda r: _comment_time(r.get("last_activity_at") or r.get("created_at")))
     recent = ordered[::-1]
-    answered = next((r for r in recent if isinstance(r.get("question_answer_comment_id"), str)
-                     and re.fullmatch(r"[\w.-]{1,80}", r["question_answer_comment_id"])
-                     and not r.get("question_dismissed")), None)
+    answered = [r for r in recent if _answer_id(r)]
     human = next((r for r in recent if r.get("author_type") in ("member", "user")), None)
     pin = next((r for r in recent if r["id"] in pinned), None)
-    discussed = next((r for r in recent if r is answered or
+    progress = next((r for r in recent if prior_run and r.get("source_task_id") == prior_run
+                     and r.get("author_type") == "agent" and not r.get("parent_id")), None)
+    discussed = next((r for r in recent if _answer_id(r) or
                       (type(r.get("reply_count")) is int and r["reply_count"] > 0)), None)
     chosen = {}
     # Reserve evidence first: two recent bot reports must not crowd out a
     # pinned diagnosis when a separate answer and human clarification exist.
-    for row in [answered, human, pin, discussed, *recent[:4]]:
+    for row in [distinct.get(decision_id), *answered[:1], human, pin, progress, discussed, *answered[1:2], *recent[:4]]:
         if row:
             chosen.setdefault(row["id"], row)
         if len(chosen) == 4:
             break
     # Keep the existing order, including ties without timestamps.
     tail = [row for row in ordered if chosen.get(row["id"]) is row]
-    return tail, answered, len(distinct) - len(tail)
+    return tail, len(distinct) - len(tail), progress
 
 
 def _thread_replies(cli, iid, entry, limit):
@@ -156,14 +170,22 @@ def _thread_replies(cli, iid, entry, limit):
         return sorted(replies.values(), key=lambda r: _comment_time(r.get("created_at")))
 
     errors = (RuntimeError, OSError, subprocess.SubprocessError, ValueError)
+    # When a known answer may already have scrolled away, fetch the bounded
+    # window directly. Only the selected replies ever reach the model.
+    expanded = bool(answer and entry.get("reply_count", 0) > 2)
     try:
-        recent = read(2)
+        recent = read(16 if expanded else 2)
     except errors:
-        return {"replies_unavailable": True}
+        if not expanded:
+            return {"replies_unavailable": True}
+        recent = []
     accepted = next((r for r in recent if r["id"] == answer), None)
-    if answer and not accepted:
+    if answer and not accepted and (not expanded or not recent):
         try:
-            accepted = next((r for r in read(16) if r["id"] == answer), None)
+            fallback = read(2 if expanded else 16)
+            accepted = next((r for r in fallback if r["id"] == answer), None)
+            if not recent:
+                recent = fallback
         except errors:
             pass
     chosen = recent[-limit:]
@@ -182,39 +204,119 @@ def _thread_replies(cli, iid, entry, limit):
     return result
 
 
-def recent_threads(cli, iid, *, for_repair=False, pinned_comments=None):
+def _retry_progress(item, claim, previous):
+    """A worker-reported retry can finish successfully at the process level."""
+    meta = item.get("metadata") or {}
+    ids = claim.get("prior_run_ids")
+    if (claim.get("qa_restart") or not isinstance(ids, list) or ticket_actions(meta, previous)
+            or meta.get("mtw_result") != previous + ":retry"):
+        return None, None
+    if claim.get("role") == "qa":
+        import qa_paths
+        record = qa_paths.resume_record(item)
+        if record:
+            if (record["ticket"] != previous or record["agent"] != claim.get("agent")
+                    or record["run"] not in ids or record["count"] >= qa_paths.RESUME_LIMIT):
+                return None, None
+            raw = meta.get("mtw_qa_retry_reason")
+            reason = next((k for k in QA_RECHECKS if raw == previous + ":" + k), "qa_continuation")
+            return record["run"], dict(category=reason, prior_reports=record["count"], advisory_only=True,
+                first_check=QA_RECHECKS.get(reason, "核对原账号和进度，先复证原异常，再补未测项。"))
+    run = meta.get("mtw_native_retry_run")
+    if run and run in ids:
+        return run, None if claim.get("retry_kind") else dict(
+            category="reported_retry", advisory_only=True,
+            first_check="先核上轮阻塞、已完成步骤和恢复条件，定向验证后继续。不得跳过当前票据的门禁。")
+    return None, None
+
+
+def worker_discussion(cli, item, claim, *, reads=None):
+    """Prioritize the answer or progress bound to the preceding consumed ticket."""
+    meta = item.get("metadata") or {}
+    previous = claim.get("previous_ticket")
+    record = meta.get("mtw_decision_resumed")
+    decision_id = prior_run = hint = None
+    if (isinstance(previous, str) and previous and previous == meta.get("mtw_consumed")
+            and claim.get("ticket") == meta.get("mtw_ticket") != previous):
+        if isinstance(record, str) and meta.get("mtw_result") == previous + ":human":
+            ticket, _, cid = record.partition("|")
+            if ticket == previous and re.fullmatch(r"[\w.-]{1,80}", cid):
+                decision_id = cid
+        prior_run, hint = _retry_progress(item, claim, previous)
+    result = recent_threads(cli, item["id"], pinned_comments=item.get("pinned_comments"),
+                            decision_id=decision_id, prior_run=prior_run, reads=reads)
+    if hint:
+        result["retry_guidance"] = hint
+    return result
+
+
+def recent_threads(cli, iid, *, for_repair=False, pinned_comments=None, decision_id=None, prior_run=None, reads=None):
     """One summary and bounded thread reads, after ownership checks."""
+    errors = (RuntimeError, OSError, subprocess.SubprocessError, ValueError)
+    result = {}
     try:
         rows = _comments(cli, iid, "--roots-only", "--summary", "--compact")
-    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
+    except errors:
         if for_repair:
             raise
-        return {"threads_unavailable": True}
+        if not decision_id:
+            return {"threads_unavailable": True}
+        rows = []
+        result["threads_unavailable"] = True
+    if decision_id:
+        def is_decision(row):
+            return (row["id"] == decision_id and not row.get("parent_id") and not row.get("source_task_id")
+                    and row.get("author_type") in ("member", "user") and row.get("content"))
+
+        decision = next((r for r in rows if is_decision(r)), None)
+        if not decision or decision.get("content_truncated"):
+            try:
+                detail = _comments(cli, iid, "--thread", decision_id, "--tail", "0")
+                decision = next((r for r in detail if is_decision(r)), None)
+            except errors:
+                decision = None
+            rows = [r for r in rows if r["id"] != decision_id]
+            if decision:
+                rows.append(decision)
+            else:
+                result["decision_unavailable"] = decision_id
     pinned = {r["id"] for r in (pinned_comments if isinstance(pinned_comments, list) else ()) if isinstance(r, dict)
               and isinstance(r.get("id"), str) and r.get("issue_id", iid) == iid and not r.get("deleted_at")}
-    tail, answered, older = _thread_selection(rows, pinned)
+    tail, older, progress = _thread_selection(rows, pinned, decision_id, prior_run)
+    # Promote a decision without growing the four-root, 3000-character budget.
+    rich = [r["id"] for r in tail if r["id"] == decision_id or r is progress]
+    rich.extend(r["id"] for r in reversed(tail) if r["id"] != decision_id and r is not progress)
     threads = []
-    for idx, row in enumerate(tail):
-        entry = _excerpt(row, 1200 if idx >= len(tail) - 2 else 300)
+    for row in tail:
+        entry = _excerpt(row, 1200 if row["id"] in rich[:2] else 300)
         if for_repair:
             entry["created"] = row.get("created_at")
         if row["id"] in pinned:
             entry["pinned"] = True
-        if row is answered:
-            entry["answer_id"] = row["question_answer_comment_id"]
+        if row["id"] == decision_id:
+            entry["decision"] = True
+        if row is progress:
+            entry["prior_run"] = True
+        if answer := _answer_id(row):
+            entry["answer_id"] = answer
         count = row.get("reply_count")
         if type(count) is int and count > 0:
             entry["reply_count"] = count
         threads.append(entry)
     # An older answer must not hide a newer discussion. Share the same two-reply budget.
     latest = next((t for t in reversed(threads) if t.get("reply_count") or t.get("answer_id")), None)
-    selected = [t for t in threads if t is latest or t.get("answer_id")]
+    selected = [latest] if latest else []
+    selected.extend(t for t in reversed(threads) if t is not latest and t.get("answer_id"))
+    selected = selected[:2]
     jobs = {t["id"]: lambda row=t: _thread_replies(cli, iid, row, 1 if len(selected) > 1 else 2)
             for t in selected}
-    replies = api.parallel_reads(jobs) if len(jobs) > 1 and api.is_real_cli(cli) else {k: f() for k, f in jobs.items()}
+    if reads and len(jobs) > 1:
+        replies = reads(**jobs)
+    else:
+        replies = api.parallel_reads(jobs) if len(jobs) > 1 and api.is_real_cli(cli) else {k: f() for k, f in jobs.items()}
     for thread in selected:
         thread.update(replies[thread["id"]])
-    return dict(threads=threads, older_threads=older)
+    return dict(result, threads=threads, older_threads=older)
 
 
 def compact_metadata(meta, claim):
@@ -341,7 +443,7 @@ def context(cli, args):
             or item.get("creator_type") in ("member", "user")
             or meta.get("mtw_native_retry_run") or meta.get("mtw_result")
             or parse_candidate(meta.get("mtw_candidate", ""))):
-        reads["discussion"] = lambda: recent_threads(cli, iid, pinned_comments=item.get("pinned_comments"))
+        reads["discussion"] = lambda: worker_discussion(cli, item, claim)
     # Read independent context in parallel only after ownership is established.
     extra = api.parallel_reads(reads) if len(reads) > 1 and api.is_real_cli(cli) else {k: f() for k, f in reads.items()}
     for fields in extra.values():

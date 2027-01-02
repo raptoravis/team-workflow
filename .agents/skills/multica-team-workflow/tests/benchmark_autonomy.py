@@ -124,6 +124,50 @@ def dispatch_active(concurrent):
         return elapsed * 1000, dict(read_ms=30, reads=calls.call_count, writes=d.writes)
 
 
+def dispatch_queue(concurrent):
+    """Eight unstarted issues. Delay the missing descriptions, never the mandatory fresh claim checks."""
+    cfg = dispatch.make_config()
+    io = dispatch.FakeIO(cfg)
+    inputs = []
+    for i in range(8):
+        row = io.add_issue(f"ready-{i}", creator_id="agent-issue",
+                           labels=("mtw:type:feature", "mtw:source:issuebot", "mtw:attempt:0"),
+                           metadata=dict(mtw_native_scope=io.scope), description="ordinary task")
+        inputs.append({k: v for k, v in row.items() if k != "description"})
+    with tempfile.TemporaryDirectory() as home:
+        d = nd.NativeDispatcher(cfg, mode="dev", io=io)
+        d.runtime_home = Path(home).resolve()
+        d._verify_control()
+        d._inspect_pools()
+        d._autopilots = {"dev": io.autopilots["ap-dev"]}
+        first = {i["id"] for i in inputs}
+        original = io.cli
+
+        def delayed(*args, **kwargs):
+            if args[:2] == ("issue", "get") and args[2] in first:
+                first.remove(args[2])
+                time.sleep(.025)
+            return original(*args, **kwargs)
+
+        io.cli = io._cli = delayed
+        parallel = nd.multica_api.parallel_reads
+        def execute(jobs, **kwargs):
+            # Keep transition reads unchanged; toggle only the queue detail batch.
+            if not concurrent and all(key.startswith("ready-") for key in jobs):
+                return {key: read() for key, read in jobs.items()}
+            return parallel(jobs, **kwargs)
+
+        with patch.object(nd.multica_api, "is_real_cli", side_effect=lambda fn: fn is delayed), \
+                patch.object(nd.multica_api, "parallel_reads", side_effect=execute):
+            start = time.perf_counter()
+            d._dispatch_dev_items(inputs, {})
+            elapsed = time.perf_counter() - start
+        started = [r["id"] for r in inputs if io.runs[r["id"]]]
+        if first or not started or len(started) != d.report["dispatched"] or d.report["blocked"]:
+            raise RuntimeError("Queue coverage or assignment changed")
+        return elapsed * 1000, dict(read_ms=25, queue=len(inputs), started=started, writes=d.writes)
+
+
 def merge_dispatch(concurrent):
     cfg, io = dispatch.NativeDispatchTests()._merge_ready()
     with tempfile.TemporaryDirectory() as home:
@@ -349,7 +393,8 @@ if __name__ == "__main__":
     resumed = compare(resume_dev)
     resumed["baseline_ms"] = resumed.pop("serial_ms")
     resumed["resumed_ms"] = resumed.pop("parallel_ms")
-    print(json.dumps(dict(samples=SAMPLES, dispatch=compare(dispatch_active), merge=compare(merge_dispatch),
+    print(json.dumps(dict(samples=SAMPLES, dispatch=compare(dispatch_active), queue=compare(dispatch_queue),
+                          merge=compare(merge_dispatch),
                           worker_environment=compare(worker_environment), staged_snapshot=staged_snapshot(),
                           verify=compare(verify_context), rsi=compare(inspect_issues),
                           followup=compare(followup_cases), worktree=compare(worktree_probes),

@@ -8,8 +8,9 @@ from urllib.parse import quote
 from dispatch_recovery import issue_labels, issue_meta, parse_json_str
 from intake_handoff import parse_intake_receipt, parse_intake_requests
 from issue_workspace import workspace_names
-from native_contract import (BOT_PAUSE_PREFIX, CATALOG_LABEL, INTAKE_STAGE, MERGE_SLOT_KEY, POLICY, TESTCASE_LABEL,
-                             RUN_TERMINAL, issuebot_source_valid, parse_candidate, parse_ticket, valid_sha)
+from native_contract import (BOT_PAUSE_PREFIX, CATALOG_LABEL, INTAKE_STAGE, ISSUEBOT_TYPES, MERGE_SLOT_KEY,
+                             POLICY, TESTCASE_LABEL, RUN_TERMINAL, issuebot_source_valid, parse_candidate,
+                             parse_ticket, valid_sha)
 
 NEED_HUMAN_LABEL = "mtw:need-human"
 WAIT = "mtw_testcase_dependencies"
@@ -17,9 +18,11 @@ RESUMED = "mtw_delivery_resumed"
 INTENT = "mtw_technical_resume_intent"
 DELIVER = "mtw:verify:deliver"
 # A human who already owns the decision records it once, in the thread, and Dispatch applies it. The
-# marker names the stage and the exact candidate tree, so it cannot approve a later or different change.
+# marker binds the candidate tree, or the exact originating Run before a candidate exists.
 DECISION = "mtw_decision_resumed"
 DECISION_STAGES = frozenset({"mtw:review:pending", "mtw:verify:stage-1"})
+PRE_CANDIDATE_ROLES = {"dev": ISSUEBOT_TYPES - {TESTCASE_LABEL, CATALOG_LABEL},
+                       "testcase": {TESTCASE_LABEL}, "scan": {CATALOG_LABEL}}
 RESUME_MARKER = "MTW_RESUME "
 PROTECTED = frozenset({
     "mtw_human_action", "mtw_qa_action", "mtw_qa_repair", "mtw_rsi_project_repair",
@@ -172,11 +175,42 @@ def decision_allowed(meta, ticket):
             and not {"mtw_delivery", "mtw_pr_request", "mtw_rsi_pending"}.intersection(meta))
 
 
+def decision_target(meta, claim):
+    """One binding for both the notice and the dispatcher. Never infer a pre-candidate decision."""
+    ticket = meta.get("mtw_ticket")
+    if (not isinstance(claim, dict) or not isinstance(ticket, str) or not ticket
+            or claim.get("ticket") != ticket or meta.get("mtw_result") != ticket + ":human"
+            or not decision_allowed(meta, ticket)):
+        return None
+    stage, role = claim.get("stage"), claim.get("role")
+    if isinstance(stage, str) and stage in DECISION_STAGES:
+        candidate = parse_candidate(meta.get("mtw_candidate"))
+        preflight = parse_json_str(meta.get("mtw_native_preflight"))
+        if (isinstance(preflight, dict) and preflight.get("ticket") == ticket
+                and preflight.get("status") == "blocked" and not meta.get("mtw_human_action")):
+            return None
+        if candidate and candidate["tree"] and POLICY["stage_roles"][stage] == role:
+            return stage, candidate["tree"]
+    run = claim.get("run_id")
+    if (stage is None and isinstance(role, str) and role in PRE_CANDIDATE_ROLES and not claim.get("input")
+            and meta.get("mtw_human_action") == ticket + ":decision"
+            and isinstance(run, str) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", run, re.I)
+            and not {"mtw_candidate", "mtw_review_input", "mtw_reviewed", "mtw_tested", "mtw_remote",
+                     "mtw_ci_origin", "mtw_intake_requests", "mtw_intake_receipt", "mtw_intake_after", WAIT}.intersection(meta)):
+        return role, run
+    return None
+
+
 def _decision_shape(m, item, stages):
-    """A review or first-stage verify node that stopped for a person, with nothing else holding the issue."""
-    return (len(stages) == 1 and stages <= DECISION_STAGES and item.get("status") in ("blocked", "in_review")
-            and m.get("mtw_result") == m["mtw_ticket"] + ":human" and bool(parse_candidate(m.get("mtw_candidate")))
-            and decision_allowed(m, m["mtw_ticket"]))
+    target = decision_target(m, parse_json_str(m.get("mtw_native_claim")))
+    if not target:
+        return False
+    role_or_stage = target[0]
+    if role_or_stage in DECISION_STAGES:
+        return stages == {role_or_stage} and item.get("status") in ("blocked", "in_review")
+    types = {name for name in issue_labels(item) if name.startswith("mtw:type:")}
+    return (not stages and item.get("status") in ("blocked", "todo")
+            and len(types) == 1 and types <= PRE_CANDIDATE_ROLES[role_or_stage])
 
 
 def _kind(d, item):
@@ -207,9 +241,11 @@ def _kind(d, item):
     return None
 
 
-def _decision(item, comments, stage, tree, since):
-    """The newest root comment by a person, if it is a resume marker for exactly this stage and tree."""
+def _decision(item, comments, target, since):
+    """Only the latest human root can release this particular hold."""
     from general_quality import time_of
+    if not isinstance(comments, list):
+        return None
     roots = [c for c in comments if isinstance(c, dict) and c.get("author_type") in ("member", "user")
              and not c.get("parent_id") and not c.get("source_task_id") and c.get("issue_id", item["id"]) == item["id"]
              and (c.get("content") or "").strip() and time_of(c["created_at"]) >= time_of(since)]
@@ -220,38 +256,52 @@ def _decision(item, comments, stage, tree, since):
             or not isinstance(latest.get("id"), str) or not latest["id"]
             or sum(time_of(c["created_at"]) == time_of(latest["created_at"]) for c in roots) != 1):
         return None
-    lines = [line.strip() for line in latest["content"].splitlines()]
-    return latest if f"{RESUME_MARKER}{stage} {tree}" in lines else None
+    lines = [line.strip() for line in latest["content"].splitlines() if line.strip()]
+    markers = [line for line in lines if line.startswith(RESUME_MARKER)]
+    if target[0] in PRE_CANDIDATE_ROLES and len(lines) < 2:
+        return None  # A bare Run identifier does not answer the business question.
+    return latest if markers == [RESUME_MARKER + " ".join(target)] else None
 
 
-def _decision_plan(d, state, item, claim):
+def _decision_plan(d, state, item, claim, proof):
     """Resume a stage the owner has explicitly cleared. The same unblock proof as the admin command applies."""
     from general_control import digest, unblock_plan
     m, t, stage = issue_meta(item), issue_meta(item)["mtw_ticket"], claim.get("stage")
-    candidate = parse_candidate(m.get("mtw_candidate"))
+    target = decision_target(m, claim)
+    resume = "in_review" if stage else "todo"
     if (claim.get("ticket") != t or not claim.get("run_id") or not claim.get("agent")
-            or stage not in DECISION_STAGES or stage not in issue_labels(item) or not candidate or not candidate["tree"]
-            or m.get("mtw_result") != t + ":human"
-            or (not item.get("assignee_id") and (m.get(INTENT) != t or item["status"] != "in_review"))
+            or not target or (not item.get("assignee_id") and (m.get(INTENT) != t or item["status"] != resume))
             or (item.get("assignee_id") and item["assignee_id"] not in (d.tech_lead, d._human_assignee(item)))
-            or d._control_meta.get(BOT_PAUSE_PREFIX + claim["agent"])):
+            or BOT_PAUSE_PREFIX + claim["agent"] in d._control_meta):
         return None
+    if stage is None:
+        if ((claim["role"] == "scan" and d.scan_publish not in ("allow", "split"))
+                or (claim["role"] == "testcase" and d.test_publish != "allow")):
+            return None
+        if "mtw_issue_workspace" in m:
+            ws = parse_json_str(m["mtw_issue_workspace"])
+            if (not isinstance(ws, dict) or ws.get("issue") != item["id"]
+                    or ws.get("scope") != d.scope or ws.get("state") != "ready"):
+                return None
     history = d._issue_runs(item["id"])
     if (not history or any(r.get("workspace_id") != d.workspace or r.get("issue_id") != item["id"] for r in history)):
         return None
+    origin = next((r for r in history if r.get("id") == claim["run_id"]), None)
+    if (not origin or origin.get("status") != "completed" or origin.get("agent_id") != claim["agent"]
+            or not origin.get("completed_at") or any(r.get("status") not in RUN_TERMINAL for r in history)):
+        return None
+    since = origin["completed_at"]
+    comments = d.io.cli("issue", "comment", "list", item["id"], "--since", since)
+    decision = _decision(item, comments, target, since)
+    if not decision:
+        return None  # No need to inspect PRs or comment Run transcripts on routine waiting passes.
     from engineering_runs import handoff_run
     try:
         run, _ = handoff_run(d.io.cli, item, claim, history, allow_questions=True)
     except (ValueError, KeyError, TypeError):
         return None
-    if run["id"] != claim["run_id"] or run["status"] != "completed" or not run.get("completed_at"):
-        return None
     links = d.io.cli("issue", "pull-requests", item["id"])
     if links.get("pull_requests") != [] or links.get("auto_complete", {}).get("pull_request_ids"):
-        return None
-    comments = d.io.cli("issue", "comment", "list", item["id"], "--since", run["completed_at"])
-    decision = _decision(item, comments, stage, candidate["tree"], run["completed_at"]) if isinstance(comments, list) else None
-    if not decision:
         return None
     try:
         plan = unblock_plan(state, d.io.cli, item, d.dispatcher_id, decision["id"])
@@ -270,10 +320,13 @@ def _decision_plan(d, state, item, claim):
             return None
     elif str(m.get(DECISION, "")).startswith(t + "|"):
         return None
+    if proof is not None:
+        proof.update(history=_history_binding(history), target=target, since=since, resume=resume,
+                     agent=claim["agent"], comment=_comment_binding(decision))
     return DECISION, value
 
 
-def automatic_plan(d, state, item):
+def automatic_plan(d, state, item, *, decision_proof=None):
     """Admit only a proven technical stop. Reuse the workflow's ticket, origin and live-rule checks."""
     from general_control import unblock_plan
     from general_quality import time_of
@@ -285,7 +338,7 @@ def automatic_plan(d, state, item):
     if not isinstance(claim, dict) or claim.get("state") != "assigned":
         return None
     if kind == DECISION:
-        return _decision_plan(d, state, item, claim)
+        return _decision_plan(d, state, item, claim, decision_proof)
     t = m["mtw_ticket"]
     if (claim.get("ticket") != t or not claim.get("run_id") or not claim.get("agent")
             or not issuebot_source_valid(item, d.issue_origin_ids, d.scope, d.project)
@@ -326,10 +379,50 @@ def automatic_plan(d, state, item):
     return kind, value
 
 
+def _history_binding(history):
+    return sorted(tuple(r.get(k) for k in ("id", "status", "agent_id", "workspace_id", "issue_id",
+                                          "trigger_comment_id", "created_at", "completed_at")) for r in history)
+
+
+def _comment_binding(comment):
+    return tuple(comment.get(k) for k in ("id", "revision", "content", "author_id", "author_type", "created_at"))
+
+
+def _decision_current(d, item, proof):
+    comments = d.io.cli("issue", "comment", "list", item["id"], "--since", proof["since"])
+    latest = _decision(item, comments, proof["target"], proof["since"])
+    return bool(latest and _comment_binding(latest) == proof["comment"])
+
+
+def _release_current(d, state, expected, owner, proof):
+    """Take a new, independent snapshot on each side of every release write."""
+    import multica_api
+    from project_rsi import control
+    iid = expected["id"]
+    jobs = dict(control=lambda: control(state, d.io.cli, d.io.now()),
+                active=lambda: d._issue_runs(iid, active=True))
+    if proof:
+        jobs["history"] = lambda: d._issue_runs(iid)
+    with multica_api.uncached_reads():
+        if multica_api.is_real_cli(getattr(d.io, "_cli", None)):
+            observed = multica_api.parallel_reads(jobs)
+        else:
+            observed = {name: read() for name, read in jobs.items()}
+        meta, held = observed["control"]
+        if held or meta.get(MERGE_SLOT_KEY) or observed["active"]:
+            return False
+        if proof and _history_binding(observed["history"]) != proof["history"]:
+            return False
+        if d._check_control_safe_for_write() or d._maintenance or d._intake_closed():
+            return False
+        if proof and BOT_PAUSE_PREFIX + proof["agent"] in d._control_meta:
+            return False
+        return d._handoff_current(expected, expected["status"], owner)
+
+
 def reconcile(d, items):
     """Replace one confirmed release in the pass inventory. Return True only when ready for admission."""
     import multica_api
-    from project_rsi import control
     if (not d.runtime_home or not d.require_live_trigger or d.mode != "dev" or d.dry_run
             or d._maintenance or d._intake_closed() or d.writes + 6 > d.write_limit):
         return
@@ -347,35 +440,17 @@ def reconcile(d, items):
             item = d._get_issue(iid)
             if item.get("id") != iid or issue_meta(row) != issue_meta(item):
                 continue
-            action = automatic_plan(d, state, item)
+            proof = {}
+            action = automatic_plan(d, state, item, decision_proof=proof)
             if not action:
                 continue
             key, value = action
-            approved_history = None
-            if key == DECISION:
-                from engineering_runs import handoff_run
-                history = d._issue_runs(iid)
-                origin, _ = handoff_run(d.io.cli, item, parse_json_str(issue_meta(item)["mtw_native_claim"]), history,
-                                        allow_questions=True)
-                approved_history = {r["id"] for r in history}
-            def current(expected, owner):
-                with multica_api.uncached_reads():
-                    meta, held = control(state, d.io.cli, d.io.now())
-                    if approved_history is not None:
-                        history = d._issue_runs(iid)
-                        if ({r["id"] for r in history} != approved_history
-                                or any(r.get("status") not in RUN_TERMINAL for r in history)):
-                            return False
-                    return (not held and not meta.get(MERGE_SLOT_KEY) and not d._check_control_safe_for_write()
-                            and not d._maintenance and not d._issue_runs(iid, active=True)
-                            and d._handoff_current(expected, expected["status"], owner))
-
             owner = item.get("assignee_id")
             expected = dict(item, metadata=dict(issue_meta(item)))
             with multica_api.uncached_reads():
                 if d._get_issue(iid)["revision"] != item["revision"]:
                     continue
-            if not current(expected, owner):
+            if not _release_current(d, state, expected, owner, proof):
                 continue
             # A lost acknowledgement leaves the human label in place. The next
             # pass must independently reconstruct the same proof before resuming.
@@ -383,25 +458,19 @@ def reconcile(d, items):
                 if expected["metadata"].get(field) != data:
                     d._set_meta(iid, field, data)
                     expected["metadata"][field] = data
-                    if not current(expected, owner):
+                    if not _release_current(d, state, expected, owner, proof):
                         return
             if expected["status"] == "blocked":
-                resume = "in_review" if key in (RESUMED, DECISION) else "todo"
+                resume = proof.get("resume", "in_review" if key == RESUMED else "todo")
                 d._set_status(iid, resume)
                 expected = dict(expected, status=resume)
-                if not current(expected, owner):
+                if not _release_current(d, state, expected, owner, proof):
                     return
-            if key == DECISION:
-                # An edit or withdrawal can arrive while the guarded writes are in flight.
-                stage = parse_json_str(issue_meta(item)["mtw_native_claim"])["stage"]
-                tree = parse_candidate(issue_meta(item)["mtw_candidate"])["tree"]
-                comments = d.io.cli("issue", "comment", "list", iid, "--since", origin["completed_at"])
-                latest = _decision(item, comments, stage, tree, origin["completed_at"]) if isinstance(comments, list) else None
-                if not latest or value != f"{issue_meta(item)['mtw_ticket']}|{latest['id']}":
-                    return
+            if proof and owner and not _decision_current(d, item, proof):
+                return
             if owner:
                 d._assign(iid, unassign=True)
-            if not current(expected, None):
+            if not _release_current(d, state, expected, None, proof) or (proof and not _decision_current(d, item, proof)):
                 return
             d._remove_label(iid, NEED_HUMAN_LABEL)
             final = d._get_issue(iid)

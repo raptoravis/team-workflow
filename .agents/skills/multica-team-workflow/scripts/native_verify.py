@@ -36,6 +36,7 @@ from native_contract import (
     CI_REPAIR_LABEL,
     DELIVERY_MARKER,
     FEATURE_LABEL,
+    HUMAN_ACTION_CODES,
     ISSUE_BUG_SOURCE_LABEL,
     MERGE_SLOT_KEY,
     MERGE_SLOT_MARKER,
@@ -263,6 +264,17 @@ FAILURE_PROTOCOL = (
     "全部失败合并成一份报告，列类别、最小复现和统一修法；仅环境或权限受阻才可提前结束并写明未验项。"
     "移动端依已批准范围分别记录合入前隔离验证和部署后真机终验；已批准后置的部署、APK、真机项不反向阻塞合入前验证。"
     "未获批准不得自行缩减验收范围。Discover 工具返回 host_overloaded/退出码75 时按 retry 冷却，保留原断言和超时完整重验。"
+)
+
+
+ACCEPTANCE_RETRY = (
+    "补测避开 run-checks 和依赖安装、构建。"
+    "共享宿主机负载引起无关的瞬时定时/并发峰值/超时波动（单跑原用例通过或跨轮失败项漂移，无确定性失败及候选独有失败），"
+    "保持原阈值不删改或跳过门禁，换新 --evidence-dir 干净重跑一次。仍波动留证报 --outcome retry 交调度冷却自动复验，勿直接报 human。"
+    "多文件合跑若遇超时或结果波动，保留原超时阈值（禁放宽超时或削弱断言），改为逐文件隔离复跑并定向复跑超时用例（候选与 BASE 同口径）。"
+    "隔离后稳定通过或与 BASE 同特征失败则按规 finalize（既有稳定失败走 --baseline-report）。"
+    "若仅因共享宿主机短暂高负载在隔离后仍双向超时波动且无断言失败或候选独有失败，优先报 retry 待低负载自动复测，勿直接报 human。"
+    "候选回归报 reject/regression，确定性环境故障查证后报 human --human-action environment。重试次数由调度器核验。"
 )
 
 
@@ -1217,7 +1229,8 @@ class NativeVerifier:
                 return dict(action="preflight", status="blocked", outcome="human",
                             reasons=[*pf_reasons, "ownership_changed"])
             if auto_report and (reasons or transient_error or outcome in ("outdated", "human", "retry")):
-                self._report_result(ctx["ticket"], outcome)
+                action = "access" if "missing_delivery_authorization" in reasons else None
+                self._report_result(ctx["ticket"], outcome, action=action)
 
         discussion = {}
         verify_skill = None
@@ -1227,8 +1240,8 @@ class NativeVerifier:
             failure_protocol = FAILURE_PROTOCOL
             task_recipes = self._task_recipes(ctx, parse_candidate(meta.get("mtw_candidate")), snapshot)
             verify_skill = discover_for_verify(ctx["worktree"]) if ctx.get("worktree") else None
-            from worker_context import recent_threads, recovery_hint
-            discussion = recent_threads(self.io.cli, self.issue_id, pinned_comments=ctx["issue"].get("pinned_comments"))
+            from worker_context import worker_discussion, recovery_hint
+            discussion = worker_discussion(self.io.cli, ctx["issue"], claim, reads=self._reads)
             discussion.update(recovery_hint(claim, meta))
             candidate = parse_candidate(meta.get("mtw_candidate"))
             discussion.update(offline_supplement(self.repository, self.branch, claim, meta,
@@ -1253,7 +1266,8 @@ class NativeVerifier:
                if stage == "mtw:verify:stage-1" and pf_status == "ready" else {}),
             **(dict(task_recipes=task_recipes) if task_recipes is not None else {}),
             **(dict(pytest_supplement_guidance=PYTEST_SUPPLEMENT_GUIDANCE) if task_recipes is not None else {}),
-            **(dict(failure_protocol=failure_protocol) if failure_protocol else {}),
+            **(dict(failure_protocol=failure_protocol, acceptance_retry=ACCEPTANCE_RETRY,
+                    baseline_report_format=baseline_regression.REPORT_FORMAT) if failure_protocol else {}),
             **discussion,
             **(dict(verify_skill=verify_skill) if verify_skill is not None else {}),
             **(dict(error=transient_error) if transient_error else {}),
@@ -1675,8 +1689,10 @@ class NativeVerifier:
         post_worker_comment(self.io.cli, self.issue_id, body, claim)
         return True
 
-    def report_failure(self, ticket, outcome, *, comment_file=None, checklist_file=None):
+    def report_failure(self, ticket, outcome, *, comment_file=None, checklist_file=None, human_action=None):
         """Report a classified acceptance failure, including independent manual checks."""
+        if human_action is not None and (outcome != "human" or human_action not in HUMAN_ACTION_CODES):
+            return dict(action="report-failure", ok=False, reasons=["invalid_human_action"])
         ctx = self._load_context()
         from work_handoff import VERIFY_FAILURES
         allowed = VERIFY_FAILURES
@@ -1763,7 +1779,10 @@ class NativeVerifier:
         if comment_posted and not self._current_assignment(ctx, require_active=True):
             return dict(action="report-failure", ok=False, reasons=["ownership_changed"],
                         comment_posted=True, stop_immediately=True)
-        self._publish_result(ticket, outcome, meta)
+        if human_action:
+            self._report_result(ticket, outcome, action=human_action)
+        else:
+            self._publish_result(ticket, outcome, meta)
         res = dict(action="report-failure", ok=True, ticket=ticket, outcome=outcome)
         if comment_file is not None:
             res["comment_posted"] = comment_posted
@@ -2764,8 +2783,8 @@ class NativeVerifier:
         if not self._write_preflight(ctx, "ready", [], **pf_extra):
             return dict(action="stage2-plan", outcome="human", reasons=["ownership_changed"])
         verify_skill = discover_for_verify(worktree, rev=targets[-1]) if targets else None
-        from worker_context import recent_threads
-        discussion = recent_threads(self.io.cli, self.issue_id, pinned_comments=ctx["issue"].get("pinned_comments"))
+        from worker_context import worker_discussion
+        discussion = worker_discussion(self.io.cli, ctx["issue"], ctx["claim"], reads=self._reads)
         import work_handoff
         discussion.update(work_handoff.context(ctx["issue"]))
         discussion.update(work_handoff.guidance("verify"))
@@ -2773,6 +2792,8 @@ class NativeVerifier:
             action="stage2-plan",
             ticket=ctx["ticket"],
             outcome="ready",
+            acceptance_retry=ACCEPTANCE_RETRY,
+            baseline_report_format=baseline_regression.REPORT_FORMAT,
             pr=pr_num,
             commit=commit_sha,
             merged=merged_oid,
@@ -2931,6 +2952,8 @@ def main(argv=None):
                                                            "deliver", "ci", "stage2-plan", "stage2-target", "finalize"))
     parser.add_argument("--ticket")
     parser.add_argument("--outcome", choices=("reject", "regression", "retry", "human"))
+    parser.add_argument("--human-action", choices=HUMAN_ACTION_CODES,
+                        help="Classify a human report without treating a request for access as a technical retry")
     parser.add_argument("--checklist-file", help="Shared rework findings JSON for reject/regression")
     parser.add_argument("--issue", required=True)
     parser.add_argument("--workspace", required=True)
@@ -2957,6 +2980,8 @@ def main(argv=None):
     parser.add_argument("--allow-upstream-baseline", action="store_true",
                         help="Stage-2 only: verify failed commands against merged^1 before failing run-checks")
     args = parser.parse_args(argv)
+    if args.human_action and (args.action != "report-failure" or args.outcome != "human"):
+        parser.error("--human-action requires report-failure --outcome human")
     if args.baseline_report is not None and args.action != "finalize":
         parser.error("--baseline-report is only valid for finalize")
     if args.checklist_file is not None and args.action != "report-failure":
@@ -3006,7 +3031,8 @@ def main(argv=None):
             auto_report=args.auto_report,
         )
     elif args.action == "report-failure":
-        result = verifier.report_failure(args.ticket, args.outcome, comment_file=args.comment_file, checklist_file=args.checklist_file)
+        result = verifier.report_failure(args.ticket, args.outcome, comment_file=args.comment_file,
+                                         checklist_file=args.checklist_file, human_action=args.human_action)
     elif args.action == "deliver":
         result = verifier.deliver(
             commit_message=args.commit_message,

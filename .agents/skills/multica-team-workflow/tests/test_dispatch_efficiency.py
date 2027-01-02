@@ -484,6 +484,53 @@ class DispatchRegression(unittest.TestCase):
                 self.assertNotIn("private", json.dumps(result))
                 self.assertNotIn(key, result["metadata"])
 
+    def test_resumed_worker_reads_the_exact_answer_before_asking_again(self):
+        self.bug()
+        self.dispatch()
+        item = self.io.issues["bug"]
+        item["workspace_id"] = self.io.config["workspace"]
+        meta = item["metadata"]
+        previous = "100.a.dev.agent-dev"
+        meta.update(mtw_consumed=previous, mtw_decision_resumed=previous + "|answer", mtw_result=previous + ":human",
+                    mtw_native_claim=json.dumps(dict(json.loads(meta["mtw_native_claim"]), previous_ticket=previous)))
+        args = SimpleNamespace(issue="bug", project=item["project_id"], workspace=item["workspace_id"],
+                               scope=self.io.scope, agent="agent-dev", role="dev")
+        answer = dict(id="answer", issue_id="bug", author_type="member", created_at="1",
+                      content="采用已有接口，保留原格式。\ntoken=private")
+        recent = [dict(id=str(n), author_type="agent", content="更新") for n in range(6)]
+        recent.append(dict(id="later", author_type="user", content="补充说明"))
+        calls = []
+
+        def cli(*command):
+            if command[:3] != ("issue", "comment", "list"):
+                return self.io.cli(*command)
+            calls.append(command)
+            if "--roots-only" in command:
+                return [*summary, *recent]
+            self.assertEqual(command[4:], ("--thread", "answer", "--tail", "0"))
+            return [answer]
+
+        for summary, reads in (([answer], 1), ([], 2), ([dict(answer, content_truncated=True)], 2)):
+            calls.clear()
+            result = worker_context.context(cli, args)
+            self.assertEqual(len(calls), reads)
+            self.assertEqual(len(result["threads"]), 4)
+            decision, = [r for r in result["threads"] if r.get("decision")]
+            self.assertIn("保留原格式", decision["preview"])
+            self.assertNotIn("private", json.dumps(result))
+            self.assertIn("later", [r["id"] for r in result["threads"]])
+
+        summary = []
+        with patch.dict(answer, issue_id="other"):
+            result = worker_context.context(cli, args)
+            self.assertEqual(result["decision_unavailable"], "answer")
+            self.assertNotIn("保留原格式", json.dumps(result, ensure_ascii=False))
+        with patch.dict(meta, mtw_decision_resumed="another-ticket|answer"):
+            calls.clear()
+            result = worker_context.context(cli, args)
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("decision_unavailable", result)
+
     def test_recent_rework_and_redacted_comment_previews(self):
         import dispatch_runtime
         cfg, io, issue = fixtures.NativeDispatchTests()._finished_dev()

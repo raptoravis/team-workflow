@@ -280,6 +280,56 @@ class Resilience(unittest.TestCase):
                 self.runner(io).run()
                 self.assertEqual(sum(r["agent_id"] == "agent-verify" for r in io.runs[item["id"]]), 1)
 
+    def test_full_review_index_survives_a_tight_handoff_without_reclaim_or_extra_reads(self):
+        from metadata_budget import encoded_size
+        cfg, io, item = self.review_with_old_recovery()
+        meta = item["metadata"]
+        meta.pop(nd.HUMAN_RECOVERY_KEY)
+        meta["other"] = ""
+        meta["other"] = "x" * (7620 - encoded_size(meta))
+        preserved = {k: meta[k] for k in ("other", "mtw_candidate", "mtw_reviewed", "mtw_review_input")}
+        next_index = f"{meta['mtw_ticket']}|mtw:verify:stage-1|{meta['mtw_reviewed']}"
+        forecast = nd.NativeDispatcher(cfg, mode="dev", io=io, dry_run=True).run()["metadata_forecast"][item["id"]]
+        original, sizes, reads = io.cli, [], []
+
+        def limited(*args, **kwargs):
+            if args[:3] == ("issue", "get", item["id"]) and "mtw_native_handoff" in meta and (
+                    meta["mtw_consumed"] != meta["mtw_ticket"]):
+                reads.append(args)
+            if args[:4] == ("issue", "metadata", "set", item["id"]):
+                sizes.append((args[5], encoded_size(dict(meta, **{args[5]: args[-1]}))))
+                if sizes[-1][1] > 8192:
+                    raise RuntimeError("metadata exceeds the 8KB size limit")
+                original(*args, **kwargs)
+                return dict(meta)  # Multica acknowledges the committed metadata map.
+            return original(*args, **kwargs)
+
+        io.cli = limited
+        report = self.runner(io).run()
+        self.assertEqual((report["blocked"], report["handoffs"], report["dispatched"]), ([], 1, 1))
+        handoff = {"mtw_native_handoff", "mtw_next", "mtw_consumed"}
+        self.assertEqual(max(n for key, n in sizes if key in handoff), forecast["peak_bytes"])
+        self.assertLessEqual(max(n for _, n in sizes), 8192)
+        self.assertEqual(reads, [])
+        self.assertEqual(meta["mtw_next"], next_index)
+        self.assertEqual({k: meta[k] for k in preserved}, preserved)
+        self.assertEqual(json.loads(meta["mtw_native_claim"])["input"], preserved["mtw_reviewed"])
+        self.assertNotIn("mtw_native_handoff", meta)
+
+    def test_interrupted_handoff_rejects_coordinated_changes_to_index_and_evidence(self):
+        cfg, io, item = self.fixture._finished_dev()
+        self.fixture._interrupt_handoff(cfg, io, ("issue", "status", item["id"]))
+        meta = item["metadata"]
+        original = meta["mtw_candidate"]
+        replacement = original[:-40] + "7" * 40
+        meta["mtw_candidate"] = replacement
+        meta["mtw_next"] = meta["mtw_next"].replace(original, replacement)
+        before = dict(meta)
+        report = self.runner(io).run()
+        self.assertEqual((report["handoffs"], report["dispatched"]), (0, 0))
+        self.assertIn(dict(id=item["id"], reason="handoff_evidence_mismatch"), report["blocked"])
+        self.assertEqual(meta, before)
+
     def test_real_8kb_overflow_after_prepared_recovers_without_dropping_rework(self):
         cfg, io, item = self.review_with_old_recovery()
         meta = item["metadata"]

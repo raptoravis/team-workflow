@@ -1,6 +1,7 @@
 """Synthetic dispatch comparisons. No live tickets, credentials or model requests."""
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path, PureWindowsPath
 from statistics import median
@@ -13,7 +14,10 @@ import env_isolation  # noqa: F401
 from guide_samples import with_handbook
 import instructions
 import intake_handoff
+import member_acceptance
+import native_contract
 import native_dispatch as dispatch
+import project_rsi_worker
 import qa_history
 import qa_paths
 import setup_workflow as setup
@@ -42,6 +46,31 @@ def measure_text(encoding):
                for role in ("dev", "review", "verify")}
     procedures = list(instructions._doki_guides(repo, scripts).values())
     longest = max(size(dump(dict(qa_guide=s))) for s in procedures)
+    # An ordinary browser task still gets the shared handbook. A generated
+    # refactor ticket has no browser steps and must not pull it into the Run.
+    def guide_context(mode):
+        row = dict(creator_type="agent", title=f"mtw:[explore] {mode}:tools",
+                   metadata=dict(mtw_native_scope="demo"),
+                   description="MTW_QA_SESSION demo nonce\n" + native_contract.budget_line(mode))
+        context = {}
+        instructions.doki_qa_guide(row, dict(role="qa", qa_paths=1), "demo", repo, scripts, context=context)
+        return context
+
+    web, audit = guide_context("standard"), guide_context("refactor")
+    if not web.get("qa_handbook") or audit:
+        raise RuntimeError("Unexpected browser instructions for QA mode")
+    rsi_prompt = project_rsi_worker.instructions(scripts, scope)
+    ordinary = project_rsi_worker.model_packet(dict(facts={}, labels=["mtw:type:bug"]))
+    retro = project_rsi_worker.model_packet(dict(facts={}, mode="retrospective"))
+    probe = Path(member_acceptance.__file__).with_name("member_acceptance_probe.py").read_bytes()
+    node = dict(agent="agent-qa", version="a"*24, home="/Users/runner/Project With Spaces/cache",
+                python="python3.13", skill="mtw-test")
+
+    def member_prompt(member):
+        commands = member_acceptance.commands(member, probe.decode("utf8"), "b"*32)
+        return size(member_acceptance.prompt(commands, member["version"]))
+
+    installed = dict(node, installed_probe_sha256=hashlib.sha256(probe).hexdigest())
     rows = [dict(id=str(UUID(int=n + 1)), project_id=str(UUID(int=999)), identifier=f"DEMO-{n}",
                  title=f"mtw:[bug] 表单 {n} 保存后列表未更新", status="todo" if n % 6 == 0 else "done")
             for n in range(600)]
@@ -78,7 +107,11 @@ def measure_text(encoding):
     return dict(unit=encoding.name if encoding else "characters",
                 prompts=workers, rework_evidence=dict(full=size(dump(evidence)), unchanged=size(dump(repeated))),
                 worker_evidence=dict(raw=raw, compact=compact, reduction_percent=round(100 * (1 - compact / raw), 1)),
+                rsi=dict(common=size(rsi_prompt), in_flight=size(ordinary["case_guidance"]),
+                         retrospective=size(retro["case_guidance"])),
+                member_acceptance=dict(pinned=member_prompt(installed), legacy=member_prompt(node)),
                 qa=dict(common=size(prompt), with_largest=size(prompt) + longest,
+                        browser_handbook=size(dump(web)), refactor_handbook=size(dump(audit)) if audit else 0,
                         all_procedures=size(prompt + "\n".join(procedures)), procedures=len(procedures)),
                 intake=dict(issues=len(rows), raw_pages=full, titles=titles, grouped=size(dump(grouped)),
                             unchanged=size(dump(again))))

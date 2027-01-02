@@ -973,7 +973,7 @@ def _backend_hash(snapshot):
                           backend / cfg["backend_lock"], backend / cfg["backend_manifest"]])
 
 
-def _ensure_backend_venv(root, snapshot, repo):
+def _ensure_backend_venv(root, snapshot, repo, *, reuse_only=False):
     layout = project.layout(snapshot)
     attempts = qa_setup.commands(snapshot, "server-backend", "backend", limit=2, max_timeout=300)
     deps_root = root / "deps"
@@ -993,7 +993,7 @@ def _ensure_backend_venv(root, snapshot, repo):
                               timeout=timeout, creationflags=_no_window_flags())
 
     first_command, _ = attempts[0]
-    if first_command[0] != "uv" or shutil.which("uv"):
+    if not reuse_only and (first_command[0] != "uv" or shutil.which("uv")):
         for argv, timeout in attempts:
             res = qa_setup.backend_install(argv, backend, backend / layout["backend_lock"],
                                            venv_dir, env, install, timeout)

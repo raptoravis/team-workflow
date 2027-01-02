@@ -13,7 +13,7 @@ from general_quality import labels
 from issue_workspace import same_workspace_path, workspace_names
 import member_sync
 import multica_api
-from native_contract import BOT_PAUSE_PREFIX, parse_candidate, parse_ticket, scope_digest
+from native_contract import BOT_PAUSE_PREFIX, parse_candidate, parse_ticket, scope_digest, stage_one_environment_stop
 import project_rsi as rsi
 import project_rsi_cases as cases
 import project_rsi_push as publication
@@ -64,6 +64,11 @@ def matches(item, case, state):
     entry = rsi_queue.pending(item)
     packet = case["packet"]
     facts = packet["facts"]
+    # A classified environment failure may be retested only after the same
+    # deployed patch proof as an unclassified technical stop. Consent stays held.
+    protected = PROTECTED.intersection(meta)
+    if protected == {"mtw_human_action"} and stage_one_environment_stop(meta, claim):
+        protected = set()
     if (
         not entry
         or entry.get("reason") != "worker_reported_human:verify"
@@ -76,7 +81,7 @@ def matches(item, case, state):
         or item.get("duplicate_of")
         or not labels(item) & {"mtw:type:bug", "mtw:type:feature", "mtw:type:optimization"}
         or labels(item) & {rsi.HUMAN, "mtw:regression"}
-        or PROTECTED.intersection(meta)
+        or protected
         or not ticket
         or meta.get("mtw_result") != ticket + ":human"
         or type(packet.get("revision")) is not int
@@ -85,7 +90,8 @@ def matches(item, case, state):
         or claim != rsi.obj(facts.get("mtw_native_claim"))
         or any(
             meta.get(k) != facts.get(k)
-            for k in ("mtw_ticket", "mtw_result", "mtw_consumed", "mtw_issue_workspace", rsi_queue.PENDING)
+            for k in ("mtw_ticket", "mtw_result", "mtw_consumed", "mtw_issue_workspace", "mtw_human_action",
+                      rsi_queue.PENDING)
         )
     ):
         return False

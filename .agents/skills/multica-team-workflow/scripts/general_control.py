@@ -324,10 +324,13 @@ def unblock_plan(state, api, item, dispatcher, evidence, *, rsi=False, rework=No
         diagnostic_comment = matches[0]
     else:
         from engineering_runs import handoff_run
+        from technical_handoff import decision_target
+        allow_questions = (stage in {"mtw:review:pending", "mtw:verify:stage-1"}
+                           and meta.get("mtw_result") == ticket + ":human")
+        if evidence and stage is None and decision_target(meta, claim):
+            allow_questions = True
         try:
-            last, questions = handoff_run(api, item, claim, runs,
-                                         allow_questions=stage in {"mtw:review:pending", "mtw:verify:stage-1"}
-                                         and meta.get("mtw_result") == ticket + ":human")
+            last, questions = handoff_run(api, item, claim, runs, allow_questions=allow_questions)
         except ValueError:
             if not (rsi and not evidence and queued and queued["reason"] == "qa_resume_exhausted"
                     and continuation_exhausted and not stage

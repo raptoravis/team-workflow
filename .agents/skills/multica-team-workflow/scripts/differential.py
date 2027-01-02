@@ -8,9 +8,12 @@ from native_contract import QA_OPTIMIZATION_LABEL, VERIFY_BUG_SOURCE_LABEL, issu
 
 KEY = "mtw_differential"
 POLICY = (
-    "MTW_DIFFERENTIAL 1 仅 mtw:type:optimization（含重构）。工单在验证方式中列出的回归命令、文件或套件默认允许逐项差分验收，"
-    "不因稳定既有失败要求人工改口径。明确要求全绿、指定必过或待修复项、MTW_TEST、功能和性能验收、标准门禁、CI、"
-    "安全及数据完整性仍必过。不得削弱测试、减少覆盖或把未执行断言算通过。"
+    "MTW_DIFFERENTIAL 1 仅 mtw:type:optimization（含重构）指定回归套件按 differential_instructions 逐项差分验收。"
+    "明确要求全绿、必过或待修复项、MTW_TEST、功能、性能、标准门禁、CI、安全及数据完整性仍必过。"
+    "禁弱化测试、减少覆盖或把未执行断言算通过。"
+)
+PROCEDURE = (
+    "工单验证方式中列出的回归命令、文件或套件默认允许差分，不因稳定既有失败要求人工改口径。"
     "完整运行后有疑似既有失败，用 git archive 在树外隔离导出完整 BASE，同命令、依赖、数据、环境各跑两轮。"
     "逐项对照完整用例 ID、结果、失败语句与异常、预期与实际、相关 HTTP 路径和状态。缺测、跳过、波动、"
     "新增或恶化均不通过。版本改变重新对照。仅稳定且无关本单目标的同特征失败可分单跟踪，保留原失败数。"
@@ -77,7 +80,7 @@ def hint(ctx, candidate):
     except EvidenceError:
         return {"differential_error": "invalid_differential_marker"}
     return dict(differential_required=bool(saved), differential_cases=saved.get("total") if saved else None,
-                differential_instructions=VERIFY + FORMAT)
+                differential_instructions=PROCEDURE + VERIFY + FORMAT)
 
 
 def compare(report, issue, ticket, candidate, trees, *, parent=None, expected=None):

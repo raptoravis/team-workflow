@@ -63,7 +63,7 @@ from provision import WORKSPACE_ACCESS, can_invoke, permissions_need_update, reg
 from resources import Ledger, admin_owned, save
 from force_update import active_checkpoint, execution_checkpoint
 from dispatch_snapshot import config_path, write_config
-from setup_workflow import ROOT, ROLES, common, fetch_branch, git, machine_name, matches_scope, scope_marker, valid, worktree
+from setup_workflow import ROOT, ROLES, common, fetch_branch, machine_name, matches_scope, scope_marker, valid, worktree
 
 
 def native_state(home):
@@ -1129,7 +1129,6 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
     description = control_description(scope_digest(scope))
     control = old.get("control_issue") or (controls[0]["id"] if controls else None)
     metadata = {}
-    created_control = False
     if control:
         item = cli("issue", "get", control)
         if (not matches_control(item, control, scope["project"], scope_digest(scope))
@@ -1159,7 +1158,6 @@ def _provision_native(team, home, user, *, member, rows=None, runtime_loader=Non
         item = cli("issue", "create", "--project", scope["project"], "--status", CONTROL_STATUS,
                    "--title", control_title, "--description-stdin", "--pr-auto-complete", "off", stdin=description)
         control = item["id"]
-        created_control = True
         ledger.record("control_issue", control, control_title, description=description)
     else:
         control = "PREVIEW_CONTROL"

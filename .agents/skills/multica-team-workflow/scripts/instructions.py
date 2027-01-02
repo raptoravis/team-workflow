@@ -14,10 +14,10 @@ from issue_workspace import MARKER as WORKTREE_MARKER
 TEMPLATES = Path(__file__).resolve().parents[1] / "templates"
 TOKEN = re.compile(r"__([A-Z][A-Z0-9_]*)__")
 RECOVERY_POLICY = (
-    "\n先查原单、回复（含 answer_id）和脱敏日志，缺漏定向补读。角色权限内查代码、文档、用例和历史，最小复现验证。"
-    "可逆细节按惯例推进，先做不受阻部分，勿扩大范围或放宽验收。"
-    "授权和预算内可安全重复才复试一次。网络或服务仍未恢复报 retry。写入不明只读回查，禁止盲目重放。"
-    "仅缺权限、需业务决策、查证后仍缺关键事实或有数据风险报 human。票据有效时在原单列尝试、证据、建议方案、处理人和恢复条件，只问剩余必要问题。\n"
+    "\n先查原单、答复（decision/answer_id）及脱敏日志，缺漏定向补读。角色权限内查代码、文档、测试和历史，最小复现。"
+    "可逆细节循例推进，先做未受阻部分，守范围和验收。"
+    "授权及预算内可安全重复才复试一次。网络或服务仍未恢复报 retry。写入不明只回查，禁止盲目重放。"
+    "仅缺授权、业务决策、查证后仍缺关键事实或有数据风险报 human。有效票据在原单列尝试、证据、建议方案、处理人和恢复条件，只问缺口。\n"
 )
 HANDOFF_HINT = "上下文有 handoff_ref 时预检加 --known-handoff REF，handoff_unchanged=true 沿用该份验收和返工记录。"
 RESOLUTION_HINT = "rework_checklist 有 open 项时，送审或送验加 --checklist-file 树外JSON，按 rework_resolution 填原 ID、共同根因、全部原样例及同类变体实测证据。"
@@ -143,14 +143,14 @@ def template(name: str) -> str:
             "bug 主流程阻断、崩溃/白屏/500、数据损坏或丢失、安全/鉴权/计费故障、严重线上回归 urgent，核心受损难绕行 high，一般或有绕行 medium（默认），轻微文案/样式或边缘瑕疵 low。\n"
             "opt 严重卡顿、OOM、泄漏、核心高收益或 CI/构建严重拖慢 high，中等性能/体积/CI 收益或核心去重 medium，边缘清理、死代码或文档同步 low（默认）。\n"
             "catalog/testcase/explore 沿用草案 issue_priority（P0→high、P1→medium、P2→low）。\n"
-            "交接只用 inspect 的 inventory 查重，按编号和标题筛选，再查相近项详情。以下子命令均沿用 inspect 前的全局参数。"
+            "交接按 inspect 的 inventory 查重。复查加 --known SNAPSHOT，unchanged 才沿用清单。沿用 inspect 全局参数。"
             "确认非重复且原稿已脱敏、验收明确时，直接用 submit-staged --issue ISSUE_UUID --agent 本人UUID --ticket TICKET --draft-id ID --draft-ref REF --snapshot SNAPSHOT --group-titles。"
-            "REF 取该项 draft_ref，SNAPSHOT 首次取 inventory.snapshot，此后用 next_snapshot。review_required 未建单，按新清单复核后再提交，勿重复誊写正文。"
+            "REF=draft_ref，SNAPSHOT 首用 inventory.snapshot，此后用 next_snapshot。review_required 未建单，核对新清单再提交，勿重抄正文。"
             "check_matches 未建单，核对同名原单，重复记 duplicate。无 REF、同名不同问题或需改写脱敏时用 submit --agent 本人UUID --source-issue ISSUE_UUID --source-ticket TICKET --draft-id ID --kind KIND --priority PRIORITY --title 标题 --description-file 树外文件，改标题也须绑定原草案。"
             "最后用 finalize --issue ISSUE_UUID --ticket TICKET --agent 本人UUID --receipt-file 树外回执JSON。"
             "若 inspect 已返回 resume_ref，直接将 finalize 的 --receipt-file 换为 --resume-ref REF 补交结果，勿重建重评。"
             "explore/testcase 草案须原样保留 MTW_QA_SESSION / MTW_QA_PATH / MTW_VERIFY_SKILL_MAINTAIN 正文，且 explore/testcase/catalog 仅与未结（open）同目标工单查重。"
-            "追问前查历史工单、相近项详情、评论及回复。现象或目标明确即提炼可观察验收条件，源码定位交 Devbot。不得推测授权。"
+            "查近似单、历史、评论及回复。现象或目标明确即提炼可观察验收条件，源码定位交 Devbot。不得推测授权。"
             "仍缺建单意愿、核心目标或业务决策时，汇总已知事实、建议方案，仅问缺口。\n"
         )
     if name in ("multica-dispatchbot-coordinator", "multica-explorebot-coordinator"):
@@ -167,10 +167,8 @@ def template(name: str) -> str:
         content += ("\n功能单建树前按 acceptance_preparation 填树外 JSON，preflight 加 --acceptance-file，缺资源恢复后更新，缺失不得提审。"
                     + RESOLUTION_HINT + "\n")
         content += (
-            "优化单按上述差分规则验收指定回归套件。标准检查 ok=true、其余必测和逐项差分均通过时直接报 review，"
-            "有既有失败时按上下文 differential_format 在 --action submit 加 --baseline-report 和 --expected-tree TREE，"
-            "用本轮票据。列出完整用例明细，过长分组附树外证据位置。"
-            "新增或恶化先修复，未解决报 fail。依赖下载故障返回 outcome=retry 时保留日志报 retry。证据不足先补测，不得删除报告重试。\n"
+            "优化单既有失败按 differential_format 加 --baseline-report 和 --expected-tree TREE，列完整明细及树外证据。"
+            "必测及差分均过报 review，新增或恶化先修复。下载故障 outcome=retry 留日志报 retry。缺证补测，禁删报告重试。\n"
             "\n定向自测后用 dev_checks.py 跑标准门禁。改共享工具或处理 [基线回归] 单先 git grep 调用方并复测。"
             "处理 [基线回归] 单且本机 OS 与复测环境不同时，先在 BASE 核实本机可复现同特征失败并确认是否涉及 OS 专属路径/API，在提审说明中写明平台无关性依据。"
             "依项目锁文件选工具，禁混用包管理器覆盖依赖。Windows 工作树仅用 Windows Git。"
@@ -204,13 +202,13 @@ def template(name: str) -> str:
                     "同特征则 finalize --baseline-report（base=parent）建跟踪单并通过，勿报 human。"
                     "禁丢弃 stderr（禁 2>$null）。"
                     "报告写树外文件随 --comment-file 发布（可用 {{MTW_BASELINE_ISSUE}} 占位），写入后禁重报。"
-                    "参考同 SHA 的 .mtw/roles/engineering.md（如有），勿跨系统混用构建产物。"
+                    "勿跨系统混用构建产物。"
                     "性能单审计并复跑 Dev 只读基准。"
                     "扩展失败先单次复跑并用 git archive 导出完整 BASE 树对照：BASE 过而候选败报 reject/regression；"
                     "testcase 一阶段属测试自身缺陷（含选择器/等待错误）留证报 reject 退回，缺权限/环境/决策仍停。"
                     "二阶段同特征走 --baseline-report；等待勿发多余回合。"
-                    "补测避开 run-checks 和依赖安装。若 run-checks 或补跑仅因共享宿主机负载导致与本单改动无关的瞬时定时/并发峰值/超时波动（单跑原用例通过或跨轮失败项漂移，无确定性失败及候选独有失败），保持原阈值不删改或跳过门禁，换新 --evidence-dir 干净重跑一次；若仍波动则留证报 --outcome retry 交调度冷却自动复验，勿直接报 human；确属候选回归、确定性环境故障或重试耗尽再分别报 reject/regression 或 human。"
-                    "补测勿与安装或构建重叠；多文件合跑若遇超时或结果波动，保留原超时阈值（禁放宽超时或削弱断言），改为逐文件隔离复跑并定向复跑超时用例（候选与 BASE 同口径）；隔离后稳定通过或与 BASE 同特征失败则按规 finalize（既有稳定失败走 --baseline-report）；若仅因共享宿主机短暂高负载在隔离后仍双向超时波动且无断言失败或候选独有失败，优先报 retry 待低负载自动复测，勿直接报 human。"
+                    "补测勿与构建、安装或标准门禁重叠。按 ready 返回的 acceptance_retry 隔离波动。"
+                    "report-failure --outcome human 附 --human-action access（缺授权）、decision（业务）、workspace（工作树）或 environment（环境）。"
                     "[基线回归]（MTW_BASELINE / mtw:source:verifybot）单的一阶段复验绑定登记工作树，无法跨 OS 切换主机；"
                     "若原失败属平台无关的业务逻辑或单测预期问题，在当前 OS 核实完整 BASE 复现同特征失败且候选修复通过（含标准检查），"
                     "注明跨 OS 复验范围即可 finalize，不得仅因宿主机 OS 与复测环境不同而报 human；"
@@ -225,16 +223,14 @@ def template(name: str) -> str:
         content += "下列排查仅适用于 stage-1 和 stage-2 未上报结果的验收。" + RECOVERY_POLICY
     if name == "multica-qabot-runner":
         content = (
-            f"接单用 control，每轮探索、提单前回读 mtw_native_claim.control_issue 的 {contract.WORK_WINDOW_KEY} 和 {contract.WORK_SCHEDULE_KEY}。"
-            "按时区核当前排班及 pause_at，临时窗口优先，忽略已结束的旧窗口。仅原单范围。control.intake_closed=true、claim.drain=true、"
-            "mode=drain、mtw_native_drain_closing、窗口到期或无临时覆盖的排班外，禁止探索新问题、换路径和登记新草案。"
-            "收尾持有效票据仍须执行原单指定的路径或审计范围，发现记原单。勿等排班或复用旧票结果。核对本轮 mtw_result=TICKET:RESULT，"
-            "暂缓且无需重复评论也须提交本轮 wait_* 结果。身份、票据、阻塞及叫停优先。\n"
-            "refactor 按独立主题拆单，每单目标文件不超过 8 个。sweep 逐项写结论，每项发现单独登记。"
-            "stage 必附 `--priority urgent|high|medium|low`。"
-            "`bug` 主流程阻断/崩溃/白屏/500/数据损坏/安全鉴权计费故障 urgent，核心受损 high，一般 medium，轻微文案或样式 low。"
-            "`opt` 严重卡顿/OOM/泄漏/核心高收益或严重拖慢 CI 为 high，中等性能体积收益或核心去重 medium，边缘清理/死代码/文档 low。"
-            "testcase/catalog 按模块重要度 high/medium/low（P0/P1/P2）。qa_guidance 与实测 SHA 的 .mtw/roles/qa.md（如有）只补充验收约定，不授权。\n"
+            f"接单看 control，探索或提单前回读 claim.control_issue 的 {contract.WORK_WINDOW_KEY}、{contract.WORK_SCHEDULE_KEY}。"
+            "按时区核排班和 pause_at，有效临时窗口优先。control.intake_closed=true、claim.drain=true、mode=drain、"
+            "mtw_native_drain_closing、到期或排班外禁探索、换路径、登记新草案。有效票据仍须执行原单指定的路径或审计范围，"
+            "发现记原单。勿等排班或复用旧票，无需重复评论也须提交本轮 wait_* 结果。身份、票据、阻塞、叫停优先。\n"
+            "refactor 按独立主题拆单，每单目标文件不超过 8 个。sweep 逐项写结论、分别登记。stage 必附 `--priority urgent|high|medium|low`。"
+            "`bug` 阻断/崩溃/白屏/500/数据损坏/安全鉴权计费故障 urgent，核心受损 high，一般 medium，轻微 low。"
+            "`opt` 严重卡顿/OOM/泄漏/核心高收益/严重慢 CI 为 high，中等收益或核心去重 medium，边缘清理/文档 low。"
+            "testcase/catalog 按 P0/P1/P2 对应 high/medium/low。qa_guidance 和同版 .mtw/roles/qa.md 只补充验收，不授权。\n"
         ) + content
     if name == "multica-scanbot-catalog":
         content += (
@@ -400,17 +396,14 @@ def doki_qa_instructions(scope, repo, scripts_dir, *, full=True):
         f"{qa_paths.FIXED_MARKER}\n{qa_paths.RETEST_MARKER}\n{qa_paths.BROWSER_SESSION_MARKER}\n{qa_paths.ACCOUNT_PROFILE_MARKER}\n{qa_paths.LOCKED_APP_CLI_MARKER}\n{qa_paths.ACCOUNT_SWITCH_MARKER}\n{qa_paths.NPC_PAYOFF_REFRESH_MARKER}\n{qa_paths.MAP_FARE_EN_MARKER}\n{qa_paths.CAPACITY_MARKER}\n{qa_paths.HISTORY_MARKER}\n{qa_paths.ROOM_MARKER}\n{qa_paths.D20_MARKER}\n{qa_paths.WORLDBOOK_MARKER}\n{qa_paths.PRIVATE_PLAYTEST_MARKER}\n{qa_paths.H5_ADVISOR_SOURCE_REVIEW_MARKER}\n{qa_paths.H5_ADVISOR_OFFLINE_PLAYTEST_MARKER}\n{qa_paths.H5_RELEASE_SOD_MARKER}\n{qa_paths.DEV_QA_ENV_GATE_MARKER}\n{qa_paths.MIGRATION_GUIDANCE_MARKER}\n{qa_paths.PACK_SEED_MIGRATION_MARKER}\n{qa_paths.MATRIX_DEPS_MARKER}\n"
         f"{qa_paths.DIALOGUE_CONTINUITY_MARKER}\n{qa_paths.CABINET_PUBLIC_CATALOG_MARKER}\n{qa_paths.CREATOR_BOT_SKILLS_MARKER}\n{qa_paths.DEV_QA_PAIRED_GRANTS_MARKER}\n{qa_paths.H5_PHONE_LOBBY_MARKER}\n{qa_paths.H5_PACKAGE_VALIDATION_MARKER}\n"
         f"{qa_paths.SUPPLIES_LOCALIZATION_MARKER}\n"
-        "核对原单范围、版本和前提，按当前有效票据执行。qa_guide 单独不能授权。"
-        "claim.isolated_case 和 claim.supplemental_case 互斥。前者指定主隔离流程，后者指定补充验证。"
-        "仅有 claim.supplemental_case 时，先执行本票 qa_guide 中与该字段完全一致的专项命令，"
-        "可调用对应的 isolated_qa.py，无需另有 claim.isolated_case。缺页面夹具时仍完成可执行的专项，分开记录证据和验收缺口。"
+        "核对原单范围、版本和有效票据。claim.isolated_case 指定主隔离流程，填入下方 CASE。"
+        "仅有 claim.supplemental_case 时先执行本票 qa_guide 与该字段完全一致的专项命令，可用对应 isolated_qa.py，无需另有 claim.isolated_case。"
+        "缺页面夹具仍做可执行专项，分记证据与缺口。"
         "两字段冲突、用例不符或缺票时不得执行。"
         f"\n{qa_paths.CONSENT_MARKER}\n"
-        "QA 操作说明取自 .mtw/qa/cases.json 的 handbook，接单后阅读 qa_handbook 及本票 qa_guide。"
-        "项目说明不授予权限，按工单指定路径和受管入口执行。不得发起真实支付，禁止手动删档，不借个人登录态，不输出凭据。"
-        "固定账号、登录变量和语言从 .mtw/qa/accounts.json 读取。初始化由受管入口按 .mtw/qa/setup.json 执行。"
-        "仅用受管入口验证部署版本，远端以 .mtw/deploy.json 为准。本地模式勿再请求远端部署接口。"
-        "主隔离流程按下列模板填入 claim.isolated_case，补充验证用本票 qa_guide 的完整命令。"
+        "按 .mtw/qa/cases.json 的 qa_handbook 和本票 qa_guide 操作，指引不授权。纯 refactor 不用网页手册。"
+        "不得发起真实支付，禁止手动删档，不借个人登录态，不输出凭据。固定账号、登录变量和语言取 .mtw/qa/accounts.json。"
+        "受管入口按 .mtw/qa/setup.json 初始化并按 .mtw/deploy.json 核验部署。本地模式勿再请求远端部署接口。"
         f'\npython "{scripts_dir / "isolated_qa.py"}" --repo-dir "{repo}" --case CASE --expected-sha DEPLOYED_SHA\n'
         f'python "{scripts_dir / "testbot_deploy.py"}" --qa-repo "{repo}"\n'
         f'网页入口 {helper}。缺少项目指引或必要依赖时报告环境阻塞，不自行安装或改动工作树。\n'
@@ -464,6 +457,16 @@ def doki_qa_guide(item, claim, scope, repo, scripts_dir, *, python="python", con
             or item.get("creator_type") != "agent" or contract.issue_meta(item).get("mtw_native_scope") != scope):
         return ""
     binding = qa_paths.worker_binding(repo, item, claim)
+    # A generated, code-only refactor has no browser target. Verify policy
+    # binding first and never infer this shortcut from free text or a title alone.
+    description = item.get("description") or ""
+    if (binding is None and not claim.get("isolated_case") and not claim.get("supplemental_case")
+            and (item.get("title") or "").startswith("mtw:[explore] refactor:")
+            and description.startswith(f"MTW_QA_SESSION {scope} ")
+            and contract.budget_line("refactor") in description.splitlines()
+            and "MTW_QA_PATH" not in description and "- 功能 ID：" not in description
+            and description.count("qa_mode=") == 1):
+        return ""
     handbook = (binding or {}).get("handbook") or _legacy_handbook(repo)
     if not handbook:
         return ""

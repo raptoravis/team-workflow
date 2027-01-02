@@ -1,0 +1,37 @@
+{
+  "roles/multica-devbot-fixer.txt": {
+    "selected_sha256": "b403ac5588e092fd6046acaf21d5e92a9a1fdbaeca6ce7502fa8fb389d595a26",
+    "live_sha256": "e7ba1ef2dbbd6cb57c225395a882dbc2f6e3824c52058ece333e97acfe71ed9a",
+    "reason": "按单加载优化差分步骤，先用已确认答复解决可查证的疑问。"
+  },
+  "roles/multica-issuebot-intake.txt": {
+    "selected_sha256": "f9931b8b6f0d66e06f9b19c4f6c25f92fb820074f9b134b571c001cb8f59bfa2",
+    "live_sha256": "5752c4d909d5890418f07e83a708ca182104cb1ff888973d69a530ecb0ee5b8c",
+    "reason": "复查草案可复用已看过的清单，仍须核查实时快照和相似工单。"
+  },
+  "roles/multica-qabot-runner.txt": {
+    "selected_sha256": "22d1961bbde306a442d84be36ff01a483fb8f299115ea7d44a454b263e157030",
+    "live_sha256": "40b184a10b95da0d4ba0165e3a81380f77460f21f3e0a630127f1767ef54db3f",
+    "reason": "区分暂缓、技术排障和授权请求，优先复用已有答复，保留排班和隔离约束。"
+  },
+  "roles/multica-reviewbot-reviewer.txt": {
+    "selected_sha256": "f464fdf2299f60c02519a6691c32db0fd38bdc0efcc71187ca3a8f2438fba5c7",
+    "live_sha256": "b88854d2978035228f13422303787d796e0c15e342cd1f6666de4090edf941e6",
+    "reason": "仅优化单加载差分对照细节，审查时优先核对已确认的答复。"
+  },
+  "roles/multica-scanbot-catalog.txt": {
+    "selected_sha256": "c093430aa014ec0b312bd1aed48a2027557ae4181f7279e8a293edd032e80d1e",
+    "live_sha256": "e708c4904ce11825f1b6490fcecec4cde7f6b71dd6b9fb4b3e1ed0e8d8f2041f",
+    "reason": "查阅已确认答复和仓库证据后只询问剩余缺口。"
+  },
+  "roles/multica-testbot-suite.txt": {
+    "selected_sha256": "8f92584431212b07eb270140bb04a412838d8f07eb36a174e9706064b631b951",
+    "live_sha256": "ee48ba2203f2ab3cf4a005c8492d4ce051d67bf656e8e2364b14e7c3adbea728",
+    "reason": "查阅已确认答复和仓库证据后只询问剩余缺口。"
+  },
+  "roles/multica-verifybot-gatekeeper.txt": {
+    "selected_sha256": "9041ae7bc85e0ac125d167b88b5dcc6fff4f926c249506c7d42a25bdde286e53",
+    "live_sha256": "f033cf40f357c6ab1627ab299195d556ea90a417f65945b9ea9ce13189130daf",
+    "reason": "完成验收预检后按阶段提供波动排查和基线报告格式，区分业务决定、授权及技术环境。"
+  }
+}

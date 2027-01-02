@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-import env_isolation  # noqa: E402
+import env_isolation  # noqa: E402,F401
 import doki_local_server as server
 
 

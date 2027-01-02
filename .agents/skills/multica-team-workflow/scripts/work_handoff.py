@@ -233,9 +233,11 @@ def context(item):
 
 def guidance(role, item=None):
     result = {}
-    if role == "dev" and QA_OPTIMIZATION_LABEL in issue_labels(item):
-        from differential import FORMAT
-        result["differential_format"] = FORMAT
+    if role in ("dev", "review") and QA_OPTIMIZATION_LABEL in issue_labels(item):
+        from differential import FORMAT, PROCEDURE
+        result["differential_instructions"] = PROCEDURE
+        if role == "dev":
+            result["differential_format"] = FORMAT
     if role == "dev" and item and "mtw:type:feature" in issue_labels(item):
         result["acceptance_preparation"] = dict(
             command="preflight --acceptance-file JSON (feature, before creating a worktree)",

@@ -45,14 +45,19 @@ class VerifyVitestIsolationContractTests(unittest.TestCase):
         worker = instructions.worker_template("multica-" + ROLES["verify"], "verify")
         self.assertTrue(worker.startswith(role))
         self.assertLess(len(role), 4500)
+        self.assertIn("acceptance_retry", worker)
+        self.assertIn("补测勿与构建、安装或标准门禁重叠", role)
+        self.assertNotIn("多文件合跑若遇超时", worker)
+
+    def check_isolation_guidance(self, guidance):
         for snippet in (
-            "补测勿与安装或构建重叠",
+            "补测避开 run-checks 和依赖安装、构建",
             "多文件合跑若遇超时或结果波动，保留原超时阈值（禁放宽超时或削弱断言）",
             "改为逐文件隔离复跑并定向复跑超时用例（候选与 BASE 同口径）",
             "隔离后稳定通过或与 BASE 同特征失败则按规 finalize（既有稳定失败走 --baseline-report）",
             "若仅因共享宿主机短暂高负载在隔离后仍双向超时波动且无断言失败或候选独有失败，优先报 retry 待低负载自动复测，勿直接报 human",
         ):
-            self.assertIn(snippet, role)
+            self.assertIn(snippet, guidance)
 
     def test_stage1_verify_accepts_retry_failure_report_after_ready_preflight(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -68,6 +73,7 @@ class VerifyVitestIsolationContractTests(unittest.TestCase):
 
             pf = verifier.preflight(auto_report=True)
             self.assertEqual(pf["outcome"], "ready")
+            self.check_isolation_guidance(pf["acceptance_retry"])
 
             comment = base / "retry-comment.md"
             comment.write_text("共享宿主机短暂高负载导致双向 Vitest 超时波动，请求低负载自动重试。", encoding="utf-8")

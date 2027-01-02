@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -191,10 +192,53 @@ class CompactIntake(unittest.TestCase):
         view = run("inspect", *args, "--with-inventory", "--group-titles")
         self.assertIn("groups", view["inventory"])
         self.assertEqual(view["ticket"], self.ticket)
+        again = run("inspect", *args, "--with-inventory", "--group-titles", "--known", view["inventory"]["snapshot"])
+        self.assertTrue(again["inventory"]["unchanged"])
+        self.assertNotIn("groups", again["inventory"])
+        self.assertEqual(again["items"], view["items"])
+        with patch.dict(self.cli.issues["active"], title="new title"):
+            changed = run("inspect", *args, "--with-inventory", "--group-titles", "--known", view["inventory"]["snapshot"])
+            self.assertIn("new title", str(changed["inventory"]))
+            self.assertNotEqual(changed["inventory"]["snapshot"], view["inventory"]["snapshot"])
         created = run("submit-staged", *args, "--group-titles", "--ticket", view["ticket"], "--draft-id", "a",
                       "--draft-ref", view["items"][0]["draft_ref"], "--snapshot", view["inventory"]["snapshot"])
         self.assertEqual(created["status"], "created")
         self.assertTrue(run("inventory", "--open-only", "--known", created["next_snapshot"])["unchanged"])
+
+    def test_single_comment_and_inventory_read_overlap_only_after_ownership(self):
+        self.stage(dict(id="a", kind="bug", title="on login", comment_id="root"))
+        self.cli.comments["carrier"].append(dict(
+            id="root", issue_id="carrier", content="MTW_INTAKE_DRAFT a bug on login\n\nreproduction"))
+        seen = []
+        barrier = threading.Barrier(2, timeout=2)
+
+        def read(*args, **kwargs):
+            if args[:3] == ("issue", "comment", "list") or args[:2] == ("issue", "list"):
+                seen.append(args)
+                barrier.wait()
+            return self.cli(*args, **kwargs)
+
+        with patch.object(intake.multica_api, "is_real_cli", return_value=True):
+            with patch.dict(self.source, assignee_id="other"), self.assertRaises(ValueError):
+                intake.inspect_handoff(read, **self.params, with_inventory=True)
+            self.assertEqual(seen, [])
+            result = intake.inspect_handoff(read, **self.params, with_inventory=True)
+        self.assertEqual(len(seen), 2)
+        self.assertIn(("issue", "comment", "list", "carrier", "--thread", "root", "--tail", "0"), seen)
+        self.assertEqual(result["items"][0]["body"], "reproduction")
+        self.assertIn("older", str(result["inventory"]))
+        self.assertEqual(self.cli._seq, 0)
+
+    def test_long_shared_title_text_is_paid_once_per_group(self):
+        prefix = "mtw:[bug] 设置页切换语言后仍显示旧文案 / "
+        rows = {str(n): (f"MTW-{n:04d}", f"{prefix}{n}", n % 3 == 0) for n in range(75)}
+        view = intake._inventory_view(rows, "project", False)
+        compact = intake.group_titles(view)
+        self.assertEqual(json.dumps(compact, ensure_ascii=False).count("设置页切换语言"), 2)
+        for state in ("closed", "open"):
+            self.assertCountEqual([[g["id_prefix"] + number, g["title_prefix"] + title]
+                                   for g in compact["groups"] if g["state"] == state
+                                   for number, title in g["rows"]], view[state])
 
     def test_grouped_titles_preserve_exact_redacted_review_and_open_closed_membership(self):
         entries = {str(n): (f"MTW-{n:04d}", f"mtw:[bug] 导出 {n}", n % 3 == 0) for n in range(75)}

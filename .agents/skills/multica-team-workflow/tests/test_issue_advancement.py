@@ -21,6 +21,28 @@ from test_qa_paths import catalog, dispatch, path, sessions
 
 
 class QAProgress(unittest.TestCase):
+    @with_handbook
+    def test_only_scoped_code_audit_skips_the_browser_handbook(self):
+        scope = "scope"
+        claim = dict(role="qa", qa_paths=1)
+        item = dict(creator_type="agent", title="mtw:[explore] refactor:tools-checks",
+                    metadata=dict(mtw_native_scope=scope),
+                    description=f"MTW_QA_SESSION {scope} nonce\n{nd.budget_line('refactor')}")
+
+        def guide(row):
+            context = {}
+            instructions.doki_qa_guide(row, claim, scope, "/repo", PurePosixPath("/scripts"), context=context)
+            return context
+
+        with patch.object(instructions, "_legacy_handbook", side_effect=AssertionError("not a browser task")):
+            self.assertNotIn("qa_handbook", guide(item))
+        for change in (dict(title="mtw:[explore] ordinary"),
+                       dict(description=f"MTW_QA_SESSION {scope} nonce\n{nd.budget_line('sweep')}"),
+                       dict(description=item["description"] + "\n" + nd.budget_line("standard"))):
+            self.assertIn("qa_handbook", guide(dict(item, **change)))
+        with self.assertRaises(ValueError):
+            guide(dict(item, description=item["description"] + "\nMTW_QA_POLICY invalid"))
+
     def test_pinned_context_and_window_are_read_together_only_after_ownership_checks(self):
         io = catalog([path()])
         dispatch(io)

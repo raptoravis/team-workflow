@@ -288,6 +288,39 @@ class AutomaticProgress(unittest.TestCase):
                     self.assertEqual(item["assignee_id"], cfg["tech_lead"])
                     self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item))
 
+    def test_stage_one_environment_stop_retries_only_the_verified_input_once(self):
+        for fault in ("", "access", "decision", "workspace", "no_preflight", "different_run", "input", "repeat"):
+            with self.subTest(fault=fault):
+                cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
+                meta = item["metadata"]
+                ticket, stage = "300.v.verify.agent-verify", "mtw:verify:stage-1"
+                reviewed = "200.r.review.agent-review:" + meta["mtw_candidate"]
+                item.update(status="in_review", assignee_id="agent-verify")
+                item["labels"].append(dict(id="lbl-" + stage, name=stage))
+                claim = dict(ticket=ticket, role="verify", state="assigned", stage=stage,
+                             run_id="v", agent="agent-verify", input=reviewed)
+                action = fault if fault in ("access", "decision", "workspace") else "environment"
+                meta.update(mtw_ticket=ticket, mtw_result=ticket + ":human", mtw_human_action=ticket + ":" + action,
+                            mtw_reviewed=reviewed, mtw_review_input=reviewed if fault != "input" else "other",
+                            mtw_native_claim=json.dumps(claim), mtw_native_retries="1" if fault == "repeat" else "0",
+                            mtw_issue_workspace=json.dumps(dict(state="ready", scope=io.scope, issue=item["id"])))
+                if fault != "no_preflight":
+                    meta["mtw_native_preflight"] = json.dumps(dict(ticket=ticket, agent="agent-verify",
+                        run="other" if fault == "different_run" else "v", status="ready", reasons=[]))
+                io.runs["feature"].append(dict(id="v", agent_id="agent-verify", status="completed"))
+                result = self.runner(io).run()
+                if fault:
+                    self.assertIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item), result)
+                    continue
+                self.assertNotIn(nd.NEED_HUMAN_LABEL, nd.issue_labels(item), result)
+                self.assertEqual(meta["mtw_consumed"], ticket)
+                self.assertEqual(meta["mtw_native_retries"], "1")
+                self.assertEqual(meta["mtw_reviewed"], reviewed)
+                self.assertEqual(item["status"], "in_review")
+                self.assertIn(stage, nd.issue_labels(item))
+                self.assertIsNone(item["assignee_id"])
+                self.assertNotIn("mtw_tested", meta)
+
     def test_no_spare_waits_then_retries_and_stops_at_budget(self):
         cfg, io, item = fixtures.NativeDispatchTests()._finished_dev()
         io.gh_responses["git/ref/heads/dev"] = {"object": {"sha": fixtures.SHA_TIP}}

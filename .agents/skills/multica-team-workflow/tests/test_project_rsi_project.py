@@ -143,9 +143,9 @@ class OriginalWorktree(unittest.TestCase):
     def test_active_run_decision_delivery_and_disabled_permission_prevent_writes(self):
         changes = [dict(mtw_human_action='decision'), dict(mtw_pr='3'), dict(mtw_consumed='old')]
         original = copy.deepcopy(self.item['metadata'])
-        for patch in changes:
-            with self.subTest(patch=patch):
-                self.item['metadata'] = original | patch
+        for change in changes:
+            with self.subTest(patch=change):
+                self.item['metadata'] = original | change
                 with self.assertRaises(ValueError):
                     self.reserve()
         self.item['metadata'] = original

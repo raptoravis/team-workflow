@@ -18,7 +18,7 @@ if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
 from env_isolation import (  # noqa: E402
-    AMBIENT_MULTICA_KEYS as _AMBIENT_MULTICA_KEYS,
+    AMBIENT_MULTICA_KEYS as _AMBIENT_MULTICA_KEYS,  # noqa: F401 - exposed to environment isolation checks
     isolate_test_env as _isolate_test_env,
 )
 

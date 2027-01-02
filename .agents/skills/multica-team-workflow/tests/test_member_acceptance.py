@@ -1,5 +1,6 @@
 """Observable acceptance lifecycle and evidence failures, with no live service calls."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -131,7 +132,9 @@ class MemberAcceptance(unittest.TestCase):
 
     def test_pending_then_completed_then_idempotent_finish(self):
         node = self.launched()
-        self.assertFalse(self.session.status()["passed"])
+        pending = self.session.status()
+        self.assertFalse(pending["passed"])
+        self.assertIsNone(pending["nodes"][0]["error"])
         with self.assertRaisesRegex(ValueError, "Active acceptance"):
             self.session.finish(True)
         self.api.complete(node)
@@ -167,6 +170,26 @@ class MemberAcceptance(unittest.TestCase):
         self.assertFalse(resumed.finish(True)["passed"])
         self.assertEqual(self.api.rules["rule0"]["status"], "paused")
         self.assertEqual(sum(c[:2] == ("autopilot", "trigger") for c in self.api.writes), 0)
+
+    def test_missing_task_after_trigger_does_not_authorize_pause_or_retrigger(self):
+        self.api.lost_trigger = True
+        with self.assertRaises(RuntimeError):
+            self.session.start(self.nodes, True)
+        with patch.dict(self.api.tasks, {}, clear=True), self.assertRaisesRegex(ValueError, "Active acceptance"):
+            self.session.finish(True)
+        self.assertEqual(self.api.rules["rule0"]["status"], "active")
+        self.assertEqual(sum(c[:2] == ("autopilot", "trigger") for c in self.api.writes), 1)
+
+    def test_late_receipt_recovers_the_bound_task_from_an_older_page(self):
+        node = self.launched()
+        self.api.complete(node)
+        def pages(*args):
+            if args[:2] == ("agent", "tasks") and "--before" not in args:
+                return dict(tasks=[dict(id="newer")], has_more=True, next_cursor="older")
+            return self.api(*args)
+        with patch.object(acceptance.api, "cli", side_effect=pages):
+            self.assertTrue(self.session.status()["passed"])
+        self.assertEqual(sum(c[:2] == ("autopilot", "trigger") for c in self.api.writes), 1)
 
     def test_settings_changed_between_create_and_trigger_refuses_run(self):
         self.api.drift_on_create = True
@@ -268,6 +291,26 @@ class MemberAcceptance(unittest.TestCase):
         self.assertTrue(all(result["checks"].values()))
         self.assertGreater(result["peak_then_cleanup"]["peak_bytes"], 8192)
         self.assertLess(result["peak_then_cleanup"]["final_bytes"], 8192)
+
+        # A matching publication does not need to carry the probe in its prompt.
+        path = root / "scripts" / "member_acceptance_probe.py"
+        body = path.read_bytes()
+        node["installed_probe_sha256"] = hashlib.sha256(body).hexdigest()
+        short = acceptance.commands(node, body.decode("utf8"), "nonce")["probe"]
+        self.assertLess(len(short), 1200)
+        command = acceptance.argv(short)
+        def run():
+            return subprocess.run(command[:command.index("&&")], capture_output=True, text=True, encoding="utf8",
+                                  timeout=30, env=dict(os.environ, MULTICA_AGENT_ID="a"))
+        valid = run()
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assertEqual(json.loads(valid.stdout.removeprefix(acceptance.MARKER)), result)
+        replacement = b"print('must never execute')\n"
+        path.write_bytes(replacement.ljust(len(body)))
+        invalid = run()
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertNotIn("must never execute", invalid.stdout)
+        self.assertNotIn(acceptance.MARKER, invalid.stdout)
 
 
 if __name__ == "__main__":

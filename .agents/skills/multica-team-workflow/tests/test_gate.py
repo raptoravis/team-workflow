@@ -246,7 +246,7 @@ class GateHelpers(unittest.TestCase):
     def test_failed_test_cleans_detached_worktree(self):
         import tempfile
 
-        from setup_workflow import ROOT, git
+        from setup_workflow import git
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve() / "repo"
@@ -353,7 +353,7 @@ class GateHelpers(unittest.TestCase):
     def test_host_checks_require_no_docker(self):
         import json
         import tempfile
-        from setup_workflow import ROOT, git
+        from setup_workflow import git
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(checks, "docker") as docker:
             root = Path(tmp).resolve()
@@ -375,7 +375,7 @@ class GateHelpers(unittest.TestCase):
 
     def test_host_checks_reject_revision_changes_and_check_ownership(self):
         import tempfile
-        from setup_workflow import ROOT, git
+        from setup_workflow import git
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp).resolve() / "repo"

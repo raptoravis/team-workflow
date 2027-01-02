@@ -15,21 +15,20 @@ from workflow_admin import project_issues
 FOLLOWUP_LABELS = ("mtw:type:bug", "mtw:attempt:0", VERIFY_BUG_SOURCE_LABEL)
 
 POLICY = (
-    "MTW_BASELINE_REGRESSION 1 额外扩展回归用下述失败清单。优化单指定套件按 preflight 或 stage2-plan 返回的 differential_instructions，"
-    "differential_required=true 必须提交独立的 rounds 全量记录。"
-    "标准 run-checks、原单明确必过项、原单要求修复的失败项、CI、安全及数据完整性必过。"
-    "先读原单最新验收和处理记录，复跑先前失败项。扩展失败在树外隔离导出候选 BASE，"
-    "用相同命令、依赖、数据和环境对照本轮各目标，核对测试未被削弱。"
-    "新增或恶化按阶段报 reject/regression。缺证据、波动或无法判断报 human。"
-    "仅原有且不影响本单验收的稳定失败，在原单记录对照、命令、环境和日志位置，"
-    "用 --action finalize --baseline-report 树外JSON，脚本会复用或创建带 mtw:[bug] 前缀的 todo 跟踪单。"
-    "额外回归 JSON 包含 ticket、base（完整 BASE）、command、environment、baseline 和 targets。"
+    "MTW_BASELINE_REGRESSION 1 先核最新验收记录并复跑原失败。differential_required=true 必交独立 rounds 全量记录。"
+    "额外回归仅稳定、无关的既有失败按 baseline_report_format 跟踪。新增或恶化报 reject/regression。"
+    "缺证据先补查，波动按 acceptance_retry 排障，不得跳过失败项。"
+)
+
+REPORT_FORMAT = (
+    "额外回归用相同命令、依赖、数据、环境对照 BASE 和本轮各目标，核对未削弱测试，记录命令、环境和日志位置。"
+    "finalize --baseline-report 树外 JSON 含 ticket、base（完整 BASE）、command、environment、baseline、targets。"
     "baseline 为 {用例ID:脱敏失败特征}，targets 为 {完整TREE:{用例ID:脱敏失败特征}}，"
     "包含每个已验目标树。pytest 用 tests/文件.py::函数[参数]，特征保留断言、期望和实际值，"
     "仅消除行号、临时路径等无关差异。用例ID和特征均须单行且不超过 500 字符，"
     "超长特征保留异常类型、断言、期望和实际值并按同一规则截短。失败特征须逐项完全相同。"
-    "成功后回读 mtw_baseline_regression.identifier 并在原单注明跟踪单号。"
-    "reported=false 按 outcome 调用 report-failure，禁止去掉报告重试或跳过失败项。"
+    "脚本复用或创建 mtw:[bug] 跟踪单，成功后回读 mtw_baseline_regression.identifier 并在原单注明单号。"
+    "reported=false 按 outcome 处理，禁止去掉报告重试。"
 )
 
 

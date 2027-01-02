@@ -129,7 +129,7 @@ class DokiLocalServerTests(unittest.TestCase):
         self.assertIn(self.started[0][3], self.stopped)
 
     def test_dead_holder_pid_lease_is_pruned_and_stop_cleans_up(self):
-        first = self._run_ensure(self.sha1, holder_pid=50001, now=1000.0)
+        self._run_ensure(self.sha1, holder_pid=50001, now=1000.0)
         self.alive_pids.discard(50001)
         with patch.object(srv, "_pid_alive", side_effect=lambda p: p in self.alive_pids), \
                 patch.object(srv, "_terminate_pid_tree", side_effect=self._terminate_stub), \
@@ -243,6 +243,15 @@ class DokiLocalServerTests(unittest.TestCase):
         self.assertTrue(venv2.name.startswith("backend-venv-"))
         self.assertTrue((venv1 / "ready.sha256").is_file())
         self.assertTrue((venv2 / "ready.sha256").is_file())
+        with patch.object(srv.qa_setup, "backend_install", side_effect=AssertionError("duplicate install")), \
+                patch.object(srv, "_candidate_checkouts", return_value=[]):
+            self.assertEqual(srv._ensure_backend_venv(self.root, snap1, self.repo, reuse_only=True), py1)
+            stamp = venv1 / "ready.sha256"
+            digest = stamp.read_bytes()
+            stamp.write_text("stale")
+            with self.assertRaises(ValueError):
+                srv._ensure_backend_venv(self.root, snap1, self.repo, reuse_only=True)
+            stamp.write_bytes(digest)
 
         self.alive_pids.update({50001, 50002})
         snap_by_sha = {self.sha1: snap1, self.sha2: snap2}

@@ -10,7 +10,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import instructions
 from native_contract import (FEATURE_LABEL, ISSUE_BUG_SOURCE_LABEL, QA_BUG_SOURCE_LABEL, QA_OPTIMIZATION_LABEL,
                              issuebot_source_valid, qa_bug_source_valid, qa_finding_source_valid, work_item_source_valid)
-from setup_workflow import ROOT
 
 
 class QaBugSource(unittest.TestCase):
